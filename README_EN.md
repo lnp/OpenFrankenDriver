@@ -30,17 +30,43 @@
 
 ## OpenFrankenDriver v2 — Engineering Blueprint
 
-<p align="center">
-  <img src="assets/blueprint_en.svg" alt="OpenFrankenDriver v2 — Engineering Blueprint" width="100%">
-</p>
+<table>
+  <tbody>
+    <tr>
+      <td width="28%" valign="middle">
+        <h3>~77–86s</h3>
+        <sub>install (~4.7s sevenz-turbo)</sub><br><br>
+        <h3>~969 MB</h3>
+        <sub>monolithic Rust SFX</sub><br><br>
+        <img src="assets/pill_v2.svg" alt="70+ GPU • 0 TELEMETRY">
+      </td>
+      <td valign="middle">
+        <img src="assets/tag_g1.svg" height="18" align="absmiddle" alt="01/">&nbsp; Pure Rust &amp; Win32 GDI+: zero <code>NVI2</code>, 32-bit COM, <code>MSHTML</code>, Chromium, or network<br>
+        <img src="assets/tag_g2.svg" height="18" align="absmiddle" alt="02/">&nbsp; <code>NvApp</code> and <code>NvTelemetry</code> removed; background <code>_nvtopps</code> disabled (<code>DisableLoad=1</code>)<br>
+        <img src="assets/tag_g3.svg" height="18" align="absmiddle" alt="03/">&nbsp; Standalone Win32 <code>nvcplui.exe</code> Control Panel works offline on Win 10/11 &amp; LTSC<br>
+        <img src="assets/tag_g4.svg" height="18" align="absmiddle" alt="04/">&nbsp; 70+ mutant GPUs (<code>RM1457588=1</code>), <code>PhysX</code>, <code>HD Audio</code>, <code>NVPI v3.0.2.1</code> &amp; 17 games<br>
+        <img src="assets/tag_g5.svg" height="18" align="absmiddle" alt="05/">&nbsp; Untouched <code>nvlddmkm.sys</code> binary (testsigning Off, EAC/Vanguard) + <code>--uninstall</code>
+      </td>
+    </tr>
+    <tr>
+      <td width="28%" valign="middle">
+        <h3>~4–5 min</h3>
+        <sub>stock NVI2 runtime</sub><br><br>
+        <h3>43 .inf</h3>
+        <sub>&gt; 50 MB total before start</sub><br><br>
+        <img src="assets/pill_nvi2.svg" alt="x86 COM • IE/MSHTML • CEF">
+      </td>
+      <td valign="middle">
+        <img src="assets/tag_r1.svg" height="18" align="absmiddle" alt="01/">&nbsp; 32-bit x86 COM (<code>NVI2.DLL</code>, <code>NVI2UI.DLL</code>): <code>Installer2</code> cache &amp; 1.5–3 min startup stall<br>
+        <img src="assets/tag_r2.svg" height="18" align="absmiddle" alt="02/">&nbsp; Embedded Internet Explorer (<code>MSHTML</code>): <code>AtlAxWin140</code> hosting <code>gfwsl.geforce.com</code> iframe<br>
+        <img src="assets/tag_r3.svg" height="18" align="absmiddle" alt="03/">&nbsp; Bundled <code>NVIDIA App</code> &amp; telemetry: pulls Chromium (<code>libcef.dll</code>) and <code>NvTelemetry</code> bloat<br>
+        <img src="assets/tag_r4.svg" height="18" align="absmiddle" alt="04/">&nbsp; Single-threaded scan of 43 laptop INFs (<code>nvlti.inf</code> 14.8 MB, etc.) via SetupDi
+      </td>
+    </tr>
+  </tbody>
+</table>
 
 The **v2** architecture is powered by two open-source **Rust + Win32 GDI/GDI+** binaries: the parallel `sevenz-turbo` SFX launcher [`src/sfx_rust`](src/sfx_rust) and the native Windows SetupAPI installer/uninstaller [`src/setup_rust`](src/setup_rust).
-
-### Why Stock NVIDIA Installer (NVI2) Was Replaced
-
-<p align="center">
-  <img src="assets/legacy_nvi2_en.svg" alt="Why Stock NVIDIA Installer NVI2 Was Replaced" width="100%">
-</p>
 
 ---
 
