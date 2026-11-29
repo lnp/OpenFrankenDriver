@@ -329,11 +329,11 @@ struct SfxMeta {
 
 fn find_pe_end(head: &[u8]) -> Result<usize, String> {
     if head.len() < 0x40 || head[0] != b'M' || head[1] != b'Z' {
-        return Err("Некорректный PE-заголовок MZ.".to_string());
+        return Err(tr("Некорректный PE-заголовок MZ.", "Invalid PE MZ header.").to_string());
     }
     let e_lfanew = u32::from_le_bytes(head[0x3C..0x40].try_into().unwrap()) as usize;
     if e_lfanew + 24 > head.len() || &head[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
-        return Err("Некорректный PE-заголовок NT.".to_string());
+        return Err(tr("Некорректный PE-заголовок NT.", "Invalid PE NT header.").to_string());
     }
     let num_sections =
         u16::from_le_bytes(head[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
@@ -342,7 +342,7 @@ fn find_pe_end(head: &[u8]) -> Result<usize, String> {
     let sec_table = e_lfanew + 24 + opt_size;
     let sec_end = sec_table + num_sections * 40;
     if sec_end > head.len() {
-        return Err("Таблица секций PE выходит за буфер заголовка.".to_string());
+        return Err(tr("Таблица секций PE выходит за буфер заголовка.", "PE section table exceeds header buffer.").to_string());
     }
     let mut max_raw = sec_end;
     for i in 0..num_sections {
@@ -394,20 +394,21 @@ fn decode_7z_magic() -> [u8; 6] {
 }
 
 fn inspect_sfx_exe(exe_path: &Path) -> Result<SfxMeta, String> {
-    let mut f = File::open(exe_path).map_err(|e| format!("Ошибка открытия EXE: {e}"))?;
+    let mut f = File::open(exe_path)
+        .map_err(|e| format!("{}: {e}", tr("Ошибка открытия EXE", "Failed to open EXE")))?;
     let file_len = f
         .metadata()
-        .map_err(|e| format!("Ошибка чтения размера EXE: {e}"))?
+        .map_err(|e| format!("{}: {e}", tr("Ошибка чтения размера EXE", "Failed to read EXE size")))?
         .len();
 
     let head_len = (file_len as usize).min(128 * 1024);
     let mut head = vec![0u8; head_len];
     f.read_exact(&mut head)
-        .map_err(|e| format!("Ошибка чтения PE: {e}"))?;
+        .map_err(|e| format!("{}: {e}", tr("Ошибка чтения PE", "Failed to read PE header")))?;
     let pe_end = find_pe_end(&head)? as u64;
 
     if pe_end >= file_len {
-        return Err("Внутри SFX-файла не найден встроенный архив драйвера (.7z).".to_string());
+        return Err(tr("Внутри SFX-файла не найден встроенный архив драйвера (.7z).", "Embedded driver archive (.7z) not found inside SFX executable.").to_string());
     }
 
     let scan_len = (file_len - pe_end).min(256 * 1024) as usize;
@@ -421,11 +422,11 @@ fn inspect_sfx_exe(exe_path: &Path) -> Result<SfxMeta, String> {
     let rel_7z = overlay
         .windows(6)
         .position(|w| w == magic)
-        .ok_or_else(|| "Сигнатура 7z архива не найдена после PE-заголовка.".to_string())?;
+        .ok_or_else(|| tr("Сигнатура 7z архива не найдена после PE-заголовка.", "7z archive signature not found after PE overlay.").to_string())?;
     let archive_offset = pe_end + rel_7z as u64;
 
     if archive_offset + 32 > file_len {
-        return Err("Повреждён заголовок 7z в оверлее.".to_string());
+        return Err(tr("Повреждён заголовок 7z в оверлее.", "Corrupted 7z header in SFX overlay.").to_string());
     }
     let mut hdr_7z = [0u8; 32];
     f.seek(SeekFrom::Start(archive_offset))
@@ -514,12 +515,12 @@ fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf, String> {
             Component::Normal(p) => out.push(p),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("Небезопасный путь в архиве: {entry_name}"));
+                return Err(format!("{}: {entry_name}", tr("Небезопасный путь в архиве", "Unsafe archive entry path")));
             }
         }
     }
     if out == dest {
-        return Err(format!("Пустое имя записи в архиве: {entry_name}"));
+        return Err(format!("{}: {entry_name}", tr("Пустое имя записи в архиве", "Empty archive entry name")));
     }
     Ok(out)
 }
@@ -642,14 +643,14 @@ fn extract_archive(
     shared: &Arc<UiShared>,
 ) -> Result<(), String> {
     let ra = SliceReadAt::open(exe_path, meta.archive_offset, meta.archive_len)
-        .map_err(|e| format!("Ошибка открытия потока 7z: {e}"))?;
+        .map_err(|e| format!("{}: {e}", tr("Ошибка открытия потока 7z", "Failed to open 7z stream")))?;
     let threads = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(8)
         .clamp(1, 32);
 
     let mut ar = ArchiveReader::from_read_at(ra, Password::empty(), ArchiveLimits::unlimited())
-        .map_err(|e| format!("Ошибка разбора 7z архива: {e}"))?
+        .map_err(|e| format!("{}: {e}", tr("Ошибка разбора 7z архива", "Failed to parse 7z archive")))?
         .with_threads(threads);
     ar.set_input_complete(true);
 
@@ -668,7 +669,8 @@ fn extract_archive(
 
     fs::create_dir_all(&meta.install_dir).map_err(|e| {
         format!(
-            "Не удалось создать папку {}: {e}",
+            "{} {}: {e}",
+            tr("Не удалось создать папку", "Failed to create folder"),
             meta.install_dir.display()
         )
     })?;
@@ -736,7 +738,7 @@ fn extract_archive(
         apply_entry_times(&out, entry);
         Ok(true)
     })
-    .map_err(|e| format!("Ошибка распаковки: {e}"))?;
+    .map_err(|e| format!("{}: {e}", tr("Ошибка распаковки", "Extraction error")))?;
 
     if cancelled || shared.cancel.load(Ordering::Relaxed) {
         return Err(tr("Распаковка отменена пользователем.", "Extraction cancelled by user.").to_string());

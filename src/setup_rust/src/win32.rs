@@ -677,7 +677,7 @@ where
 
     if ok == 0 {
         let _ = fs::remove_file(&tmp_out);
-        return Err(format!("Не удалось запустить {}", exe.display()));
+        return Err(format!("{} {}", crate::i18n::tr("Не удалось запустить", "Failed to launch"), exe.display()));
     }
 
     let start = tick_count();

@@ -195,10 +195,15 @@ where
         }
     }
     let after_stage_infs = gpu::snapshot_oem_infs(&windows_inf_dir);
-    let newly_staged_infs: Vec<String> = after_stage_infs.difference(&before_infs).cloned().collect();
+    let mut keep_staged_infs: Vec<String> = after_stage_infs.difference(&before_infs).cloned().collect();
+    for published in gpu::extract_oem_infs_from_output(&stage_out) {
+        if !keep_staged_infs.iter().any(|x| x.eq_ignore_ascii_case(&published)) {
+            keep_staged_infs.push(published);
+        }
+    }
 
     // Clean mode purges Display+Audio+PPC; normal upgrade purges older Display OEM INFs so WHQL never outranks us later
-    if purge_old_nvidia_oems(&windows_inf_dir, &pnputil, &newly_staged_infs, !opts.clean_install, &mut on_crt) {
+    if purge_old_nvidia_oems(&windows_inf_dir, &pnputil, &keep_staged_infs, !opts.clean_install, &mut on_crt) {
         reboot_required = true;
     }
     if opts.clean_install {
@@ -247,13 +252,17 @@ where
     let after_infs = gpu::snapshot_oem_infs(&windows_inf_dir);
     let newly_added_infs: Vec<String> = after_infs.difference(&before_infs).cloned().collect();
     win32::log_line(&format!("New oem*.inf after Display install: {:?}", newly_added_infs));
-    let oem_label = newly_added_infs.first().map(|s| s.as_str()).unwrap_or("nv_dispi");
+    let mut active_oems = newly_added_infs.clone();
+    if active_oems.is_empty() {
+        active_oems = keep_staged_infs;
+    }
+    let oem_label = active_oems.first().map(|s| s.as_str()).unwrap_or("nv_dispi");
     on_crt(&format!("PNP.MOUNT:+{oem_label}[0x0]"));
     installed.push(format!("{} {}", tr("Видеодрайвер NVIDIA", "NVIDIA Display Driver"), meta.driver_version));
 
     // Step 6: NGXCore + nvngx_update.exe -forced_update (4s timeout) + MSI Interrupt fix + Dangling devices + Confirm-install
     on_progress(52, tr("[6/10] Настройка DLSS / NGXCore и проверка прерываний...", "[6/10] Configuring DLSS / NGXCore & checking interrupts..."));
-    if let Err(e) = configure_ngx_core(&newly_added_infs, &windows_inf_dir, &mut on_crt) {
+    if let Err(e) = configure_ngx_core(&active_oems, &windows_inf_dir, &mut on_crt) {
         warnings.push(e);
     }
 
@@ -690,7 +699,10 @@ fn configure_ngx_core<G: FnMut(&str)>(
     }
     let Some(dir) = store_dir else {
         on_crt("Store: NGX dir not found");
-        return Err("NGXCore: не удалось определить папку DriverStore для nv_dispi.inf.".to_string());
+        return Err(tr(
+            "NGXCore: не удалось определить папку DriverStore для nv_dispi.inf.",
+            "NGXCore: failed to locate DriverStore folder for nv_dispi.inf.",
+        ).to_string());
     };
 
     let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("nv_dispi");
@@ -785,7 +797,7 @@ fn confirm_display_install(sys32: &Path, gpu_present: bool, reboot_pending: bool
 fn rollback_new_oems(pnputil: &Path, oems: &[String]) {
     for oem in oems {
         win32::log_line(&format!("Rolling back newly staged INF: {oem}"));
-        let _ = win32::run_hidden(pnputil, &["/delete-driver", oem, "/uninstall", "/force"]);
+        let _ = win32::run_hidden_timeout(pnputil, &["/delete-driver", oem, "/uninstall", "/force"], 30_000);
     }
 }
 
@@ -827,7 +839,7 @@ fn deploy_nvcpl_files(src_dir: &Path, dst_dir: &Path, names: &[&str], tag: &str)
         let dst = dst_dir.join(f);
         if src.is_file() {
             let bytes = fs::copy(&src, &dst)
-                .map_err(|e| format!("Не удалось скопировать {f}: {e}"))?;
+                .map_err(|e| format!("{} {f}: {e}", tr("Не удалось скопировать", "Failed to copy")))?;
             win32::log_line(&format!("NVCPL {tag} {f} ({bytes} bytes)"));
         } else {
             win32::log_line(&format!("WARNING: NVCPL source missing: {}", src.display()));
@@ -844,7 +856,7 @@ pub fn install_win32_nvcpl<G: FnMut(&str)>(pkg_root: &Path, on_crt: &mut G) -> R
     win32::log_line(&format!("Installing Win32 NVCPL: {} -> {}", src_dir.display(), dst_dir.display()));
 
     // Mark Startup removal triggers as completed (1) BEFORE copying files so nvxdapix skips DeleteControlPanelClient.
-    fs::create_dir_all(&dst_dir).map_err(|e| format!("Не удалось создать {}: {e}", dst_dir.display()))?;
+    fs::create_dir_all(&dst_dir).map_err(|e| format!("{} {}: {e}", tr("Не удалось создать", "Failed to create"), dst_dir.display()))?;
     apply_nvcpl_policy_flags()?;
     deploy_nvcpl_files(&src_dir, &dst_dir, &NVCPL_FILES, "copied")?;
     on_crt("NVCPL.CPY:5_FILES");
@@ -909,7 +921,7 @@ pub fn install_nvpi_tool<G: FnMut(&str)>(pkg_root: &Path, on_crt: &mut G) -> Res
         .join("NVIDIA Corporation")
         .join("Profile Inspector");
     win32::log_line(&format!("Installing NVIDIA Profile Inspector: {} -> {}", src_dir.display(), dst_dir.display()));
-    fs::create_dir_all(&dst_dir).map_err(|e| format!("Не удалось создать {}: {e}", dst_dir.display()))?;
+    fs::create_dir_all(&dst_dir).map_err(|e| format!("{} {}: {e}", tr("Не удалось создать", "Failed to create"), dst_dir.display()))?;
 
     for f in [
         "nvidiaProfileInspector.exe",
@@ -920,7 +932,7 @@ pub fn install_nvpi_tool<G: FnMut(&str)>(pkg_root: &Path, on_crt: &mut G) -> Res
         let dst = dst_dir.join(f);
         if src.is_file() {
             let bytes = fs::copy(&src, &dst)
-                .map_err(|e| format!("Не удалось скопировать {f}: {e}"))?;
+                .map_err(|e| format!("{} {f}: {e}", tr("Не удалось скопировать", "Failed to copy")))?;
             win32::log_line(&format!("NVPI copied {f} ({bytes} bytes)"));
         }
     }
@@ -960,7 +972,7 @@ fn install_vcpp_runtimes(pkg_root: &Path, sys: &SystemSummary, warnings: &mut Ve
         match win32::run_hidden(&exe, &["/q", "/norestart"]) {
             Ok((0 | 1638, _)) => {}
             Ok((3010, _)) => reboot = true,
-            Ok((rc, out)) => warnings.push(format!("{exe_name} вернул код {rc}: {}", out.trim())),
+            Ok((rc, out)) => warnings.push(format!("{exe_name} rc={rc}: {}", out.trim())),
             Err(e) => warnings.push(format!("{exe_name}: {e}")),
         }
     }
@@ -969,13 +981,13 @@ fn install_vcpp_runtimes(pkg_root: &Path, sys: &SystemSummary, warnings: &mut Ve
 
 fn register_arp_and_uninstaller(pkg_root: &Path, meta: &PackageMeta, opts: &InstallOptions) -> Result<(), String> {
     let app_dir = win32::program_files_64().join("OpenFrankenDriver");
-    fs::create_dir_all(&app_dir).map_err(|e| format!("Не удалось создать {}: {e}", app_dir.display()))?;
+    fs::create_dir_all(&app_dir).map_err(|e| format!("{} {}: {e}", tr("Не удалось создать", "Failed to create"), app_dir.display()))?;
 
     let uninst_exe = app_dir.join("uninstaller.exe");
     if let Ok(cur_exe) = std::env::current_exe() {
         if cur_exe != uninst_exe {
             fs::copy(&cur_exe, &uninst_exe)
-                .map_err(|e| format!("Не удалось скопировать uninstaller.exe: {e}"))?;
+                .map_err(|e| format!("{} uninstaller.exe: {e}", tr("Не удалось скопировать", "Failed to copy")))?;
         }
     }
 

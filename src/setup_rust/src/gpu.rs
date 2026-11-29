@@ -225,6 +225,20 @@ pub fn snapshot_oem_infs(windows_inf_dir: &Path) -> BTreeSet<String> {
     set
 }
 
+/// Extract language-independent `oem<digits>.inf` published names from `pnputil /add-driver` output.
+pub fn extract_oem_infs_from_output(output: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in output.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+        let low = tok.to_ascii_lowercase();
+        if let Some(mid) = low.strip_prefix("oem").and_then(|s| s.strip_suffix(".inf")) {
+            if !mid.is_empty() && mid.chars().all(|ch| ch.is_ascii_digit()) && !out.contains(&low) {
+                out.push(low);
+            }
+        }
+    }
+    out
+}
+
 /// Find NVIDIA Display / HDAudio / PPC OEM INFs directly in `C:\Windows\INF` without matching unrelated drivers.
 pub fn find_nvidia_oem_infs(windows_inf_dir: &Path) -> Vec<String> {
     find_matching_oem_infs(windows_inf_dir, false)
@@ -286,9 +300,11 @@ fn is_nvidia_inf(inf_path: &Path, display_only: bool) -> bool {
         || txt.contains("hdaudio\\func_01&ven_10de")
         || txt.contains("nvlddmkm.sys")
         || txt.contains("nvhda64v.sys")
+        || txt.contains("nvvad64v.sys")
         || txt.contains("ucmcxucsinvppc.sys")
         || txt.contains("nv_disp.cat")
         || txt.contains("nvhda.cat")
+        || txt.contains("nvvad.cat")
         || txt.contains("nvppc.cat")
 }
 
@@ -320,6 +336,10 @@ mod tests {
         let after: BTreeSet<String> = ["oem1.inf", "oem2.inf", "oem42.inf"].into_iter().map(String::from).collect();
         let diff: Vec<String> = after.difference(&before).cloned().collect();
         assert_eq!(diff, vec!["oem42.inf"]);
+        assert_eq!(
+            extract_oem_infs_from_output("Опубликованное имя: oem42.inf\r\nPublished Name: OEM7.inf"),
+            vec!["oem42.inf", "oem7.inf"]
+        );
     }
 
     #[test]
