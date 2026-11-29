@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod gpu;
+mod i18n;
 mod installer;
 mod json_mini;
 mod physx_manifest;
@@ -14,6 +15,7 @@ mod win32;
 
 use std::path::PathBuf;
 
+use crate::i18n::tr;
 use crate::installer::InstallOptions;
 
 fn resolve_package_root() -> PathBuf {
@@ -27,6 +29,8 @@ fn resolve_package_root() -> PathBuf {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    i18n::init_from_args(&args);
+
     let is_uninstall = args.iter().any(|a| {
         a.eq_ignore_ascii_case("--uninstall")
             || a.eq_ignore_ascii_case("-uninstall")
@@ -37,6 +41,22 @@ fn main() {
             || a.eq_ignore_ascii_case("-s")
             || a.eq_ignore_ascii_case("/silent")
     });
+
+    let _instance_mutex = match win32::acquire_single_instance_mutex(r"Local\OpenFrankenDriver_SetupMutex") {
+        Ok(h) => h,
+        Err(()) => {
+            let msg = tr(
+                "Установщик OpenFrankenDriver уже запущен.",
+                "OpenFrankenDriver Setup is already running.",
+            );
+            win32::log_line(msg);
+            if !is_silent {
+                win32::show_error_box("openfrankendriver", msg);
+            }
+            std::process::exit(1);
+        }
+    };
+
     let is_clean = args.iter().any(|a| {
         a.eq_ignore_ascii_case("--clean")
             || a.eq_ignore_ascii_case("-clean")

@@ -442,7 +442,7 @@ def build_rust_sfx_stub(repo_dir, ver_str):
     cfg = (
         ";!@OFD@!1\r\n"
         f"version={ver_str}\r\n"
-        f"install_dir=C:\\NVIDIA\\OpenFrankenDriver\\{ver_str}\r\n"
+        f"install_dir=%SystemDrive%\\NVIDIA\\OpenFrankenDriver\\{ver_str}\r\n"
         ";!@OFD_END@!\r\n"
     ).encode("utf-8")
     print(f"[+] Pure Rust SFX stub ready: PE={len(clean_pe)} bytes, Config={len(cfg)} bytes")

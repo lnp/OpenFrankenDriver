@@ -4,6 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::gpu;
+use crate::i18n::tr;
 use crate::physx_manifest;
 use crate::shortcut;
 use crate::win32::{self, RegView};
@@ -19,7 +20,7 @@ where
     win32::log_line("=== Starting OpenFrankenDriver Uninstall ===");
 
     // 1. Stop processes & container service
-    on_progress(15, "[1/5] Остановка служб и Панели управления NVIDIA...");
+    on_progress(15, tr("[1/5] Остановка служб и Панели управления NVIDIA...", "[1/5] Stopping services and NVIDIA Control Panel..."));
     win32::terminate_processes_by_name("nvcplui.exe");
     win32::terminate_processes_by_name("NvGpuUtilization.exe");
     win32::terminate_processes_by_name("nvidiaProfileInspector.exe");
@@ -27,21 +28,22 @@ where
     win32::stop_service("nvsvc", 5_000);
 
     // 2. Remove Win32 Control Panel Client + shortcuts + registry
-    on_progress(30, "[2/5] Удаление классической Панели управления NVIDIA...");
+    on_progress(30, tr("[2/5] Удаление классической Панели управления NVIDIA...", "[2/5] Removing classic NVIDIA Control Panel..."));
     remove_win32_nvcpl();
 
     // 3. Remove PhysX (files, x86/x64 registry, PATH)
-    on_progress(50, "[3/5] Удаление NVIDIA PhysX...");
+    on_progress(50, tr("[3/5] Удаление NVIDIA PhysX...", "[3/5] Removing NVIDIA PhysX..."));
     physx_manifest::uninstall();
 
-    // 4. Uninstall all NVIDIA Display & HDAudio OEM drivers via pnputil
-    on_progress(75, "[4/5] Удаление драйверов из DriverStore (pnputil)...");
+    // 4. Uninstall all NVIDIA Display, HDAudio & PPC OEM drivers via pnputil (with 30s timeout guard)
+    on_progress(75, tr("[4/5] Удаление драйверов из DriverStore (pnputil)...", "[4/5] Removing drivers from DriverStore (pnputil)..."));
     let pnputil = sys32.join("pnputil.exe");
     let oems = gpu::find_nvidia_oem_infs(&windows_inf_dir);
     for oem in oems {
-        match win32::run_hidden(&pnputil, &["/delete-driver", &oem, "/uninstall", "/force"]) {
-            Ok((3010, _)) => reboot_required = true,
-            Ok((rc, out)) if rc != 0 => {
+        match win32::run_hidden_timeout(&pnputil, &["/delete-driver", &oem, "/uninstall", "/force"], 30_000) {
+            Ok((3010, _, false)) => reboot_required = true,
+            Ok((_, _, true)) => win32::log_line(&format!("Warning: pnputil /delete-driver {oem} timed out 30s")),
+            Ok((rc, out, false)) if rc != 0 => {
                 win32::log_line(&format!("Warning: pnputil /delete-driver {oem} exited {rc}: {}", out.trim()));
             }
             Err(e) => win32::log_line(&format!("Warning: pnputil /delete-driver {oem}: {e}")),
@@ -51,7 +53,7 @@ where
     let _ = win32::remove_phantom_nvidia_devices();
 
     // 5. Clear NGXCore, _nvtopps, caches, and ARP entry
-    on_progress(92, "[5/5] Очистка реестра, кэшей шейдеров и записи удаления...");
+    on_progress(92, tr("[5/5] Очистка реестра, кэшей шейдеров и записи удаления...", "[5/5] Cleaning registry, shader caches, and ARP entry..."));
     win32::reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
     win32::reg_delete_tree(
         r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_nvtopps",
@@ -101,7 +103,7 @@ where
         let _ = fs::remove_dir_all(ra.join("NVIDIA").join("ComputeCache"));
     }
 
-    on_progress(100, "Удаление завершено.");
+    on_progress(100, tr("Удаление завершено.", "Uninstallation complete."));
     win32::log_line("=== Uninstall Complete ===");
     Ok(reboot_required)
 }

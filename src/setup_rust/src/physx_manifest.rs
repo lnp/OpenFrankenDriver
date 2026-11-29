@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::Path;
 
+use crate::i18n::tr;
 use crate::json_mini::{self, JsonValue};
 use crate::win32::{self, RegView};
 
@@ -96,7 +97,7 @@ pub fn install(pkg_root: &Path) -> Result<(), String> {
     let physx_dir = pkg_root.join("PhysX");
     let manifest_path = physx_dir.join("physx_manifest.json");
     let txt = fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("Не найден {}: {e}", manifest_path.display()))?;
+        .map_err(|e| format!("{}: {e}", tr("Не найден physx_manifest.json", "Missing physx_manifest.json")))?;
     let manifest = parse_manifest(&txt)?;
 
     let codes: Vec<&str> = manifest.upgrade_codes.iter().map(|s| s.as_str()).collect();
@@ -105,16 +106,16 @@ pub fn install(pkg_root: &Path) -> Result<(), String> {
     }
 
     let dst_root = physx_install_root();
-    fs::create_dir_all(&dst_root).map_err(|e| format!("Ошибка создания папки PhysX: {e}"))?;
+    fs::create_dir_all(&dst_root).map_err(|e| format!("{}: {e}", tr("Ошибка создания папки PhysX", "Failed to create PhysX folder")))?;
 
     for item in &manifest.copy_files {
         let src = physx_dir.join(&item.source);
         let dst = dst_root.join(&item.target);
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Ошибка создания {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
         if src.is_file() {
-            fs::copy(&src, &dst).map_err(|e| format!("Не удалось скопировать {}: {e}", item.source))?;
+            fs::copy(&src, &dst).map_err(|e| format!("{} {}: {e}", tr("Не удалось скопировать", "Failed to copy"), item.source))?;
         } else {
             win32::log_line(&format!("Warning: PhysX file missing in package: {}", src.display()));
         }
@@ -154,7 +155,10 @@ pub fn install(pkg_root: &Path) -> Result<(), String> {
     }
 
     if !dst_root.join("Common").join("PhysXLoader.dll").is_file() {
-        return Err("Confirm-install PhysX не пройден: отсутствует PhysXLoader.dll".to_string());
+        return Err(tr(
+            "Confirm-install PhysX не пройден: отсутствует PhysXLoader.dll",
+            "PhysX confirm-install failed: PhysXLoader.dll is missing",
+        ).to_string());
     }
 
     win32::log_line(&format!("PhysX {} installed successfully ({} files).", manifest.version, manifest.copy_files.len()));

@@ -170,6 +170,11 @@ extern "system" {
         lpTotalNumberOfBytes: *mut u64,
         lpTotalNumberOfFreeBytes: *mut u64,
     ) -> i32;
+    fn GetUserDefaultUILanguage() -> u16;
+    fn CreateMutexW(lpMutexAttributes: *const c_void, bInitialOwner: i32, lpName: *const u16) -> *mut c_void;
+    fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> *mut c_void;
+    fn CloseHandle(hObject: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
     fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
 
     fn CreateCompatibleDC(hdc: HDC) -> HDC;
@@ -283,6 +288,33 @@ const COL_DARK_BAR_TXT: u32 = rgb(13, 21, 13); // #0D150D
 const COL_WHITE: u32 = rgb(244, 246, 248);
 const COL_RED: u32 = rgb(166, 40, 44);
 const COL_RED_HOVER: u32 = rgb(198, 50, 55);
+
+static LANG_IS_RU: AtomicBool = AtomicBool::new(true);
+
+fn init_lang(args: &[String]) {
+    for a in args {
+        if a.eq_ignore_ascii_case("--lang=en") || a.eq_ignore_ascii_case("/lang=en") {
+            LANG_IS_RU.store(false, Ordering::Relaxed);
+            return;
+        }
+        if a.eq_ignore_ascii_case("--lang=ru") || a.eq_ignore_ascii_case("/lang=ru") {
+            LANG_IS_RU.store(true, Ordering::Relaxed);
+            return;
+        }
+    }
+    let primary = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
+    LANG_IS_RU.store(primary == 0x19, Ordering::Relaxed);
+}
+
+#[inline]
+fn tr(ru: &'static str, en: &'static str) -> &'static str {
+    if LANG_IS_RU.load(Ordering::Relaxed) { ru } else { en }
+}
+
+fn expand_system_drive(raw: &str) -> String {
+    let sys_drv = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    raw.replace("%SystemDrive%", &sys_drv).replace("%systemdrive%", &sys_drv)
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -410,7 +442,8 @@ fn inspect_sfx_exe(exe_path: &Path) -> Result<SfxMeta, String> {
 
     // Optional SFX config block between PE end and 7z signature: `;!@OFD@!1\n...\n;!@OFD_END@!`
     let mut version = parse_version_from_exe_name(exe_path);
-    let mut install_dir = PathBuf::from(format!(r"C:\NVIDIA\OpenFrankenDriver\{version}"));
+    let sys_drv = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let mut install_dir = PathBuf::from(format!(r"{sys_drv}\NVIDIA\OpenFrankenDriver\{version}"));
 
     let meta_slice = &overlay[..rel_7z];
     if let Ok(meta_txt) = std::str::from_utf8(meta_slice) {
@@ -424,8 +457,9 @@ fn inspect_sfx_exe(exe_path: &Path) -> Result<SfxMeta, String> {
                         version = v.trim().to_string();
                     }
                 } else if let Some(d) = line.strip_prefix("install_dir=") {
-                    if !d.trim().is_empty() {
-                        install_dir = PathBuf::from(d.trim());
+                    let expanded = expand_system_drive(d.trim());
+                    if !expanded.is_empty() {
+                        install_dir = PathBuf::from(expanded);
                     }
                 }
             }
@@ -533,7 +567,13 @@ struct UiShared {
 }
 
 fn log_sfx_line(msg: &str) {
-    let primary = PathBuf::from(r"C:\ProgramData\OpenFrankenDriver");
+    let prog_data = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let sys_drv = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+            PathBuf::from(format!(r"{sys_drv}\ProgramData"))
+        });
+    let primary = prog_data.join("OpenFrankenDriver");
     let log_path = if fs::create_dir_all(&primary).is_ok() {
         primary.join("setup.log")
     } else {
@@ -558,14 +598,42 @@ fn check_free_disk_space(target_dir: &Path, required_bytes: u64) -> Result<(), S
     if ok != 0 && avail < required_bytes {
         let need_mb = (required_bytes / (1024 * 1024)).max(1);
         let avail_mb = avail / (1024 * 1024);
-        return Err(format!(
-            "Недостаточно свободного места на диске для распаковки {}.\nТребуется: ~{} МБ (с запасом), доступно: {} МБ.",
-            probe.display(),
-            need_mb,
-            avail_mb
-        ));
+        return Err(if LANG_IS_RU.load(Ordering::Relaxed) {
+            format!(
+                "Недостаточно свободного места на диске для распаковки {}.\nТребуется: ~{} МБ (с запасом), доступно: {} МБ.",
+                probe.display(), need_mb, avail_mb
+            )
+        } else {
+            format!(
+                "Insufficient free disk space to extract into {}.\nRequired: ~{} MB (incl. headroom), Available: {} MB.",
+                probe.display(), need_mb, avail_mb
+            )
+        });
     }
     Ok(())
+}
+
+fn acquire_sfx_single_instance() -> Result<*mut c_void, String> {
+    let err_msg = tr(
+        "Установщик или распаковщик OpenFrankenDriver уже запущен.",
+        "OpenFrankenDriver extractor or setup is already running.",
+    );
+    unsafe {
+        let setup_m = OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, to_wide(r"Local\OpenFrankenDriver_SetupMutex").as_ptr());
+        if !setup_m.is_null() {
+            CloseHandle(setup_m);
+            return Err(err_msg.to_string());
+        }
+        let sfx_m = CreateMutexW(std::ptr::null(), 0, to_wide(r"Local\OpenFrankenDriver_SFXMutex").as_ptr());
+        if sfx_m.is_null() {
+            return Err("CreateMutexW failed".to_string());
+        }
+        if GetLastError() == 183 /* ERROR_ALREADY_EXISTS */ {
+            CloseHandle(sfx_m);
+            return Err(err_msg.to_string());
+        }
+        Ok(sfx_m)
+    }
 }
 
 fn extract_archive(
@@ -671,7 +739,7 @@ fn extract_archive(
     .map_err(|e| format!("Ошибка распаковки: {e}"))?;
 
     if cancelled || shared.cancel.load(Ordering::Relaxed) {
-        return Err("Распаковка отменена пользователем.".to_string());
+        return Err(tr("Распаковка отменена пользователем.", "Extraction cancelled by user.").to_string());
     }
     Ok(())
 }
@@ -929,7 +997,7 @@ unsafe fn render_sfx_03e(hdc: HDC, cw: i32, ch: i32, st: &mut AppState) {
 
     let cursor_on = ((t * 3.0) as u64).is_multiple_of(2);
     let base_cur = if cur_file.is_empty() {
-        "[..] Подготовка архива...".to_string()
+        tr("[..] Подготовка архива...", "[..] Preparing archive...").to_string()
     } else {
         format!("[..] {cur_file}")
     };
@@ -954,7 +1022,8 @@ unsafe fn render_sfx_03e(hdc: HDC, cw: i32, ch: i32, st: &mut AppState) {
     let pct = (frac * 100.0).floor().min(100.0) as u32;
     let mb_done = done_b / (1024 * 1024);
     let mb_tot = (total_b / (1024 * 1024)).max(1);
-    let stat_txt = format!("{pct}%  •  {mb_done}/{mb_tot} МБ");
+    let unit = tr("МБ", "MB");
+    let stat_txt = format!("{pct}%  •  {mb_done}/{mb_tot} {unit}");
 
     let bar_rc = RECT {
         left: pad_x,
@@ -1341,7 +1410,7 @@ fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>)
                 MessageBoxW(
                     std::ptr::null_mut(),
                     to_wide(&err_msg).as_ptr(),
-                    to_wide("openfrankendriver — Ошибка распаковки").as_ptr(),
+                    to_wide(tr("openfrankendriver — Ошибка распаковки", "openfrankendriver — Extraction Error")).as_ptr(),
                     MB_OK | MB_ICONERROR,
                 );
             }
@@ -1369,11 +1438,12 @@ fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>)
                 MessageBoxW(
                     std::ptr::null_mut(),
                     to_wide(&format!(
-                        "Не удалось запустить {}:\n{e}",
+                        "{} {}:\n{e}",
+                        tr("Не удалось запустить", "Failed to launch"),
                         setup_exe.display()
                     ))
                     .as_ptr(),
-                    to_wide("openfrankendriver — Ошибка запуска").as_ptr(),
+                    to_wide(tr("openfrankendriver — Ошибка запуска", "openfrankendriver — Launch Error")).as_ptr(),
                     MB_OK | MB_ICONERROR,
                 );
             }
@@ -1384,11 +1454,31 @@ fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>)
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    init_lang(&args);
+
     let is_silent = args.iter().any(|a| {
         a.eq_ignore_ascii_case("--silent")
             || a.eq_ignore_ascii_case("-s")
             || a.eq_ignore_ascii_case("/silent")
     });
+
+    let _sfx_mutex = match acquire_sfx_single_instance() {
+        Ok(h) => h,
+        Err(msg) => {
+            log_sfx_line(&msg);
+            if !is_silent {
+                unsafe {
+                    MessageBoxW(
+                        std::ptr::null_mut(),
+                        to_wide(&msg).as_ptr(),
+                        to_wide("openfrankendriver").as_ptr(),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            }
+            std::process::exit(1);
+        }
+    };
 
     let exe_path = match std::env::current_exe() {
         Ok(p) => p,
@@ -1661,6 +1751,13 @@ mod tests {
         fs::write(&fpath, b"new").unwrap();
         assert_eq!(fs::read(&fpath).unwrap(), b"new");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn expands_system_drive_in_sfx_install_dir() {
+        let out = expand_system_drive(r"%SystemDrive%\NVIDIA\OpenFrankenDriver\621.40");
+        assert!(!out.contains("%SystemDrive%"));
+        assert!(out.ends_with(r"\NVIDIA\OpenFrankenDriver\621.40"));
     }
 
     #[test]

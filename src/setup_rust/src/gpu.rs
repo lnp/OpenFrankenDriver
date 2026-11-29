@@ -48,6 +48,7 @@ pub fn load_package_meta(pkg_root: &Path) -> PackageMeta {
 pub struct SystemSummary {
     pub gpu_names: Vec<String>,
     pub hwids: Vec<String>,
+    pub has_ppc_hw: bool,
     pub current_driver_version: Option<String>,
     pub openfranken_installed_version: Option<String>,
     pub vc_x64_ok: bool,
@@ -58,9 +59,19 @@ pub fn detect_system_summary() -> SystemSummary {
     let devs = win32::enum_pci_nvidia_devices(true);
     let mut gpu_names = Vec::new();
     let mut hwids = Vec::new();
+    let mut has_ppc_hw = false;
     let mut current_ver: Option<String> = None;
 
     for dev in devs {
+        for h in &dev.hwids {
+            let up = h.to_ascii_uppercase();
+            if up.contains("DEV_1AD7") || up.contains("DEV_1AD9") || up.contains("DEV_1ADB") || up.contains("DEV_1AED") {
+                has_ppc_hw = true;
+            }
+        }
+        if !dev.is_display_gpu {
+            continue;
+        }
         if !dev.desc.is_empty() && !gpu_names.contains(&dev.desc) {
             gpu_names.push(dev.desc.clone());
         }
@@ -86,6 +97,7 @@ pub fn detect_system_summary() -> SystemSummary {
     SystemSummary {
         gpu_names,
         hwids,
+        has_ppc_hw,
         current_driver_version: current_ver,
         openfranken_installed_version: of_ver,
         vc_x64_ok: is_vcpp_installed(r"HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X64", RegView::Native64),
@@ -213,8 +225,17 @@ pub fn snapshot_oem_infs(windows_inf_dir: &Path) -> BTreeSet<String> {
     set
 }
 
-/// Find NVIDIA Display / HDAudio OEM INFs directly in `C:\Windows\INF` without parsing CP866 pnputil text.
+/// Find NVIDIA Display / HDAudio / PPC OEM INFs directly in `C:\Windows\INF` without matching unrelated drivers.
 pub fn find_nvidia_oem_infs(windows_inf_dir: &Path) -> Vec<String> {
+    find_matching_oem_infs(windows_inf_dir, false)
+}
+
+/// Find ONLY NVIDIA Display OEM INFs (`Display` class + NVIDIA binary/HWID/provider), leaving Audio/PPC intact.
+pub fn find_nvidia_display_oem_infs(windows_inf_dir: &Path) -> Vec<String> {
+    find_matching_oem_infs(windows_inf_dir, true)
+}
+
+fn find_matching_oem_infs(windows_inf_dir: &Path, display_only: bool) -> Vec<String> {
     let mut matched = Vec::new();
     if let Ok(entries) = fs::read_dir(windows_inf_dir) {
         for ent in entries.flatten() {
@@ -226,7 +247,7 @@ pub fn find_nvidia_oem_infs(windows_inf_dir: &Path) -> Vec<String> {
             if !(low.starts_with("oem") && low.ends_with(".inf")) {
                 continue;
             }
-            if is_nvidia_display_or_hdaudio_inf(&p) {
+            if is_nvidia_inf(&p, display_only) {
                 matched.push(low);
             }
         }
@@ -235,21 +256,40 @@ pub fn find_nvidia_oem_infs(windows_inf_dir: &Path) -> Vec<String> {
     matched
 }
 
-fn is_nvidia_display_or_hdaudio_inf(inf_path: &Path) -> bool {
+fn is_nvidia_inf(inf_path: &Path, display_only: bool) -> bool {
     let Ok(bytes) = fs::read(inf_path) else {
         return false;
     };
-    let slice = &bytes[..bytes.len().min(64 * 1024)];
+    let slice = &bytes[..bytes.len().min(96 * 1024)];
     let txt = decode_inf_text(slice).to_ascii_lowercase();
-    let is_nv = txt.contains("nvidia") || txt.contains("nv_disp") || txt.contains("nvhda");
-    let is_target_class = txt.contains("{4d36e968-e325-11ce-bfc1-08002be10318}") // Display
-        || txt.contains("{4d36e96c-e325-11ce-bfc1-08002be10318}") // MEDIA (HDAudio)
-        || txt.contains("{36fc9e60-c465-11cf-8056-444553540000}") // USB (UCSI PPC)
+
+    let is_display_class = txt.contains("{4d36e968-e325-11ce-bfc1-08002be10318}")
         || txt.contains("class       = display")
         || txt.contains("class=display")
+        || txt.contains("class = display");
+    let is_media_or_usb = txt.contains("{4d36e96c-e325-11ce-bfc1-08002be10318}")
+        || txt.contains("{36fc9e60-c465-11cf-8056-444553540000}");
+
+    if display_only {
+        if !is_display_class {
+            return false;
+        }
+        return txt.contains("pci\\ven_10de")
+            || txt.contains("nvlddmkm.sys")
+            || txt.contains("nv_disp.cat");
+    }
+
+    if !(is_display_class || is_media_or_usb) {
+        return false;
+    }
+    txt.contains("pci\\ven_10de")
+        || txt.contains("hdaudio\\func_01&ven_10de")
+        || txt.contains("nvlddmkm.sys")
         || txt.contains("nvhda64v.sys")
-        || txt.contains("ucmcxucsinvppc.sys");
-    is_nv && is_target_class
+        || txt.contains("ucmcxucsinvppc.sys")
+        || txt.contains("nv_disp.cat")
+        || txt.contains("nvhda.cat")
+        || txt.contains("nvppc.cat")
 }
 
 #[cfg(test)]
@@ -280,5 +320,37 @@ mod tests {
         let after: BTreeSet<String> = ["oem1.inf", "oem2.inf", "oem42.inf"].into_iter().map(String::from).collect();
         let diff: Vec<String> = after.difference(&before).cloned().collect();
         assert_eq!(diff, vec!["oem42.inf"]);
+    }
+
+    #[test]
+    fn rejects_third_party_media_inf_mentioning_nvidia_in_comment() {
+        let dir = std::env::temp_dir().join(format!("ofd_inf_flt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fake_third_party = dir.join("oem90.inf");
+        fs::write(
+            &fake_third_party,
+            "; Works great with NVIDIA HDMI monitors\r\n[Version]\r\nClassGUID = {4D36E96C-E325-11CE-BFC1-08002BE10318}\r\nProvider = Realtek\r\n",
+        ).unwrap();
+        assert!(!is_nvidia_inf(&fake_third_party, false));
+
+        let real_hda = dir.join("oem91.inf");
+        fs::write(
+            &real_hda,
+            "[Version]\r\nClassGUID = {4D36E96C-E325-11CE-BFC1-08002BE10318}\r\nCatalogFile = nvhda.cat\r\n[Models]\r\nHDAUDIO\\FUNC_01&VEN_10DE&DEV_0099\r\n",
+        ).unwrap();
+        assert!(is_nvidia_inf(&real_hda, false));
+        assert!(!is_nvidia_inf(&real_hda, true));
+
+        let real_disp = dir.join("oem92.inf");
+        fs::write(
+            &real_disp,
+            "[Version]\r\nClass = Display\r\nClassGUID = {4D36E968-E325-11CE-BFC1-08002BE10318}\r\n[Models]\r\nPCI\\VEN_10DE&DEV_249D\r\n",
+        ).unwrap();
+        assert!(is_nvidia_inf(&real_disp, false));
+        assert!(is_nvidia_inf(&real_disp, true));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

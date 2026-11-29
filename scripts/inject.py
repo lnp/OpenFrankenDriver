@@ -7,6 +7,21 @@ import re
 SEC_17134 = "nvidia_devices.ntamd64.10.0...17134"
 SEC_26200 = "nvidia_devices.ntamd64.10.0...26200"
 
+# Ordered fallback donor HWIDs per template architecture in case NVIDIA retires a single old donor SKU.
+FALLBACK_DONORS = {
+    "PCI\\VEN_10DE&DEV_1E04": ["PCI\\VEN_10DE&DEV_1E07", "PCI\\VEN_10DE&DEV_1E84", "PCI\\VEN_10DE&DEV_1F08"],
+    "PCI\\VEN_10DE&DEV_2182": ["PCI\\VEN_10DE&DEV_2184", "PCI\\VEN_10DE&DEV_2187", "PCI\\VEN_10DE&DEV_1F91"],
+    "PCI\\VEN_10DE&DEV_1F36&SUBSYS_10501028": ["PCI\\VEN_10DE&DEV_1F08", "PCI\\VEN_10DE&DEV_1F02"],
+    "PCI\\VEN_10DE&DEV_2204": ["PCI\\VEN_10DE&DEV_2206", "PCI\\VEN_10DE&DEV_2208", "PCI\\VEN_10DE&DEV_2216"],
+    "PCI\\VEN_10DE&DEV_2230&SUBSYS_145910DE": ["PCI\\VEN_10DE&DEV_2484", "PCI\\VEN_10DE&DEV_2488"],
+    "PCI\\VEN_10DE&DEV_2507": ["PCI\\VEN_10DE&DEV_2504", "PCI\\VEN_10DE&DEV_2582"],
+    "PCI\\VEN_10DE&DEV_2689": ["PCI\\VEN_10DE&DEV_2684", "PCI\\VEN_10DE&DEV_2704"],
+    "PCI\\VEN_10DE&DEV_2684": ["PCI\\VEN_10DE&DEV_2704", "PCI\\VEN_10DE&DEV_2782"],
+    "PCI\\VEN_10DE&DEV_27B0&SUBSYS_16FA10DE": ["PCI\\VEN_10DE&DEV_2782", "PCI\\VEN_10DE&DEV_2786"],
+    "PCI\\VEN_10DE&DEV_26B1&SUBSYS_16A110DE": ["PCI\\VEN_10DE&DEV_2684", "PCI\\VEN_10DE&DEV_2704"],
+    "PCI\\VEN_10DE&DEV_2B85": ["PCI\\VEN_10DE&DEV_2B87", "PCI\\VEN_10DE&DEV_2C02", "PCI\\VEN_10DE&DEV_2684"],
+}
+
 
 def _parse_inf_sections(lines):
     """Parse INF lines into a lowercase section-name -> list of stripped lines map."""
@@ -22,8 +37,23 @@ def _parse_inf_sections(lines):
     return sections
 
 
+def _find_donor_section(hwid_to_section, donor_hwid):
+    """Find matching INF SectionXXX by exact donor HWID, base VEN+DEV prefix, or fallback donors."""
+    up = donor_hwid.upper()
+    if up in hwid_to_section:
+        return hwid_to_section[up]
+    for fb in FALLBACK_DONORS.get(up, []):
+        if fb in hwid_to_section:
+            return hwid_to_section[fb]
+    base_dev = up.split("&SUBSYS_", 1)[0]
+    for inf_hw, sec in hwid_to_section.items():
+        if inf_hw == base_dev or inf_hw.startswith(base_dev + "&"):
+            return sec
+    return None
+
+
 def _build_section_map(table_lines, templates, all_sections):
-    """Resolve logical SectionXXX names to actual INF sections via donor HWIDs."""
+    """Resolve logical SectionXXX names to actual INF sections via donor HWIDs and fallbacks."""
     hwid_to_section = {}
     for line in table_lines:
         m = re.search(r"=\s*(Section\d+)\s*,\s*(PCI\\VEN_10DE&[^\s;]+)", line, re.I)
@@ -32,7 +62,7 @@ def _build_section_map(table_lines, templates, all_sections):
 
     resolved = {}
     for fallback_sec, donor_hwid in templates.items():
-        actual = hwid_to_section.get(donor_hwid.upper())
+        actual = _find_donor_section(hwid_to_section, donor_hwid)
         if actual:
             resolved[fallback_sec] = actual
         elif fallback_sec.lower() in all_sections:
@@ -80,8 +110,13 @@ def _collect_rm_addreg_sections(target_install_sections, all_sections):
     return rm_sections
 
 
+def _os_build_from_section(sec_lower):
+    m = re.search(r"\.\.\.(\d+)$", sec_lower)
+    return int(m.group(1)) if m else 0
+
+
 def inject(src_inf, dst_inf=None, db_path=None):
-    """Patch nv_dispi.inf with mutant GPU HWIDs, model strings, and RM1457588 bypass."""
+    """Patch nv_dispi.inf dynamically across all NVIDIA_Devices NTamd64 OS tables + RM1457588 bypass."""
     if dst_inf is None:
         dst_inf = src_inf
 
@@ -104,24 +139,33 @@ def inject(src_inf, dst_inf=None, db_path=None):
         lines = f.readlines()
 
     all_sections = _parse_inf_sections(lines)
-    if SEC_17134 not in all_sections or SEC_26200 not in all_sections:
-        raise RuntimeError("Target NVIDIA_Devices sections missing from nv_dispi.inf!")
+    # Match [NVIDIA_Devices.NTamd64.10.0...17134], [...26200], and any future Windows builds [...28xxx]
+    device_tables = [
+        sec for sec in all_sections
+        if sec.startswith("nvidia_devices.ntamd64.10.0")
+    ]
+    if not device_tables:
+        raise RuntimeError("No [NVIDIA_Devices.NTamd64.10.0...] sections found in nv_dispi.inf!")
 
-    map_17134 = _build_section_map(all_sections[SEC_17134], templates.get("devices_17134", {}), all_sections)
-    map_26200 = _build_section_map(all_sections[SEC_26200], templates.get("devices_26200", {}), all_sections)
+    table_injections = {}
+    used_install_sections = set()
+    for sec in device_tables:
+        build_num = _os_build_from_section(sec)
+        use_modern = (sec == SEC_26200) or (build_num >= 26200)
+        tbl_key = "devices_26200" if use_modern else "devices_17134"
+        dev_list = devices_26200 if use_modern else devices_17134
+        sec_map = _build_section_map(all_sections[sec], templates.get(tbl_key, {}), all_sections)
+        rewritten = _rewrite_device_lines(dev_list, sec_map, tbl_key)
+        table_injections[sec] = (build_num, rewritten)
+        used_install_sections.update(target_sec for _, target_sec in rewritten)
 
-    entries_17134 = _rewrite_device_lines(devices_17134, map_17134, "devices_17134")
-    entries_26200 = _rewrite_device_lines(devices_26200, map_26200, "devices_26200")
-
-    used_install_sections = {sec for _, sec in entries_17134 + entries_26200}
     rm_sections = _collect_rm_addreg_sections(used_install_sections, all_sections)
     pending_rm = set(rm_sections)
 
     new_lines = []
     current_sec = None
     has_rm_in_current = False
-    injected_17134 = False
-    injected_26200 = False
+    injected_tables = {}
 
     for line in lines:
         s = line.strip()
@@ -141,26 +185,17 @@ def inject(src_inf, dst_inf=None, db_path=None):
             current_sec = sec
             has_rm_in_current = False
 
-            if sec_lower == SEC_17134:
+            if sec_lower in table_injections:
+                build_num, entries = table_injections[sec_lower]
+                label = f"OS >= {build_num}" if build_num >= 26200 else f"OS < 26200 ({build_num or 'base'})"
                 new_lines.append(line)
                 new_lines.append("; ====================================================================\n")
-                new_lines.append(f"; OpenFrankenDriver: {len(entries_17134)} Mutant / Laptop GPU entries for OS < 26200\n")
+                new_lines.append(f"; OpenFrankenDriver: {len(entries)} Mutant / Laptop GPU entries for {label}\n")
                 new_lines.append("; ====================================================================\n")
-                for dev_line, _ in entries_17134:
+                for dev_line, _ in entries:
                     new_lines.append(dev_line)
                 new_lines.append("; ====================================================================\n\n")
-                injected_17134 = True
-                continue
-
-            if sec_lower == SEC_26200:
-                new_lines.append(line)
-                new_lines.append("; ====================================================================\n")
-                new_lines.append(f"; OpenFrankenDriver: {len(entries_26200)} Mutant / Laptop GPU entries for OS >= 26200 (24H2+)\n")
-                new_lines.append("; ====================================================================\n")
-                for dev_line, _ in entries_26200:
-                    new_lines.append(dev_line)
-                new_lines.append("; ====================================================================\n\n")
-                injected_26200 = True
+                injected_tables[sec_lower] = len(entries)
                 continue
 
             new_lines.append(line)
@@ -176,8 +211,8 @@ def inject(src_inf, dst_inf=None, db_path=None):
             new_lines.append("HKR,,RM1457588,%REG_DWORD%,1\n")
         pending_rm.remove(current_sec.lower())
 
-    if not injected_17134 or not injected_26200:
-        raise RuntimeError(f"INF injection failed (17134={injected_17134}, 26200={injected_26200})")
+    if len(injected_tables) != len(table_injections):
+        raise RuntimeError(f"INF injection mismatch: expected {list(table_injections)}, got {list(injected_tables)}")
     if pending_rm:
         raise RuntimeError(f"Failed to inject RM1457588 into sections: {sorted(pending_rm)}")
 
@@ -192,8 +227,8 @@ def inject(src_inf, dst_inf=None, db_path=None):
         f.writelines(new_lines)
 
     print(f"[+] INF Patch Complete: {dst_inf}")
-    print(f"    - Injected into [17134]: {injected_17134} ({len(entries_17134)} entries)")
-    print(f"    - Injected into [26200]: {injected_26200} ({len(entries_26200)} entries)")
+    for sec_name, cnt in injected_tables.items():
+        print(f"    - Injected into [{sec_name}]: True ({cnt} entries)")
     print(f"    - Model strings added: {len(strings)}")
     print(f"    - Error 43 bypass (RM1457588) verified in: {sorted(rm_sections)}")
 

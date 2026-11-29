@@ -69,7 +69,8 @@ NVIDIA меняет внутренние номера секций (`Section005`
 
 | Модуль | Ответственность |
 | --- | --- |
-| [`main.rs`](../src/setup_rust/src/main.rs) | Точка входа, разбор CLI-ключей (`--silent`, `--clean`, `--nvpi`, `--no-wu-block`, `--uninstall`) |
+| [`main.rs`](../src/setup_rust/src/main.rs) | Точка входа, Single-Instance Mutex, локализация (`--lang=ru|en`), разбор CLI-ключей (`--silent`, `--clean`, `--nvpi`, `--no-wu-block`, `--uninstall`) |
+| [`i18n.rs`](../src/setup_rust/src/i18n.rs) | Автоопределение языка интерфейса (`GetUserDefaultUILanguage`) и перевод строк RU/EN |
 | [`installer.rs`](../src/setup_rust/src/installer.rs) | 10-шаговый пайплайн установки и безопасная чистка OEM INF после stage нового пакета |
 | [`gpu.rs`](../src/setup_rust/src/gpu.rs) | Выбор подходящего INF через Hardware ID видеокарты (`select_display_inf`), обнаружение OEM INF и системных параметров |
 | [`physx_manifest.rs`](../src/setup_rust/src/physx_manifest.rs) | Декларативная установка и удаление PhysX-библиотек и веток реестра `x86`/`x64` из `physx_manifest.json` |
@@ -84,7 +85,7 @@ NVIDIA меняет внутренние номера секций (`Section005`
 2. Установка `FrankenDriver\FrankenDriver.cer` в системные хранилища сертификатов (`Root`, `CA`, `TrustedPublisher`; ошибка `Root` или `TrustedPublisher` останавливает установку с точной диагностикой).
 3. Предварительная настройка политик до запуска PnP: `DisableLoad=1` для плагинов контейнера (`_nvtopps`, `_DisplayDriverRAS`, `NvProfileUpdaterPlugin`), защита от перезаписи через Windows Update (`ExcludeWUDriversInQualityUpdate=1`, `SearchOrderConfig=0`) и флаги `NVTweak` (`EnableNvcplUIOnDCH`, подавление `DeleteControlPanelClient`).
 4. Удаление конфликтующих Store AppX-пакетов `NVIDIAControlPanel` и старого MSI-пакета PhysX.
-5. Сначала проверка/staging видеодрайвера в DriverStore (`pnputil /add-driver <inf>`), затем (при `--clean`) безопасное удаление старых `oem*.inf` (с фиксацией кода `3010`) и финальная установка `pnputil /add-driver <inf> /install` (при ошибке — автоматический откат добавленного OEM INF).
+5. Сначала проверка/staging видеодрайвера в DriverStore (`pnputil /add-driver <inf>`), затем чистка старых OEM INF (`Clean Install` удаляет Display/Audio/PPC; обычное обновление удаляет прежние Display OEM INF для защиты от перепривязки на WHQL) и финальная установка `pnputil /add-driver <inf> /install` (при ошибке — автоматический откат добавленного OEM INF).
 7. Обновление `NGXCore` (`nvngx_update.exe -forced_update` с жёстким таймаутом 4 секунды), проверка режима прерываний MSI, удаление зависших корневых устройств (`ROOT\NVMODULETRACKER`, `ROOT\NVVHCI`) и подтверждение рабочего статуса устройства (с немедленным откатом OEM INF при обнаружении Error 43 / Code 52).
 8. Установка `HDAudio\nvhda.inf`, USB-C контроллера `PPC\nvppc.inf` (только при наличии VirtualLink RTX 20xx на шине PCI), декларативное развёртывание `PhysX` через `physx_manifest.json`, опциональная установка **NVIDIA Profile Inspector v3.0.2.1** и при необходимости **VC++ Redistributable 2015–2022 (`x64`/`x86`)**.
 9. Копирование `C:\Program Files\OpenFrankenDriver\uninstaller.exe` и регистрация в «Установленных приложениях» Windows (`HKLM\...\Uninstall\OpenFrankenDriver`).

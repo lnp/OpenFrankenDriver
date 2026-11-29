@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::gpu::{self, PackageMeta, SystemSummary};
+use crate::i18n::tr;
 use crate::physx_manifest;
 use crate::shortcut;
 use crate::win32::{self, RegView};
@@ -54,7 +55,10 @@ where
     G: FnMut(&str),
 {
     if win32::is_safe_mode() {
-        return Err("Установка видеодрайвера в безопасном режиме (Safe Mode) не поддерживается.".to_string());
+        return Err(tr(
+            "Установка видеодрайвера в безопасном режиме (Safe Mode) не поддерживается.",
+            "GPU driver installation in Windows Safe Mode is not supported.",
+        ).to_string());
     }
 
     let mut reboot_required = false;
@@ -76,7 +80,7 @@ where
     }
 
     // Step 1: Stop active tray/CPL processes in ALL modes; prepare clean-install folders/reg safely BEFORE touching DriverStore
-    on_progress(5, "[1/10] Подготовка системы и очистка кэшей...");
+    on_progress(5, tr("[1/10] Подготовка системы и очистка кэшей...", "[1/10] Preparing system & purging caches..."));
     win32::terminate_processes_by_name("nvcplui.exe");
     win32::terminate_processes_by_name("NvGpuUtilization.exe");
     win32::terminate_processes_by_name("nvidiaProfileInspector.exe");
@@ -95,11 +99,14 @@ where
     on_crt("CACHE.PURGE:NV+GL+DRS");
 
     // Step 2: Import FrankenDriver certificate into Root, CA, TrustedPublisher (Root & TrustedPublisher are mandatory for PnP)
-    on_progress(12, "[2/10] Импорт сертификата подписи каталога...");
+    on_progress(12, tr("[2/10] Импорт сертификата подписи каталога...", "[2/10] Importing catalog signing certificate..."));
     let cer = pkg_root.join("FrankenDriver").join("FrankenDriver.cer");
     if !cer.is_file() {
         on_crt("CERT:MISSING");
-        return Err("Сертификат FrankenDriver.cer не найден в пакете установки.".to_string());
+        return Err(tr(
+            "Сертификат FrankenDriver.cer не найден в пакете установки.",
+            "FrankenDriver.cer was not found inside the installer package.",
+        ).to_string());
     }
     let certutil = sys32.join("certutil.exe");
     let cer_str = cer.to_string_lossy().into_owned();
@@ -109,19 +116,19 @@ where
             Ok((0, _, false)) => on_crt(&format!("CERT[{store}]=0x0")),
             Ok((_, _, true)) => {
                 on_crt(&format!("CERT[{store}]=TIMEOUT"));
-                let msg = format!("Не удалось импортировать сертификат в хранилище {store}: таймаут certutil (15с).");
+                let msg = format!("{}: certutil ({store}) timeout 15s", tr("Не удалось импортировать сертификат", "Certificate import failed"));
                 if required { return Err(msg); }
                 warnings.push(msg);
             }
             Ok((rc, out, false)) => {
                 on_crt(&format!("CERT[{store}]=ERR({rc})"));
-                let msg = format!("Не удалось импортировать сертификат в хранилище {store} (код {rc}): {}", out.trim());
+                let msg = format!("{} ({store}, rc={rc}): {}", tr("Не удалось импортировать сертификат", "Certificate import failed"), out.trim());
                 if required { return Err(msg); }
                 warnings.push(msg);
             }
             Err(e) => {
                 on_crt(&format!("CERT[{store}]=FAIL"));
-                let msg = format!("Ошибка запуска certutil для {store}: {e}");
+                let msg = format!("certutil ({store}): {e}");
                 if required { return Err(msg); }
                 warnings.push(msg);
             }
@@ -129,7 +136,7 @@ where
     }
 
     // Step 3: Pre-configure telemetry container plugin DisableLoad=1, NVTweak flags, and optional Windows Update driver block
-    on_progress(18, "[3/10] Отключение телеметрии контейнера и настройка политик...");
+    on_progress(18, tr("[3/10] Отключение телеметрии контейнера и настройка политик...", "[3/10] Disabling telemetry plugins & applying policies..."));
     for svc_sub in [
         r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_nvtopps",
         r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\NvTopps",
@@ -149,30 +156,29 @@ where
     }
 
     // Step 4: Remove conflicting Store NVCPL AppX & InstalledPfns key if Store NVCPL exists
-    on_progress(24, "[4/10] Проверка конфликтующего Store AppX Панели управления...");
+    on_progress(24, tr("[4/10] Проверка конфликтующего Store AppX Панели управления...", "[4/10] Checking conflicting Store Control Panel AppX..."));
     on_crt("APPX.SCAN:NVIDIAControlPanel");
     let appx_msg = remove_store_nvcpl_if_present(&sys32);
     on_crt(appx_msg);
 
     // Step 5: Remove old NGXCore keys before installing Display.Driver, then install via pnputil
-    on_progress(32, "[5/10] Установка видеодрайвера NVIDIA (pnputil)...");
+    on_progress(32, tr("[5/10] Установка видеодрайвера NVIDIA (pnputil)...", "[5/10] Installing NVIDIA Display Driver (pnputil)..."));
     win32::reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
     on_crt("REG.DEL:NGXCore");
 
     let display_dir = pkg_root.join("Display.Driver");
     let target_inf = gpu::select_display_inf(&display_dir, &sys.hwids);
     if !target_inf.is_file() {
-        return Err(format!("Не найден INF-файл видеодрайвера: {}", target_inf.display()));
+        return Err(format!("{}: {}", tr("Не найден INF-файл видеодрайвера", "Display INF not found"), target_inf.display()));
     }
     let inf_name = target_inf.file_name().and_then(|n| n.to_str()).unwrap_or("nv_dispi.inf");
     on_crt(&format!("MATCH.INF=>{inf_name}"));
-    on_crt("PNP.ADD:/install");
 
     let before_infs = gpu::snapshot_oem_infs(&windows_inf_dir);
     let pnputil = sys32.join("pnputil.exe");
     let inf_arg = target_inf.to_string_lossy().into_owned();
 
-    // Stage into DriverStore FIRST so signature / catalog / file integrity is verified before Clean Install deletes old OEMs
+    // Stage into DriverStore FIRST so signature / catalog / file integrity is verified before touching old OEMs
     on_crt("PNP.STAGE:/add-driver");
     let (stage_rc, stage_out) = win32::run_hidden(&pnputil, &["/add-driver", &inf_arg])?;
     match stage_rc {
@@ -181,7 +187,8 @@ where
         other => {
             on_crt(&format!("PNP.STAGE_ERR[{other}]"));
             return Err(format!(
-                "pnputil отклонил пакет {} на этапе проверки (код {other}):\n{}",
+                "{} {} (rc={other}):\n{}",
+                tr("pnputil отклонил пакет", "pnputil rejected driver package"),
                 target_inf.display(),
                 stage_out.trim()
             ));
@@ -190,10 +197,11 @@ where
     let after_stage_infs = gpu::snapshot_oem_infs(&windows_inf_dir);
     let newly_staged_infs: Vec<String> = after_stage_infs.difference(&before_infs).cloned().collect();
 
+    // Clean mode purges Display+Audio+PPC; normal upgrade purges older Display OEM INFs so WHQL never outranks us later
+    if purge_old_nvidia_oems(&windows_inf_dir, &pnputil, &newly_staged_infs, !opts.clean_install, &mut on_crt) {
+        reboot_required = true;
+    }
     if opts.clean_install {
-        if purge_old_nvidia_oems(&windows_inf_dir, &pnputil, &newly_staged_infs, &mut on_crt) {
-            reboot_required = true;
-        }
         let _ = win32::remove_phantom_nvidia_devices();
     }
 
@@ -229,7 +237,8 @@ where
         other => {
             on_crt(&format!("PNP.ERR[{other}]"));
             return Err(format!(
-                "pnputil вернул ошибку {other} при установке {}:\n{}",
+                "{} {other} ({}):\n{}",
+                tr("pnputil вернул ошибку", "pnputil failed with code"),
                 target_inf.display(),
                 pnp_out.trim()
             ));
@@ -240,10 +249,10 @@ where
     win32::log_line(&format!("New oem*.inf after Display install: {:?}", newly_added_infs));
     let oem_label = newly_added_infs.first().map(|s| s.as_str()).unwrap_or("nv_dispi");
     on_crt(&format!("PNP.MOUNT:+{oem_label}[0x0]"));
-    installed.push(format!("Видеодрайвер NVIDIA {}", meta.driver_version));
+    installed.push(format!("{} {}", tr("Видеодрайвер NVIDIA", "NVIDIA Display Driver"), meta.driver_version));
 
     // Step 6: NGXCore + nvngx_update.exe -forced_update (4s timeout) + MSI Interrupt fix + Dangling devices + Confirm-install
-    on_progress(52, "[6/10] Настройка DLSS / NGXCore и проверка прерываний...");
+    on_progress(52, tr("[6/10] Настройка DLSS / NGXCore и проверка прерываний...", "[6/10] Configuring DLSS / NGXCore & checking interrupts..."));
     if let Err(e) = configure_ngx_core(&newly_added_infs, &windows_inf_dir, &mut on_crt) {
         warnings.push(e);
     }
@@ -266,11 +275,7 @@ where
 
     // Optional USB Type-C Policy Controller for Turing RTX 20xx VirtualLink GPUs
     let ppc_inf = pkg_root.join("PPC").join("nvppc.inf");
-    let has_ppc_hw = sys.hwids.iter().any(|h| {
-        let up = h.to_ascii_uppercase();
-        up.contains("DEV_1AD7") || up.contains("DEV_1AD9") || up.contains("DEV_1ADB") || up.contains("DEV_1AED")
-    });
-    if has_ppc_hw && ppc_inf.is_file() {
+    if sys.has_ppc_hw && ppc_inf.is_file() {
         on_crt("PPC.PNP:nvppc.inf");
         let ppc_str = ppc_inf.to_string_lossy().into_owned();
         match win32::run_hidden_timeout(&pnputil, &["/add-driver", &ppc_str, "/install"], 60_000) {
@@ -283,15 +288,15 @@ where
                 installed.push("NVIDIA USB-C PPC (VirtualLink)".to_string());
                 on_crt("PPC.OK[REBOOT]");
             }
-            Ok((_, _, true)) => warnings.push("PPC nvppc.inf: таймаут 60с".to_string()),
-            Ok((rc, out, false)) => warnings.push(format!("PPC nvppc.inf код {rc}: {}", out.trim())),
+            Ok((_, _, true)) => warnings.push("PPC nvppc.inf: timeout 60s".to_string()),
+            Ok((rc, out, false)) => warnings.push(format!("PPC nvppc.inf rc={rc}: {}", out.trim())),
             Err(e) => warnings.push(format!("PPC nvppc.inf: {e}")),
         }
     }
 
     // Step 7: HDAudio driver (if selected and folder exists)
     if opts.install_hdaudio {
-        on_progress(64, "[7/10] Установка аудиодрайвера NVIDIA HD Audio...");
+        on_progress(64, tr("[7/10] Установка аудиодрайвера NVIDIA HD Audio...", "[7/10] Installing NVIDIA HD Audio driver..."));
         let hda_inf = pkg_root.join("HDAudio").join("nvhda.inf");
         if hda_inf.is_file() {
             let ph = win32::remove_phantom_nvidia_devices();
@@ -309,11 +314,11 @@ where
                     on_crt("HDA.OK[REBOOT]");
                 }
                 Ok((_, _, true)) => {
-                    warnings.push("HDAudio pnputil превысил таймаут 60с".to_string());
+                    warnings.push(tr("HDAudio pnputil превысил таймаут 60с", "HDAudio pnputil exceeded 60s timeout").to_string());
                     on_crt("HDA.TIMEOUT[60s]");
                 }
                 Ok((rc, out, false)) => {
-                    warnings.push(format!("HDAudio pnputil код {rc}: {}", out.trim()));
+                    warnings.push(format!("HDAudio pnputil rc={rc}: {}", out.trim()));
                     on_crt(&format!("HDA.WARN[{rc}]"));
                 }
                 Err(e) => warnings.push(format!("HDAudio: {e}")),
@@ -323,7 +328,7 @@ where
 
     // Step 8: NVIDIA PhysX (files + WOW6432Node & Native64 registry + PATH)
     if opts.install_physx && pkg_root.join("PhysX").join("physx_manifest.json").is_file() {
-        on_progress(75, "[8/10] Установка NVIDIA PhysX (32+64 реестр)...");
+        on_progress(75, tr("[8/10] Установка NVIDIA PhysX (32+64 реестр)...", "[8/10] Installing NVIDIA PhysX (x86+x64 registry)..."));
         on_crt("PHX.UNINST:OLD_MSI");
         on_crt("PHX.STAGE:53_FILES");
         physx_manifest::install(pkg_root)?;
@@ -333,13 +338,13 @@ where
 
     // Optional: NVIDIA Profile Inspector + Start Menu shortcut under NVIDIA Corporation
     if opts.install_nvpi && pkg_root.join("NVProfileInspector").join("nvidiaProfileInspector.exe").is_file() {
-        on_progress(83, "Установка NVIDIA Profile Inspector...");
+        on_progress(83, tr("Установка NVIDIA Profile Inspector...", "Installing NVIDIA Profile Inspector..."));
         install_nvpi_tool(pkg_root, &mut on_crt)?;
         installed.push(format!("NVIDIA Profile Inspector v{}", meta.nvpi_version));
     }
 
     // Step 9: Visual C++ Runtime 2015-2022 + ARP registration
-    on_progress(88, "[9/10] Проверка VC++ Runtime и регистрация в Windows...");
+    on_progress(88, tr("[9/10] Проверка VC++ Runtime и регистрация в Windows...", "[9/10] Checking VC++ Runtime & registering uninstaller..."));
     if opts.install_vcpp {
         on_crt("VC++.CHK:14.42");
         if install_vcpp_runtimes(pkg_root, sys, &mut warnings) {
@@ -353,16 +358,15 @@ where
     on_crt("ARP.REG:OpenFrankenDriver");
 
     // Step 10: Classic Win32 NVIDIA Control Panel strictly LAST so startup cleanup flags are honored.
-    // after Display.Driver + container + all other installers have settled!
     if opts.install_nvcpl && pkg_root.join("Display.NVCPL").is_dir() {
-        on_progress(94, "[10/10] Установка классической Панели управления NVIDIA...");
+        on_progress(94, tr("[10/10] Установка классической Панели управления NVIDIA...", "[10/10] Installing classic NVIDIA Control Panel..."));
         install_win32_nvcpl(pkg_root, &mut on_crt)?;
-        installed.push("Панель управления NVIDIA (Win32)".to_string());
+        installed.push(tr("Панель управления NVIDIA (Win32)", "NVIDIA Control Panel (Win32)").to_string());
     }
 
     let gpu_stats = win32::check_nvidia_gpu_devnode_status();
     if gpu_stats.is_empty() {
-        win32::log_line("Post-install GPU check: no active PCI\\VEN_10DE devnode found (offline/no-GPU).");
+        win32::log_line("Post-install GPU check: no active PCI\\VEN_10DE Display devnode found (offline/no-GPU).");
         on_crt("DEV_STATUS:OFFLINE[0x0]");
     } else {
         for (inst, st, prob) in &gpu_stats {
@@ -370,7 +374,10 @@ where
             if *prob == 14 {
                 reboot_required = true;
             } else if *prob != 0 {
-                warnings.push(format!("Устройство {inst} вернуло код состояния Windows Error {prob} (может потребоваться перезагрузка)."));
+                warnings.push(format!(
+                    "{} {inst} -> Windows Error {prob}",
+                    tr("Устройство вернуло код состояния", "Device reported status")
+                ));
             }
         }
         let max_prob = gpu_stats.iter().map(|(_, _, p)| *p).max().unwrap_or(0);
@@ -378,7 +385,7 @@ where
         on_crt(&format!("DEV_STATUS=0x{max_prob:X}[{tag}]"));
     }
 
-    on_progress(100, "Установка завершена.");
+    on_progress(100, tr("Установка завершена.", "Installation complete."));
 
     Ok(InstallReport {
         reboot_required,
@@ -448,8 +455,7 @@ fn cleanup_existing_driver_pre_stage<G: FnMut(&str)>(on_crt: &mut G) {
 
     let pf64 = win32::program_files_64();
     let pfx86 = win32::program_files_x86();
-    let common_app = win32::sh_folder_path(win32::CSIDL_COMMON_APPDATA)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let common_app = win32::program_data_dir();
     for dir in [
         pf64.join("NVIDIA Corporation").join("Installer2"),
         pf64.join("NVIDIA Corporation").join("NvContainer"),
@@ -481,15 +487,22 @@ fn purge_old_nvidia_oems<G: FnMut(&str)>(
     windows_inf_dir: &Path,
     pnputil: &Path,
     keep_new_oems: &[String],
+    display_only: bool,
     on_crt: &mut G,
 ) -> bool {
     let mut needs_reboot = false;
-    let old_oems: Vec<String> = gpu::find_nvidia_oem_infs(windows_inf_dir)
+    let found = if display_only {
+        gpu::find_nvidia_display_oem_infs(windows_inf_dir)
+    } else {
+        gpu::find_nvidia_oem_infs(windows_inf_dir)
+    };
+    let old_oems: Vec<String> = found
         .into_iter()
         .filter(|oem| !keep_new_oems.iter().any(|k| k.eq_ignore_ascii_case(oem)))
         .collect();
     if !old_oems.is_empty() {
-        on_crt(&format!("Clean: purging {} old INF", old_oems.len()));
+        let tag = if display_only { "Upgrade: replacing" } else { "Clean: purging" };
+        on_crt(&format!("{tag} {} old INF", old_oems.len()));
     }
     for oem in old_oems {
         match win32::run_hidden_timeout(pnputil, &["/delete-driver", &oem, "/uninstall", "/force"], 30_000) {
@@ -535,8 +548,7 @@ fn cleanup_legacy_and_caches(clean_install: bool) {
     let syswow = win32::syswow_directory();
     let pf64 = win32::program_files_64();
     let pfx86 = win32::program_files_x86();
-    let common_app = win32::sh_folder_path(win32::CSIDL_COMMON_APPDATA)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let common_app = win32::program_data_dir();
     let local_app = win32::sh_folder_path(win32::CSIDL_LOCAL_APPDATA);
     let roam_app = win32::sh_folder_path(win32::CSIDL_APPDATA);
 
@@ -743,8 +755,8 @@ fn confirm_display_install(sys32: &Path, gpu_present: bool, reboot_pending: bool
         let p = sys32.join(f);
         if !p.is_file() {
             return Err(format!(
-                "Confirm-install не пройден: в System32 отсутствует {}. Установка драйвера откачена/прервана.",
-                f
+                "{}: {f}",
+                tr("Confirm-install не пройден: в System32 отсутствует файл", "Confirm-install failed: missing in System32")
             ));
         }
     }
@@ -753,14 +765,16 @@ fn confirm_display_install(sys32: &Path, gpu_present: bool, reboot_pending: bool
             win32::log_line(&format!("Confirm-install devnode: {inst} -> Status=0x{st:08X}, Problem={prob}"));
             if prob == 52 {
                 return Err(format!(
-                    "Подпись драйвера отклонена Windows (Code 52 на {}): проверьте установку FrankenDriver.cer в Root/TrustedPublisher. Установка откачена.",
-                    inst
+                    "{} ({inst}). {}",
+                    tr("Подпись драйвера отклонена Windows (Code 52)", "Windows rejected the driver signature (Code 52)"),
+                    tr("Проверьте установку FrankenDriver.cer в Root/TrustedPublisher. Установка откачена.", "Verify FrankenDriver.cer in Root/TrustedPublisher. Setup rolled back.")
                 ));
             }
             if prob == 43 {
                 return Err(format!(
-                    "Видеокарта {} сообщила Ошибку 43 (Code 43) сразу после установки драйвера. Проверьте Hardware ID в data/devices.json или очистите систему через DDU в Безопасном режиме. Установка откачена.",
-                    inst
+                    "{} ({inst}). {}",
+                    tr("Видеокарта сообщила Ошибку 43 (Code 43) сразу после установки драйвера", "GPU reported Code 43 immediately after driver install"),
+                    tr("Проверьте Hardware ID в data/devices.json или очистите систему через DDU в Безопасном режиме. Установка откачена.", "Verify Hardware ID in data/devices.json or run DDU in Safe Mode. Setup rolled back.")
                 ));
             }
         }

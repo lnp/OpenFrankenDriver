@@ -54,6 +54,8 @@ const DIGCF_PRESENT: u32 = 0x0000_0002;
 const DIGCF_ALLCLASSES: u32 = 0x0000_0004;
 const SPDRP_DEVICEDESC: u32 = 0x0000_0000;
 const SPDRP_HARDWAREID: u32 = 0x0000_0001;
+const SPDRP_COMPATIBLEIDS: u32 = 0x0000_0002;
+const SPDRP_CLASS: u32 = 0x0000_0007;
 const SPDRP_DRIVER: u32 = 0x0000_0009;
 const DIF_REMOVE: u32 = 0x0000_0005;
 const DIF_PROPERTYCHANGE: u32 = 0x0000_0012;
@@ -253,6 +255,8 @@ extern "system" {
     fn ExitWindowsEx(uFlags: u32, dwReason: u32) -> i32;
     fn GetLastError() -> u32;
     fn GetTickCount64() -> u64;
+    fn CreateMutexW(lpMutexAttributes: *const c_void, bInitialOwner: i32, lpName: *const u16) -> HANDLE;
+    fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
 
     fn CreateFileW(
         lpFileName: *const u16, dwDesiredAccess: u32, dwShareMode: u32,
@@ -324,8 +328,44 @@ static LOG_LOCK: Mutex<()> = Mutex::new(());
 static LIVE_LOG: Mutex<String> = Mutex::new(String::new());
 static CMD_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Acquire a named single-instance mutex; returns Ok(handle) or Err(()) if already running.
+pub fn acquire_single_instance_mutex(name: &str) -> Result<HANDLE, ()> {
+    let w = to_wide(name);
+    unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, w.as_ptr());
+        if h.is_null() {
+            return Err(());
+        }
+        if GetLastError() == 183 /* ERROR_ALREADY_EXISTS */ {
+            CloseHandle(h);
+            return Err(());
+        }
+        Ok(h)
+    }
+}
+
+pub fn show_error_box(title: &str, msg: &str) {
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            to_wide(msg).as_ptr(),
+            to_wide(title).as_ptr(),
+            0x0000_0010, /* MB_OK | MB_ICONERROR */
+        );
+    }
+}
+
+pub fn program_data_dir() -> PathBuf {
+    sh_folder_path(CSIDL_COMMON_APPDATA)
+        .or_else(|| std::env::var_os("ProgramData").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            let sys_drv = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+            PathBuf::from(format!(r"{sys_drv}\ProgramData"))
+        })
+}
+
 pub fn log_file_path() -> PathBuf {
-    let dir = PathBuf::from(r"C:\ProgramData\OpenFrankenDriver");
+    let dir = program_data_dir().join("OpenFrankenDriver");
     if fs::create_dir_all(&dir).is_ok() {
         dir.join("setup.log")
     } else {
@@ -1045,9 +1085,32 @@ pub fn terminate_processes_by_name(exe_name: &str) {
 pub struct EnumDevice {
     pub instance_id: String,
     pub desc: String,
+    pub class_name: String,
+    pub is_display_gpu: bool,
     pub hwids: Vec<String>,
     pub driver_key: String,
     pub dev_inst: u32,
+}
+
+fn is_pci_display_device(class_name: &str, hwids: &[String], compat_ids: &[String]) -> bool {
+    let cls = class_name.trim().to_ascii_lowercase();
+    if cls == "media" || cls == "usb" || cls == "hdc" {
+        return false;
+    }
+    if cls == "display" {
+        return true;
+    }
+    let has_non_display_cc = hwids.iter().chain(compat_ids.iter()).any(|id| {
+        let up = id.to_ascii_uppercase();
+        up.contains("CC_0403") || up.contains("CC_0C80") || up.contains("CC_0C03")
+    });
+    if has_non_display_cc {
+        return false;
+    }
+    hwids.iter().chain(compat_ids.iter()).any(|id| {
+        let up = id.to_ascii_uppercase();
+        up.contains("CC_03")
+    })
 }
 
 pub fn enum_pci_nvidia_devices(present_only: bool) -> Vec<EnumDevice> {
@@ -1077,11 +1140,16 @@ pub fn enum_pci_nvidia_devices(present_only: bool) -> Vec<EnumDevice> {
                 continue;
             }
             let desc = read_dev_prop_str(devs, &did, SPDRP_DEVICEDESC).unwrap_or_default();
+            let class_name = read_dev_prop_str(devs, &did, SPDRP_CLASS).unwrap_or_default();
             let driver_key = read_dev_prop_str(devs, &did, SPDRP_DRIVER).unwrap_or_default();
             let hwids = read_dev_prop_multi_sz(devs, &did, SPDRP_HARDWAREID);
+            let compat_ids = read_dev_prop_multi_sz(devs, &did, SPDRP_COMPATIBLEIDS);
+            let is_display_gpu = is_pci_display_device(&class_name, &hwids, &compat_ids);
             out.push(EnumDevice {
                 instance_id: inst,
                 desc,
+                class_name,
+                is_display_gpu,
                 hwids,
                 driver_key,
                 dev_inst: did.dev_inst,
@@ -1328,38 +1396,17 @@ pub fn read_windows_diag_info() -> (String, String, Option<u32>) {
     (format!("{build}.{ubr}"), disp, sb)
 }
 
-/// Query CM_Get_DevNode_Status for all present PCI\VEN_10DE GPUs: returns Vec<(instance_id, status, problem_code)>.
+/// Query CM_Get_DevNode_Status for present PCI Display VEN_10DE GPUs (excluding Audio/USB-C functions).
 pub fn check_nvidia_gpu_devnode_status() -> Vec<(String, u32, u32)> {
     let mut res = Vec::new();
-    unsafe {
-        let devs = SetupDiGetClassDevsW(
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            DIGCF_PRESENT | DIGCF_ALLCLASSES,
-        );
-        if devs.is_null() || devs as isize == -1 {
-            return res;
+    for dev in enum_pci_nvidia_devices(true) {
+        if !dev.is_display_gpu {
+            continue;
         }
-        let mut did: SP_DEVINFO_DATA = std::mem::zeroed();
-        did.cb_size = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
-        let mut idx = 0u32;
-        while SetupDiEnumDeviceInfo(devs, idx, &mut did) != 0 {
-            idx += 1;
-            let mut id_buf = [0u16; 512];
-            if SetupDiGetDeviceInstanceIdW(devs, &did, id_buf.as_mut_ptr(), id_buf.len() as u32, std::ptr::null_mut()) == 0 {
-                continue;
-            }
-            let inst_up = from_wide(&id_buf);
-            if !inst_up.to_ascii_uppercase().starts_with("PCI\\VEN_10DE") {
-                continue;
-            }
-            let mut st = 0u32;
-            let mut prob = 0u32;
-            let _ = CM_Get_DevNode_Status(&mut st, &mut prob, did.dev_inst, 0);
-            res.push((inst_up, st, prob));
-        }
-        SetupDiDestroyDeviceInfoList(devs);
+        let mut st = 0u32;
+        let mut prob = 0u32;
+        let _ = unsafe { CM_Get_DevNode_Status(&mut st, &mut prob, dev.dev_inst, 0) };
+        res.push((dev.instance_id, st, prob));
     }
     res
 }
