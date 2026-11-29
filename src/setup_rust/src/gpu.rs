@@ -174,12 +174,23 @@ fn inf_contains_any_hwid(inf_path: &Path, hwids: &[String]) -> bool {
         return false;
     };
     let text = decode_inf_text(&bytes).to_ascii_uppercase();
-    // Match most-specific HWID first (longest strings usually have SUBSYS/REV).
-    let mut sorted: Vec<String> = hwids.iter().map(|h| h.to_ascii_uppercase()).collect();
-    sorted.sort_by_key(|b| std::cmp::Reverse(b.len()));
-    for hwid in sorted {
-        // Strip &REV_XX suffix if checking PCI base DEV+SUBSYS
-        if text.contains(&hwid) {
+    // Match most-specific HWID first, checking both full string and stripped &REV_XX suffix.
+    let mut candidates: Vec<String> = Vec::with_capacity(hwids.len() * 2);
+    for h in hwids {
+        let up = h.to_ascii_uppercase();
+        if let Some(pos) = up.find("&REV_") {
+            let base = up[..pos].to_string();
+            if !candidates.contains(&base) {
+                candidates.push(base);
+            }
+        }
+        if !candidates.contains(&up) {
+            candidates.push(up);
+        }
+    }
+    candidates.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    for cand in candidates {
+        if text.contains(&cand) {
             return true;
         }
     }

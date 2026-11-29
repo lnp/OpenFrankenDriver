@@ -21,8 +21,8 @@ OpenFrankenDriver v2 — полностью нативный пакет уста
          - NVI Phase Guard (проверка новых фаз официальных .nvi)
          - Генерация декларативного PhysX/physx_manifest.json
          - Распаковка автономной Win32 NVCPL из NVCPL\*.appx
-         - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK
-         - Сборка и RFC3161-подпись nv_disp.cat
+         - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK + чистка Display.Driver (NvTelemetry64, _nvtopps, _DisplayDriverRAS, nvprofileupdaterplugin)
+         - Сборка и RFC3161-подпись nv_disp.cat (CatalogVersion=2, SHA256)
                  |
                  v
      [3] Компиляция Rust-бинарников (static CRT)
@@ -69,8 +69,8 @@ NVIDIA меняет внутренние номера секций (`Section005`
 
 | Модуль | Ответственность |
 | --- | --- |
-| [`main.rs`](../src/setup_rust/src/main.rs) | Точка входа, разбор CLI-ключей (`--silent`, `--clean`, `--nvpi`, `--uninstall`) |
-| [`installer.rs`](../src/setup_rust/src/installer.rs) | 10-шаговый пайплайн установки и полный деинсталлятор со сбросом OEM INF |
+| [`main.rs`](../src/setup_rust/src/main.rs) | Точка входа, разбор CLI-ключей (`--silent`, `--clean`, `--nvpi`, `--no-wu-block`, `--uninstall`) |
+| [`installer.rs`](../src/setup_rust/src/installer.rs) | 10-шаговый пайплайн установки и безопасная чистка OEM INF после stage нового пакета |
 | [`gpu.rs`](../src/setup_rust/src/gpu.rs) | Выбор подходящего INF через Hardware ID видеокарты (`select_display_inf`), обнаружение OEM INF и системных параметров |
 | [`physx_manifest.rs`](../src/setup_rust/src/physx_manifest.rs) | Декларативная установка и удаление PhysX-библиотек и веток реестра `x86`/`x64` из `physx_manifest.json` |
 | [`win32.rs`](../src/setup_rust/src/win32.rs) | Работа с реестром (`RegView::Native64`/`Wow32`), SetupAPI (проверка статуса devnode, чистка фантомных/зависших устройств, включение MSI-прерываний), службы и логирование в `C:\ProgramData\OpenFrankenDriver\setup.log` |
@@ -80,12 +80,11 @@ NVIDIA меняет внутренние номера секций (`Section005`
 
 ### Порядок шагов установки (`installer::run_install`)
 
-1. Проверка безопасного режима Windows (блокировка при Safe Mode) и очистка старых драйверов при включённом режиме **Чистой установки** (`--clean` / галочка в UI).
-2. Остановка `nvcplui.exe`, `nvidiaProfileInspector.exe` и службы `NVDisplay.ContainerLocalSystem`.
-3. Установка `FrankenDriver\FrankenDriver.cer` в системные хранилища сертификатов (`Root`, `CA`, `TrustedPublisher`).
-4. Предварительная настройка политик реестра до запуска PnP: отключение фонового плагина телеметрии `_nvtopps` (`DisableLoad=1`) и фиксация флагов `NVTweak` (`EnableNvcplUIOnDCH`, подавление автоудаления классической панели `DeleteControlPanelClient`).
-5. Удаление конфликтующих Store AppX-пакетов `NVIDIAControlPanel` и старого MSI-пакета PhysX.
-6. Установка видеодрайвера через `pnputil /add-driver <inf> /install` (при ошибке — автоматический откат добавленного OEM INF).
+1. Проверка безопасного режима Windows (блокировка при Safe Mode), остановка `nvcplui.exe`, `NvGpuUtilization.exe` и `nvidiaProfileInspector.exe`, а в режиме **Чистой установки** — предварительная зачистка служб `NVDisplayContainer`/`NVIDIA App`/`NvTelemetry`, папок и реестра NVIDIA (старые `oem*.inf` в `DriverStore` не трогаются до успешного stage нового INF).
+2. Установка `FrankenDriver\FrankenDriver.cer` в системные хранилища сертификатов (`Root`, `CA`, `TrustedPublisher`; ошибка `Root` или `TrustedPublisher` останавливает установку с точной диагностикой).
+3. Предварительная настройка политик до запуска PnP: `DisableLoad=1` для плагинов контейнера (`_nvtopps`, `_DisplayDriverRAS`, `NvProfileUpdaterPlugin`), защита от перезаписи через Windows Update (`ExcludeWUDriversInQualityUpdate=1`, `SearchOrderConfig=0`) и флаги `NVTweak` (`EnableNvcplUIOnDCH`, подавление `DeleteControlPanelClient`).
+4. Удаление конфликтующих Store AppX-пакетов `NVIDIAControlPanel` и старого MSI-пакета PhysX.
+5. Сначала проверка/staging видеодрайвера в DriverStore (`pnputil /add-driver <inf>`), затем (при `--clean`) безопасное удаление старых `oem*.inf` (с фиксацией кода `3010`) и финальная установка `pnputil /add-driver <inf> /install` (при ошибке — автоматический откат добавленного OEM INF).
 7. Обновление `NGXCore` (`nvngx_update.exe -forced_update` с жёстким таймаутом 4 секунды), проверка режима прерываний MSI, удаление зависших корневых устройств (`ROOT\NVMODULETRACKER`, `ROOT\NVVHCI`) и подтверждение рабочего статуса устройства.
 8. Установка `HDAudio\nvhda.inf`, декларативное развёртывание `PhysX` через `physx_manifest.json`, опциональная установка **NVIDIA Profile Inspector v3.0.2.1** и при необходимости **VC++ Redistributable 2015–2022 (`x64`/`x86`)**.
 9. Копирование `C:\Program Files\OpenFrankenDriver\uninstaller.exe` и регистрация в «Установленных приложениях» Windows (`HKLM\...\Uninstall\OpenFrankenDriver`).

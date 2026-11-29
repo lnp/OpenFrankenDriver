@@ -356,6 +356,7 @@ enum HitId {
     ChkVcpp,
     ChkNvpi,
     ChkClean,
+    ChkBlockWu,
     BtnInstall,
     BtnCancel,
     DotTrack,
@@ -1329,6 +1330,7 @@ unsafe fn handle_click(hwnd: HWND, st: &mut AppState, hit: HitId) {
         HitId::ChkVcpp => st.opts.install_vcpp = !st.opts.install_vcpp,
         HitId::ChkNvpi => st.opts.install_nvpi = !st.opts.install_nvpi,
         HitId::ChkClean => st.opts.clean_install = !st.opts.clean_install,
+        HitId::ChkBlockWu => st.opts.block_wu = !st.opts.block_wu,
         HitId::BtnCancel => {
             DestroyWindow(hwnd);
             return;
@@ -4911,9 +4913,9 @@ unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i32, cw: i32,
         DT_LEFT | DT_SINGLELINE,
     );
 
-    let mut y = st.s(104);
-    let rh = st.s(46);
-    let gap = st.s(5);
+    let mut y = st.s(98);
+    let rh = st.s(42);
+    let gap = st.s(4);
 
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::None, true, true, false,
@@ -4966,14 +4968,22 @@ unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i32, cw: i32,
         "Продвинутая настройка профилей игр и скрытых флагов (ярлык в Пуск -> NVIDIA)",
         f_row_t, f_row_s,
     );
-    y += rh + st.s(13);
+    y += rh + st.s(11);
 
-    fill_rect(hdc, RECT { left, top: y - st.s(7), right, bottom: y - st.s(6) }, COL_BORDER);
+    fill_rect(hdc, RECT { left, top: y - st.s(6), right, bottom: y - st.s(5) }, COL_BORDER);
 
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkClean, st.opts.clean_install, false, true,
         "Чистая установка",
         "Полностью удалить прежний драйвер NVIDIA (в т.ч. официальный) и кэши",
+        f_row_t, f_row_s,
+    );
+    y += rh + gap;
+
+    draw_checkbox_row(
+        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkBlockWu, st.opts.block_wu, false, false,
+        "Запретить перезапись через Windows Update",
+        "Блокирует автообновление драйвера Windows (наши сборки ставятся штатно)",
         f_row_t, f_row_s,
     );
 

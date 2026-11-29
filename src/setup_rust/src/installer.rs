@@ -16,6 +16,7 @@ pub struct InstallOptions {
     pub install_vcpp: bool,
     pub install_nvpi: bool,
     pub clean_install: bool,
+    pub block_wu: bool,
 }
 
 impl Default for InstallOptions {
@@ -27,6 +28,7 @@ impl Default for InstallOptions {
             install_vcpp: true,
             install_nvpi: false,
             clean_install: false,
+            block_wu: true,
         }
     }
 }
@@ -62,8 +64,8 @@ where
     let windows_inf_dir = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())).join("INF");
 
     win32::log_line(&format!(
-        "=== Starting OpenFrankenDriver {} install (nvcpl={}, hdaudio={}, physx={}, vcpp={}, nvpi={}, clean={}) ===",
-        meta.driver_version, opts.install_nvcpl, opts.install_hdaudio, opts.install_physx, opts.install_vcpp, opts.install_nvpi, opts.clean_install
+        "=== Starting OpenFrankenDriver {} install (nvcpl={}, hdaudio={}, physx={}, vcpp={}, nvpi={}, clean={}, block_wu={}) ===",
+        meta.driver_version, opts.install_nvcpl, opts.install_hdaudio, opts.install_physx, opts.install_vcpp, opts.install_nvpi, opts.clean_install, opts.block_wu
     ));
     let (os_build, _, sb) = win32::read_windows_diag_info();
     let sb_s = sb.map(|v| v.to_string()).unwrap_or_else(|| "?".to_string());
@@ -73,14 +75,16 @@ where
         on_crt(&format!("ENUM:{h}"));
     }
 
-    // Step 1: Clean old state if requested + baseline NVIDIA cache/legacy cleanups
+    // Step 1: Stop active tray/CPL processes in ALL modes; prepare clean-install folders/reg safely BEFORE touching DriverStore
     on_progress(5, "[1/10] Подготовка системы и очистка кэшей...");
+    win32::terminate_processes_by_name("nvcplui.exe");
+    win32::terminate_processes_by_name("NvGpuUtilization.exe");
+    win32::terminate_processes_by_name("nvidiaProfileInspector.exe");
     if opts.clean_install {
         on_crt("CLEAN.MODE=ON");
-        cleanup_existing_driver(&windows_inf_dir, &mut on_crt);
+        cleanup_existing_driver_pre_stage(&mut on_crt);
     } else {
-        on_crt("STOP:nvcplui.exe");
-        win32::terminate_processes_by_name("nvcplui.exe");
+        on_crt("STOP:NVCPL+GPUUtil");
         on_crt("SVC.STOP:NVDisplay.ContainerLS");
         win32::stop_service("NVDisplay.ContainerLocalSystem", 12_000);
         win32::stop_service("nvsvc", 5_000);
@@ -90,43 +94,55 @@ where
     cleanup_legacy_and_caches(opts.clean_install);
     on_crt("CACHE.PURGE:NV+GL+DRS");
 
-    // Step 2: Import FrankenDriver certificate into Root, CA, TrustedPublisher
+    // Step 2: Import FrankenDriver certificate into Root, CA, TrustedPublisher (Root & TrustedPublisher are mandatory for PnP)
     on_progress(12, "[2/10] Импорт сертификата подписи каталога...");
     let cer = pkg_root.join("FrankenDriver").join("FrankenDriver.cer");
-    if cer.is_file() {
-        let certutil = sys32.join("certutil.exe");
-        let cer_str = cer.to_string_lossy().into_owned();
-        for store in ["Root", "CA", "TrustedPublisher"] {
-            match win32::run_hidden_timeout(&certutil, &["-addstore", "-f", store, &cer_str], 15_000) {
-                Ok((0, _, false)) => on_crt(&format!("CERT[{store}]=0x0")),
-                Ok((_, _, true)) => {
-                    on_crt(&format!("CERT[{store}]=TIMEOUT"));
-                    warnings.push(format!("certutil({store}): таймаут 15с"));
-                }
-                Ok((rc, out, false)) => {
-                    on_crt(&format!("CERT[{store}]=ERR({rc})"));
-                    warnings.push(format!("certutil({store}) код {rc}: {}", out.trim()));
-                }
-                Err(e) => {
-                    on_crt(&format!("CERT[{store}]=FAIL"));
-                    warnings.push(format!("certutil({store}): {e}"));
-                }
+    if !cer.is_file() {
+        on_crt("CERT:MISSING");
+        return Err("Сертификат FrankenDriver.cer не найден в пакете установки.".to_string());
+    }
+    let certutil = sys32.join("certutil.exe");
+    let cer_str = cer.to_string_lossy().into_owned();
+    for store in ["Root", "CA", "TrustedPublisher"] {
+        let required = store != "CA";
+        match win32::run_hidden_timeout(&certutil, &["-addstore", "-f", store, &cer_str], 15_000) {
+            Ok((0, _, false)) => on_crt(&format!("CERT[{store}]=0x0")),
+            Ok((_, _, true)) => {
+                on_crt(&format!("CERT[{store}]=TIMEOUT"));
+                let msg = format!("Не удалось импортировать сертификат в хранилище {store}: таймаут certutil (15с).");
+                if required { return Err(msg); }
+                warnings.push(msg);
+            }
+            Ok((rc, out, false)) => {
+                on_crt(&format!("CERT[{store}]=ERR({rc})"));
+                let msg = format!("Не удалось импортировать сертификат в хранилище {store} (код {rc}): {}", out.trim());
+                if required { return Err(msg); }
+                warnings.push(msg);
+            }
+            Err(e) => {
+                on_crt(&format!("CERT[{store}]=FAIL"));
+                let msg = format!("Ошибка запуска certutil для {store}: {e}");
+                if required { return Err(msg); }
+                warnings.push(msg);
             }
         }
-    } else {
-        warnings.push("Сертификат FrankenDriver.cer не найден рядом с пакетом.".to_string());
-        on_crt("CERT:MISSING");
     }
 
-    // Step 3: Pre-configure _nvtopps DisableLoad=1 & NVTweak/Startup flags BEFORE PnP starts container
-    on_progress(18, "[3/10] Отключение телеметрии контейнера (nvtopps)...");
+    // Step 3: Pre-configure telemetry container plugin DisableLoad=1, NVTweak flags, and optional Windows Update driver block
+    on_progress(18, "[3/10] Отключение телеметрии контейнера и настройка политик...");
     for svc_sub in [
         r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_nvtopps",
         r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\NvTopps",
+        r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_DisplayDriverRAS",
+        r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\Session\NvProfileUpdaterPlugin",
     ] {
         let _ = win32::reg_set_dword(svc_sub, "DisableLoad", 1, RegView::Native64);
     }
-    on_crt("REG:_nvtopps.DisableLoad=1");
+    on_crt("REG:PLUGINS.DisableLoad=1");
+    if opts.block_wu {
+        apply_wu_driver_block(&mut warnings);
+        on_crt("POLICY:WU_DRV_BLOCK=1");
+    }
     if opts.install_nvcpl {
         let _ = apply_nvcpl_policy_flags();
         on_crt("REG:NVTweak.DCH_UI=1");
@@ -155,6 +171,33 @@ where
     let before_infs = gpu::snapshot_oem_infs(&windows_inf_dir);
     let pnputil = sys32.join("pnputil.exe");
     let inf_arg = target_inf.to_string_lossy().into_owned();
+
+    // Stage into DriverStore FIRST so signature / catalog / file integrity is verified before Clean Install deletes old OEMs
+    on_crt("PNP.STAGE:/add-driver");
+    let (stage_rc, stage_out) = win32::run_hidden(&pnputil, &["/add-driver", &inf_arg])?;
+    match stage_rc {
+        0 | 259 => {}
+        3010 => reboot_required = true,
+        other => {
+            on_crt(&format!("PNP.STAGE_ERR[{other}]"));
+            return Err(format!(
+                "pnputil отклонил пакет {} на этапе проверки (код {other}):\n{}",
+                target_inf.display(),
+                stage_out.trim()
+            ));
+        }
+    }
+    let after_stage_infs = gpu::snapshot_oem_infs(&windows_inf_dir);
+    let newly_staged_infs: Vec<String> = after_stage_infs.difference(&before_infs).cloned().collect();
+
+    if opts.clean_install {
+        if purge_old_nvidia_oems(&windows_inf_dir, &pnputil, &newly_staged_infs, &mut on_crt) {
+            reboot_required = true;
+        }
+        let _ = win32::remove_phantom_nvidia_devices();
+    }
+
+    on_crt("PNP.ADD:/install");
     let mut next_tick_ms = 2_000u64;
     let mut next_disk_log_ms = 12_000u64;
     let mut phase_idx = 0usize;
@@ -280,7 +323,7 @@ where
         on_crt("VC++.DONE[OK]");
     }
 
-    register_arp_and_uninstaller(pkg_root, meta)?;
+    register_arp_and_uninstaller(pkg_root, meta, opts)?;
     on_crt("UNINST.COPY:uninstaller.exe");
     on_crt("ARP.REG:OpenFrankenDriver");
 
@@ -350,11 +393,12 @@ fn cleanup_official_arp_entries(clean_all: bool) -> usize {
     count
 }
 
-fn cleanup_existing_driver<G: FnMut(&str)>(windows_inf_dir: &Path, on_crt: &mut G) {
-    win32::log_line("Clean Install: stopping official NVIDIA processes/services and purging remnants...");
+fn cleanup_existing_driver_pre_stage<G: FnMut(&str)>(on_crt: &mut G) {
+    win32::log_line("Clean Install (pre-stage): stopping official NVIDIA processes/services and purging folders/reg...");
     for proc_name in [
         "nvcplui.exe",
         "NvGpuUtilization.exe",
+        "nvidiaProfileInspector.exe",
         "NVIDIA App.exe",
         "NVIDIA Overlay.exe",
         "nvcontainer.exe",
@@ -406,16 +450,59 @@ fn cleanup_existing_driver<G: FnMut(&str)>(windows_inf_dir: &Path, on_crt: &mut 
     win32::reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation", RegView::Native64);
     win32::reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation", RegView::Wow32);
     win32::reg_delete_tree(r"HKCU\SOFTWARE\NVIDIA Corporation", RegView::Native64);
+}
 
-    let pnputil = win32::system_directory().join("pnputil.exe");
-    let old_oems = gpu::find_nvidia_oem_infs(windows_inf_dir);
+fn purge_old_nvidia_oems<G: FnMut(&str)>(
+    windows_inf_dir: &Path,
+    pnputil: &Path,
+    keep_new_oems: &[String],
+    on_crt: &mut G,
+) -> bool {
+    let mut needs_reboot = false;
+    let old_oems: Vec<String> = gpu::find_nvidia_oem_infs(windows_inf_dir)
+        .into_iter()
+        .filter(|oem| !keep_new_oems.iter().any(|k| k.eq_ignore_ascii_case(oem)))
+        .collect();
     if !old_oems.is_empty() {
         on_crt(&format!("Clean: purging {} old INF", old_oems.len()));
     }
     for oem in old_oems {
-        let _ = win32::run_hidden_timeout(&pnputil, &["/delete-driver", &oem, "/uninstall", "/force"], 30_000);
+        match win32::run_hidden_timeout(pnputil, &["/delete-driver", &oem, "/uninstall", "/force"], 30_000) {
+            Ok((3010, _, false)) => {
+                win32::log_line(&format!("pnputil /delete-driver {oem} returned 3010 (reboot required)."));
+                needs_reboot = true;
+            }
+            Ok((rc, out, false)) if rc != 0 => {
+                win32::log_line(&format!("Warning: pnputil /delete-driver {oem} returned {rc}: {}", out.trim()));
+            }
+            Ok((_, _, true)) => {
+                win32::log_line(&format!("Warning: pnputil /delete-driver {oem} timed out 30s"));
+            }
+            Err(e) => win32::log_line(&format!("Warning: pnputil /delete-driver {oem}: {e}")),
+            _ => {}
+        }
     }
-    win32::remove_phantom_nvidia_devices();
+    needs_reboot
+}
+
+fn apply_wu_driver_block(warnings: &mut Vec<String>) {
+    if let Err(e) = win32::reg_set_dword(
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+        "ExcludeWUDriversInQualityUpdate",
+        1,
+        RegView::Native64,
+    ) {
+        warnings.push(format!("ExcludeWUDriversInQualityUpdate: {e}"));
+    }
+    if let Err(e) = win32::reg_set_dword(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching",
+        "SearchOrderConfig",
+        0,
+        RegView::Native64,
+    ) {
+        warnings.push(format!("SearchOrderConfig: {e}"));
+    }
+    win32::log_line("Applied Windows Update driver overwrite protection (ExcludeWUDriversInQualityUpdate=1, SearchOrderConfig=0).");
 }
 
 fn cleanup_legacy_and_caches(clean_install: bool) {
@@ -824,7 +911,7 @@ fn install_vcpp_runtimes(pkg_root: &Path, sys: &SystemSummary, warnings: &mut Ve
     reboot
 }
 
-fn register_arp_and_uninstaller(pkg_root: &Path, meta: &PackageMeta) -> Result<(), String> {
+fn register_arp_and_uninstaller(pkg_root: &Path, meta: &PackageMeta, opts: &InstallOptions) -> Result<(), String> {
     let app_dir = win32::program_files_64().join("OpenFrankenDriver");
     fs::create_dir_all(&app_dir).map_err(|e| format!("Не удалось создать {}: {e}", app_dir.display()))?;
 
@@ -852,6 +939,7 @@ fn register_arp_and_uninstaller(pkg_root: &Path, meta: &PackageMeta) -> Result<(
     win32::reg_set_string(arp_key, "QuietUninstallString", &format!("\"{uninst_str}\" --uninstall --silent"), RegView::Native64)?;
     win32::reg_set_dword(arp_key, "NoModify", 1, RegView::Native64)?;
     win32::reg_set_dword(arp_key, "NoRepair", 1, RegView::Native64)?;
+    win32::reg_set_dword(arp_key, "BlockWuApplied", opts.block_wu as u32, RegView::Native64)?;
     Ok(())
 }
 

@@ -22,6 +22,7 @@ where
     on_progress(15, "[1/5] Остановка служб и Панели управления NVIDIA...");
     win32::terminate_processes_by_name("nvcplui.exe");
     win32::terminate_processes_by_name("NvGpuUtilization.exe");
+    win32::terminate_processes_by_name("nvidiaProfileInspector.exe");
     win32::stop_service("NVDisplay.ContainerLocalSystem", 12_000);
     win32::stop_service("nvsvc", 5_000);
 
@@ -60,10 +61,23 @@ where
         r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\NvTopps",
         RegView::Native64,
     );
-    win32::reg_delete_tree(
-        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenFrankenDriver",
-        RegView::Native64,
-    );
+    // Restore Windows Update driver policy ONLY if OpenFrankenDriver applied it
+    let arp_key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenFrankenDriver";
+    if win32::reg_read_dword(arp_key, "BlockWuApplied", RegView::Native64) == Some(1) {
+        win32::reg_delete_value(
+            r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+            "ExcludeWUDriversInQualityUpdate",
+            RegView::Native64,
+        );
+        let _ = win32::reg_set_dword(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching",
+            "SearchOrderConfig",
+            1,
+            RegView::Native64,
+        );
+        win32::log_line("Restored Windows Update driver policy on uninstall.");
+    }
+    win32::reg_delete_tree(arp_key, RegView::Native64);
 
     let app_dir = win32::program_files_64().join("OpenFrankenDriver");
     if let Ok(cur) = std::env::current_exe() {

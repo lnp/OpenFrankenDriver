@@ -47,8 +47,10 @@ python scripts\build.py --nvidia-exe "путь\к\официальному_др�
    - Вызывает [`scripts/inject.py`](../scripts/inject.py): удаляет ссылки на ноутбучный контроллер `nvpcf.inf`, динамически находит целевые `SectionXXX` в `[NVIDIA_Devices.NTamd64.10.0...17134]` и `[NVIDIA_Devices.NTamd64.10.0...26200]`, внедряет 70+ Hardware ID из [`data/devices.json`](../data/devices.json) и прописывает `HKR,,RM1457588,%REG_DWORD%,1` для снятия Ошибки 43.
    - Запускает **NVI Phase Guard** ([`beta_builder.py`](../scripts/beta_builder.py)): проверяет `.nvi`-манифесты официального пакета на появление новых неизвестных фаз (если NVIDIA добавит новую фазу в будущем драйвере, сборка остановится до аудита; для принудительной сборки предусмотрен флаг `--ignore-phase-guard`).
    - Извлекает точные версии компонентов драйвера/HD Audio/PhysX и парсит `PhysX\PhysX.nvi` в декларативный [`physx_manifest.json`](../src/setup_rust/src/physx_manifest.rs) (реестр x86/x64 без MSI-инсталлятора).
-3. **Сертификат и Win32 Панель управления (`[3/8]`):** Копирует `FrankenDriver.cer` в `FrankenDriver\`, извлекает автономные файлы `nvcplui.exe`, `nvcpluir.dll`, `nvImage.dll`, `NvGpuUtilization.exe` и `EULA.txt` из `Display.Driver\NVCPL\*.appx` в `Display.NVCPL\` и удаляет исходный Store AppX.
-4. **Каталог безопасности (`[4/8]`):** Временно разворачивает сжатые `.dl_` / `.ex_` / `.sy_` файлы через системный `expand`, строит `nv_disp.cdf` по всем файлам `Display.Driver`, компилирует `nv_disp.cat` через `makecat.exe` и подписывает его через `signtool.exe` с меткой времени RFC3161 DigiCert (`http://timestamp.digicert.com`).
+3. **Сертификат, Win32 Панель управления и чистка `Display.Driver` (`[3/8]`):**
+   - Копирует `FrankenDriver.cer` в `FrankenDriver\`, извлекает автономные файлы `nvcplui.exe`, `nvcpluir.dll`, `nvImage.dll`, `NvGpuUtilization.exe` и `EULA.txt` из `Display.Driver\NVCPL\*.appx` в `Display.NVCPL\` и удаляет исходный Store AppX.
+   - Вызывает `prune_display_driver`: удаляет мёртвые файлы NVI2 (`DisplayDriver.nvi`, `DisplayDriverExt.dll`) и телеметрию (`NvTelemetry64.dll`, `_nvtopps.dll`, `nvtopps.db3`, `nvprofileupdaterplugin.dll`, `_DisplayDriverRAS.dll`), вычищая их упоминания из `SourceDisksFiles`/`CopyFiles` во всех оставшихся `.inf`. С ключом `--no-wsl` дополнительно вырезает ~603 МБ Linux/WSL2 `.so`-библиотек; с ключом `--desktop-only` удаляет 42 ноутбучных OEM `.inf` (~52.7 МБ).
+4. **Каталог безопасности (`[4/8]`):** Временно разворачивает сжатые `.dl_` / `.ex_` / `.sy_` файлы через системный `expand`, строит `nv_disp.cdf` (`CatalogVersion=2`, `HashAlgorithms=SHA256`) по всем файлам `Display.Driver`, компилирует `nv_disp.cat` через `makecat.exe`, удаляет временный `nv_disp.cdf` и подписывает каталог через `signtool.exe` с меткой времени RFC3161 DigiCert (`http://timestamp.digicert.com`).
 5. **Компиляция Rust `setup.exe`, обрезка блоат-компонентов и витрина (`[5/8]`):**
    - Собирает `src/setup_rust` в `--release` со статическим CRT и подписывает `setup.exe` тем же сертификатом.
    - Оставляет только рабочие каталоги (`Display.Driver`, `Display.NVCPL`, `HDAudio`, `PhysX`, `MSVCRT`, `FrankenDriver`) — полностью вырезает `NVI2`, `NvApp`, `ShadowPlay`, `FrameViewSDK`, `NvContainer` и `NvTelemetry`.
@@ -67,6 +69,8 @@ python scripts\build.py --nvidia-exe "путь\к\официальному_др�
 | `--pfx <path>` / `--pfx-pass <pass>` | Пользовательский `.pfx` сертификат и пароль |
 | `--seven-zip`, `--signtool`, `--makecat` | Явные пути к утилитам |
 | `--ignore-phase-guard` | Продолжить сборку, если Phase Guard нашёл новую фазу `.nvi` |
+| `--no-wsl` | Удалить ~603 МБ Linux/WSL2 GPU `.so`-библиотек и их записи в INF |
+| `--desktop-only` | Удалить 42 ноутбучных OEM `.inf` (~52.7 МБ), оставив только `nv_dispi.inf` |
 
 ---
 

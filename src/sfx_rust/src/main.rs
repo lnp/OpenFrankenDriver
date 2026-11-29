@@ -164,6 +164,12 @@ extern "system" {
     fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
     fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
+    fn GetDiskFreeSpaceExW(
+        lpDirectoryName: *const u16,
+        lpFreeBytesAvailableToCaller: *mut u64,
+        lpTotalNumberOfBytes: *mut u64,
+        lpTotalNumberOfFreeBytes: *mut u64,
+    ) -> i32;
     fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
 
     fn CreateCompatibleDC(hdc: HDC) -> HDC;
@@ -526,6 +532,42 @@ struct UiShared {
     done: AtomicBool,
 }
 
+fn log_sfx_line(msg: &str) {
+    let primary = PathBuf::from(r"C:\ProgramData\OpenFrankenDriver");
+    let log_path = if fs::create_dir_all(&primary).is_ok() {
+        primary.join("setup.log")
+    } else {
+        std::env::temp_dir().join("OpenFrankenDriver_setup.log")
+    };
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(f, "[SFX] {msg}");
+    }
+}
+
+fn check_free_disk_space(target_dir: &Path, required_bytes: u64) -> Result<(), String> {
+    let mut probe = target_dir.to_path_buf();
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else { break };
+        probe = parent.to_path_buf();
+    }
+    let w_dir = to_wide(&probe.to_string_lossy());
+    let mut avail = 0u64;
+    let mut total_bytes = 0u64;
+    let mut total_free = 0u64;
+    let ok = unsafe { GetDiskFreeSpaceExW(w_dir.as_ptr(), &mut avail, &mut total_bytes, &mut total_free) };
+    if ok != 0 && avail < required_bytes {
+        let need_mb = (required_bytes / (1024 * 1024)).max(1);
+        let avail_mb = avail / (1024 * 1024);
+        return Err(format!(
+            "Недостаточно свободного места на диске для распаковки {}.\nТребуется: ~{} МБ (с запасом), доступно: {} МБ.",
+            probe.display(),
+            need_mb,
+            avail_mb
+        ));
+    }
+    Ok(())
+}
+
 fn extract_archive(
     exe_path: &Path,
     meta: &SfxMeta,
@@ -551,6 +593,10 @@ fn extract_archive(
         .map(|f| f.size)
         .sum();
     shared.total_bytes.store(total.max(1), Ordering::Relaxed);
+
+    // Pre-flight check: require archive uncompressed size + 256 MiB headroom before writing
+    let required = total.saturating_add(256 * 1024 * 1024);
+    check_free_disk_space(&meta.install_dir, required)?;
 
     fs::create_dir_all(&meta.install_dir).map_err(|e| {
         format!(
@@ -1261,6 +1307,7 @@ fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>)
         };
         let handle = std::thread::spawn(move || {
             if let Err(e) = extract_archive(&exe_path, &meta_bg, &shared_bg) {
+                log_sfx_line(&format!("Extract failed: {e}"));
                 if let Ok(mut err_g) = shared_bg.error.lock() {
                     *err_g = Some(e);
                 }
@@ -1387,7 +1434,8 @@ fn main() {
             cancel: AtomicBool::new(false),
             done: AtomicBool::new(false),
         });
-        if extract_archive(&exe_path, &meta, &shared).is_err() {
+        if let Err(e) = extract_archive(&exe_path, &meta, &shared) {
+            log_sfx_line(&format!("Silent extract failed: {e}"));
             cleanup_partial_unpack_dir(&meta.install_dir);
             std::process::exit(1);
         }

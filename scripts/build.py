@@ -114,12 +114,14 @@ def generate_security_catalog(unpack_dir, makecat, signtool, pfx_path, pfx_pass)
 
     name_counts = Counter(fname.lower() for fname, _ in raw_files)
     with open(cdf_path, "w", encoding="ascii") as f_cdf:
-        f_cdf.write("[CatalogHeader]\nName=nv_disp.cat\nResultDir=.\n\n[CatalogFiles]\n")
+        f_cdf.write("[CatalogHeader]\nName=nv_disp.cat\nResultDir=.\nCatalogVersion=2\nHashAlgorithms=SHA256\n\n[CatalogFiles]\n")
         for fname, relpath in sorted(raw_files, key=lambda x: x[1]):
             tag = relpath.replace("\\", "_") if name_counts[fname.lower()] > 1 else fname
             f_cdf.write(f"<HASH>{tag}={relpath}\n")
 
     subprocess.run([makecat, "-v", "nv_disp.cdf"], cwd=driver_dir, check=True)
+    if os.path.exists(cdf_path):
+        os.remove(cdf_path)
 
     for tmp_f in temp_expanded_files:
         if os.path.exists(tmp_f):
@@ -170,6 +172,16 @@ def main():
         "--ignore-phase-guard",
         action="store_true",
         help="Continue build even if new unknown NVI phases are detected",
+    )
+    parser.add_argument(
+        "--no-wsl",
+        action="store_true",
+        help="Strip ~603 MiB of WSL2 Linux GPU libraries (*.so) from Display.Driver",
+    )
+    parser.add_argument(
+        "--desktop-only",
+        action="store_true",
+        help="Remove 42 laptop OEM INFs (~52.7 MiB), keeping only universal nv_dispi.inf",
     )
     args = parser.parse_args()
 
@@ -242,10 +254,11 @@ def main():
     pkg_meta = beta_builder.extract_package_versions(unpack_dir, orig_exe)
     beta_builder.generate_physx_manifest(unpack_dir)
 
-    print("\n[3/8] Integrating custom subpackages (FrankenDriver.cer + Display.NVCPL)...")
+    print("\n[3/8] Integrating custom subpackages & pruning telemetry inside Display.Driver...")
     integrate_custom_subpackages(unpack_dir, cer_path)
+    beta_builder.prune_display_driver(unpack_dir, strip_wsl=args.no_wsl, strip_oem_infs=args.desktop_only)
 
-    print("\n[4/8] Generating and signing security catalog (nv_disp.cat)...")
+    print("\n[4/8] Generating and signing security catalog (nv_disp.cat, v2/SHA256)...")
     generate_security_catalog(unpack_dir, makecat, signtool, pfx_path, args.pfx_pass)
 
     ver_match = re.search(r"(\d{3}\.\d{2})", os.path.basename(orig_exe))

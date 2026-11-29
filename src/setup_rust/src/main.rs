@@ -45,6 +45,10 @@ fn main() {
         a.eq_ignore_ascii_case("--nvpi")
             || a.eq_ignore_ascii_case("-nvpi")
     });
+    let allow_wu_drivers = args.iter().any(|a| {
+        a.eq_ignore_ascii_case("--no-wu-block")
+            || a.eq_ignore_ascii_case("--allow-wu-drivers")
+    });
 
     let pkg_root = resolve_package_root();
     let meta = gpu::load_package_meta(&pkg_root);
@@ -77,6 +81,7 @@ fn main() {
             let mut opts = InstallOptions::default();
             opts.clean_install = is_clean;
             opts.install_nvpi = is_nvpi;
+            opts.block_wu = !allow_wu_drivers;
             let res = installer::run_install(&pkg_root, &meta, &sys, &opts, |_, msg| win32::log_line(msg), |_| {});
             installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root);
             match res {

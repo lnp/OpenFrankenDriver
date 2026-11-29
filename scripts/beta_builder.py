@@ -445,14 +445,151 @@ def build_rust_sfx_stub(repo_dir, ver_str):
     return clean_pe + cfg
 
 
+def prune_display_driver(unpack_dir, strip_wsl=False, strip_oem_infs=False):
+    """Strip dead NVI2 remnants & telemetry binaries inside Display.Driver and scrub INF refs cleanly."""
+    driver_dir = os.path.join(unpack_dir, "Display.Driver")
+    if not os.path.isdir(driver_dir):
+        return
+
+    remove_basenames = {
+        "displaydriver.nvi",
+        "displaydriverext.dll",
+        "nv_disp.cdf",
+        "nvtelemetry64.dll",
+        "_nvtopps.dll",
+        "nvtopps.db3",
+        "nvprofileupdaterplugin.dll",
+        "_displaydriverras.dll",
+    }
+
+    if strip_wsl:
+        for root, _, files in os.walk(driver_dir):
+            for fn in files:
+                low = fn.lower()
+                if ".so" in low and (low.endswith(".so") or ".so." in low):
+                    remove_basenames.add(low)
+
+    removed_oems = 0
+    if strip_oem_infs:
+        for fn in list(os.listdir(driver_dir)):
+            if fn.lower().endswith(".inf") and fn.lower() != "nv_dispi.inf":
+                os.remove(os.path.join(driver_dir, fn))
+                removed_oems += 1
+
+    # Scrub SourceDisksFiles, CopyFiles, and UserModeDriverNameWsl refs across all remaining *.inf files
+    for fn in os.listdir(driver_dir):
+        if not fn.lower().endswith(".inf"):
+            continue
+        inf_path = os.path.join(driver_dir, fn)
+        with open(inf_path, "r", encoding="latin1", errors="replace") as f:
+            lines = f.readlines()
+
+        new_lines = []
+        in_sdf = False
+        scrubbed_lines = 0
+        for line in lines:
+            s = line.strip()
+            low = s.lower()
+            if s.startswith("[") and s.endswith("]"):
+                in_sdf = low.startswith("[sourcedisksfiles")
+                new_lines.append(line)
+                continue
+            if not s or s.startswith(";"):
+                new_lines.append(line)
+                continue
+
+            drop = False
+            if strip_wsl and "usermodedrivernamewsl" in low:
+                drop = True
+            elif in_sdf and "=" in s:
+                lhs = s.split("=", 1)[0].strip().lower()
+                if lhs in remove_basenames:
+                    drop = True
+            elif "," in s:
+                first_tok = s.split(",", 1)[0].strip().lower()
+                if first_tok in remove_basenames:
+                    drop = True
+            elif low in remove_basenames:
+                drop = True
+
+            if drop:
+                scrubbed_lines += 1
+                continue
+            new_lines.append(line)
+
+        if scrubbed_lines > 0:
+            with open(inf_path, "w", encoding="latin1") as f:
+                f.writelines(new_lines)
+
+    reclaimed = 0
+    removed_files = 0
+    for root, _, files in os.walk(driver_dir):
+        for fn in files:
+            if fn.lower() in remove_basenames:
+                p = os.path.join(root, fn)
+                try:
+                    reclaimed += os.path.getsize(p)
+                    os.remove(p)
+                    removed_files += 1
+                except OSError:
+                    pass
+
+    print(
+        f"[+] Pruned Display.Driver: removed {removed_files} telemetry/dead files "
+        f"({reclaimed / (1024 * 1024):.1f} MiB), {removed_oems} OEM INFs"
+        + (" [WSL .so stripped]" if strip_wsl else "")
+    )
+
+
+def _verify_inf_source_files_exist(driver_dir, inf_path):
+    """Verify every file listed in [SourceDisksFiles] of nv_dispi.inf exists on disk (or .dl_/.ex_/.sy_)."""
+    with open(inf_path, "r", encoding="latin1", errors="replace") as f:
+        lines = f.readlines()
+
+    comp_exts = {".dll": ".dl_", ".exe": ".ex_", ".sys": ".sy_"}
+    in_sdf = False
+    missing = []
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_sdf = s.lower().startswith("[sourcedisksfiles")
+            continue
+        if not in_sdf or not s or s.startswith(";") or "=" not in s:
+            continue
+        fname, rhs = [p.strip() for p in s.split("=", 1)]
+        subdir = ""
+        if "," in rhs:
+            parts = rhs.split(",", 1)
+            subdir = parts[1].strip().strip('"\\')
+        rel = os.path.join(subdir, fname) if subdir else fname
+        full = os.path.join(driver_dir, rel)
+        if os.path.isfile(full):
+            continue
+        root_no_ext, ext = os.path.splitext(full)
+        comp_ext = comp_exts.get(ext.lower())
+        if comp_ext and os.path.isfile(root_no_ext + comp_ext):
+            continue
+        missing.append(rel)
+
+    if missing:
+        raise RuntimeError(f"Smoke check failed: nv_dispi.inf references missing SourceDisksFiles: {missing[:10]}")
+
+
 def run_beta_smoke_check(unpack_dir, signtool):
     """Validate Beta payload: INF, signed NV_DISP.CAT, signed setup.exe, PhysX JSON, Showcase, and bloat removal."""
     print("\n[6/8] Running pre-pack Beta Smoke Check...")
 
     inf_path = os.path.join(unpack_dir, "Display.Driver", "nv_dispi.inf")
+    cdf_path = os.path.join(unpack_dir, "Display.Driver", "nv_disp.cdf")
+    if os.path.exists(cdf_path):
+        raise RuntimeError("Beta smoke check failed: temporary Display.Driver/nv_disp.cdf was not removed!")
+
     with open(inf_path, "r", encoding="latin1") as f:
-        if "RM1457588" not in f.read():
-            raise RuntimeError("Beta smoke check failed: RM1457588 missing from nv_dispi.inf!")
+        inf_text = f.read()
+    if "RM1457588" not in inf_text or "OpenFrankenDriver" not in inf_text:
+        raise RuntimeError("Beta smoke check failed: RM1457588 / OpenFrankenDriver entries missing from nv_dispi.inf!")
+
+    _verify_inf_source_files_exist(os.path.join(unpack_dir, "Display.Driver"), inf_path)
 
     cat_path = os.path.join(unpack_dir, "Display.Driver", "NV_DISP.CAT")
     res_cat = subprocess.run([signtool, "verify", "/pa", cat_path], capture_output=True, text=True)
@@ -492,8 +629,20 @@ def run_beta_smoke_check(unpack_dir, signtool):
         if not os.path.isfile(img):
             raise RuntimeError(f"Beta smoke check failed: missing cover {img}")
 
-    for forbidden in ["NVI2", "NvApp", "NvTelemetry", "ShadowPlay", "FrameViewSDK"]:
+    for forbidden in [
+        "NVI2",
+        "NvApp",
+        "NvTelemetry",
+        "ShadowPlay",
+        "FrameViewSDK",
+        os.path.join("Display.Driver", "DisplayDriver.nvi"),
+        os.path.join("Display.Driver", "DisplayDriverExt.dll"),
+        os.path.join("Display.Driver", "NvTelemetry64.dll"),
+        os.path.join("Display.Driver", "Display.NvContainer", "plugins", "LocalSystem", "_nvtopps.dll"),
+        os.path.join("Display.Driver", "Display.NvContainer", "plugins", "LocalSystem", "_DisplayDriverRAS.dll"),
+        os.path.join("Display.Driver", "Display.NvContainer", "plugins", "Session", "nvprofileupdaterplugin.dll"),
+    ]:
         if os.path.exists(os.path.join(unpack_dir, forbidden)):
-            raise RuntimeError(f"Beta smoke check failed: forbidden bloat directory still present: {forbidden}")
+            raise RuntimeError(f"Beta smoke check failed: forbidden bloat item still present: {forbidden}")
 
-    print(f"[+] Beta Smoke Check passed! Verified INF, NV_DISP.CAT, signed setup.exe, PhysX JSON, {len(slides)}-game Showcase, and zero bloat.")
+    print(f"[+] Beta Smoke Check passed! Verified INF source integrity, v2 NV_DISP.CAT, signed setup.exe, PhysX JSON, {len(slides)}-game Showcase, and zero telemetry.")

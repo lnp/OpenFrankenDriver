@@ -73,13 +73,16 @@ NVIDIA's stock installer carries a 2000s-era COM legacy stack bundled with moder
 ## Quick Install
 
 1. **Download the installer** via the button above or directly from [Yandex Disk (~969 MB)](https://disk.yandex.ru/d/Pcw3GemKN-cOfQ).
-2. *(Recommended if switching from older/broken drivers)* Run **DDU (Display Driver Uninstaller)** in Windows Safe Mode first.
+2. *(If switching from broken builds or persistent Error 43)* Run **DDU (Display Driver Uninstaller)** in Windows Safe Mode first.
 3. Launch `OpenFrankenDriver_v2_Beta_621.40.exe` *(if Windows SmartScreen prompts, click More info -> Run anyway — the package is signed with the project's local code-signing certificate; Windows `testsigning` mode is never required)*.
-4. Unpacking finishes in **~5 seconds**, opening the setup window: select components (Display Driver + Win32 Control Panel, HD Audio, PhysX, VC++ Runtime, optional **Clean Install** and **NVIDIA Profile Inspector v3.0.2.1**) and click **Install**.
+4. Unpacking finishes in **~5 seconds**, opening the setup window:
+   - Select components (Display Driver + Win32 Control Panel, HD Audio, PhysX, VC++ Runtime, optional **NVIDIA Profile Inspector v3.0.2.1**).
+   - **Recommended when coming from official NVIDIA drivers:** check **Clean Install** (`Чистая установка`) — it removes stock `NVIDIA App`/`NvTelemetry`, old OEM INFs, and shader caches after validating the new INF (if Windows needs a reboot to unload the previous kernel driver, setup asks once at the end; no second installer run is needed).
+   - **Block Windows Update driver overwrites** is enabled by default so Windows Update does not silently replace your patched driver with stock WHQL (restoring Error 43 on mutants), while newer OpenFrankenDriver builds update normally.
 5. In **~1.5 minutes**, your mutant GPU initializes without Error 43, with the classic **NVIDIA Control Panel** added to your desktop context menu, Desktop, and Start Menu.
 
 > **CLI & Logs:**
-> - Unattended install: `OpenFrankenDriver_v2_Beta_621.40.exe --silent` (`--clean` and `--nvpi` are also supported).
+> - Unattended install: `OpenFrankenDriver_v2_Beta_621.40.exe --silent` (`--clean`, `--nvpi`, and `--no-wu-block` are also supported).
 > - Uninstall: **Settings -> Installed apps -> OpenFrankenDriver**, or `"C:\Program Files\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` for silent uninstall).
 > - Installer logs: `C:\ProgramData\OpenFrankenDriver\setup.log` (fallback `%TEMP%\OpenFrankenDriver_setup.log`). See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
@@ -103,7 +106,8 @@ You can build OpenFrankenDriver v2 cleanly from any official NVIDIA DCH WHQL ins
    - Injects **70+ mutant GPU entries** from [`data/devices.json`](data/devices.json) with dynamic INF `SectionXXX` resolution (`17134` & `26200`) and Code 43 bypass (`RM1457588=1`);
    - Runs **NVI Phase Guard** across official `.nvi` manifests and builds a declarative `PhysX\physx_manifest.json`;
    - Extracts the standalone Win32 Control Panel (`nvcplui.exe`) from `Display.Driver\NVCPL\*.appx`;
-   - Compiles and signs `nv_disp.cat` with an RFC3161 DigiCert timestamp (temporarily expanding compressed `.dl_` / `.ex_` / `.sy_` payloads prior to hashing);
+   - Prunes hidden telemetry inside `Display.Driver` (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`) cleanly from all INFs (pass `--no-wsl` to also strip **~603 MiB** of WSL2 `.so` files, or `--desktop-only` to strip 42 laptop OEM INFs);
+   - Compiles and signs `nv_disp.cat` (`CatalogVersion=2`, `SHA256`) with an RFC3161 DigiCert timestamp;
    - Compiles and signs [`src/setup_rust`](src/setup_rust), trims `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, bundles NVPI and the 17-game showcase, runs pre-pack **Smoke Checks**, builds the [`src/sfx_rust`](src/sfx_rust) stub, packs the monolithic `.exe`, and verifies signatures via `signtool verify /pa`.
 
 ---
