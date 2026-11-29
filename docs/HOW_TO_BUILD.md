@@ -29,7 +29,7 @@ python scripts/build.py --nvidia-exe "C:\Path\To\621.40-desktop-win10-win11-64bi
 ```
 
 ### Дополнительные флаги (при необходимости):
-- `--beta-installer` — сборка **OpenFrankenDriver v2 Beta** (`OpenFrankenDriver_v2_Beta_<ver>.exe`): полностью заменяет проприетарный `PackageLauncher.exe` и `NVI2` открытыми нативными Rust-компонентами [`src/sfx_rust`](../src/sfx_rust) (`sfx_stub.exe`, Variant `03E` + `sevenz-turbo`) и [`src/setup_rust`](../src/setup_rust) (`setup.exe`), вырезает bloat-компоненты и добавляет опциональный `NVProfileInspector`.
+- `--beta-installer` — сборка **OpenFrankenDriver v2 Beta** (`OpenFrankenDriver_v2_Beta_<ver>.exe`): полностью заменяет проприетарный `PackageLauncher.exe` и `NVI2` открытыми нативными Rust-компонентами [`src/sfx_rust`](../src/sfx_rust) (`sfx_stub.exe` на базе `sevenz-turbo`) и [`src/setup_rust`](../src/setup_rust) (`setup.exe`), вырезает bloat-компоненты и добавляет опциональный `NVProfileInspector`.
 - `--ignore-phase-guard` — продолжить сборку `--beta-installer`, даже если **Phase Guard** обнаружил в новом драйвере NVIDIA неизвестную `.nvi`-фазу.
 - `--output "C:\Path\To\MyDriver.exe"` — путь и имя выходного готового `.exe`.
 - `--pfx "C:\Path\To\cert.pfx"` — путь к существующему сертификату подписи. Если флаг опущен и локальный ключ отсутствует, скрипт автоматически сгенерирует доверенный сертификат через `scripts/create_cert.ps1`.

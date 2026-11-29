@@ -6,7 +6,7 @@
   <text x="24" y="32" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#FF8C70">~4–5 min</text>
   <text x="24" y="48" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#A68B88">stock NVI2 runtime</text>
   <text x="24" y="77" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#F0F6FC">43 .inf</text>
-  <text x="24" y="93" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#A68B88">&gt; 50 MB parsed before start</text>
+  <text x="24" y="93" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#A68B88">&gt; 50 MB total before start</text>
   <text x="24" y="114" font-family="Consolas, monospace" font-size="12" font-weight="700" fill="#FF8C70">x86 COM • IE/MSHTML • CEF</text>
 
   <g font-family="Segoe UI, Arial, sans-serif" font-size="12.5" fill="#D8D2D2">

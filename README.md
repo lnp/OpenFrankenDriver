@@ -34,7 +34,7 @@
   <img src="assets/blueprint_ru.svg" alt="OpenFrankenDriver v2 — инженерная сводка" width="100%">
 </p>
 
-В основе ветки **v2** лежат два собственных открытых бинарника на **Rust + Win32 GDI/GDI+**: многопоточный SFX-распаковщик [`src/sfx_rust`](src/sfx_rust) (`sevenz-turbo`, Variant `03E`) и установщик/деинсталлятор [`src/setup_rust`](src/setup_rust), работающий напрямую через Windows SetupAPI.
+В основе ветки **v2** лежат два собственных открытых бинарника на **Rust + Win32 GDI/GDI+**: многопоточный SFX-распаковщик [`src/sfx_rust`](src/sfx_rust) (`sevenz-turbo`) и установщик/деинсталлятор [`src/setup_rust`](src/setup_rust), работающий напрямую через Windows SetupAPI.
 
 ### Почему вырезали штатный установщик NVIDIA (NVI2)
 

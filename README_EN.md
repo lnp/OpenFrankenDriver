@@ -34,7 +34,7 @@
   <img src="assets/blueprint_en.svg" alt="OpenFrankenDriver v2 — Engineering Blueprint" width="100%">
 </p>
 
-The **v2** architecture is powered by two open-source **Rust + Win32 GDI/GDI+** binaries: the parallel `sevenz-turbo` SFX launcher [`src/sfx_rust`](src/sfx_rust) (Variant `03E`) and the native Windows SetupAPI installer/uninstaller [`src/setup_rust`](src/setup_rust).
+The **v2** architecture is powered by two open-source **Rust + Win32 GDI/GDI+** binaries: the parallel `sevenz-turbo` SFX launcher [`src/sfx_rust`](src/sfx_rust) and the native Windows SetupAPI installer/uninstaller [`src/setup_rust`](src/setup_rust).
 
 ### Why Stock NVIDIA Installer (NVI2) Was Replaced
 
