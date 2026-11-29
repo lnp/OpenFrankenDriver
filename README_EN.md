@@ -106,7 +106,7 @@ You can build OpenFrankenDriver v2 cleanly from any official NVIDIA DCH WHQL ins
    - Injects **70+ mutant GPU entries** from [`data/devices.json`](data/devices.json) with dynamic INF `SectionXXX` resolution (`17134` & `26200`) and Code 43 bypass (`RM1457588=1`);
    - Runs **NVI Phase Guard** across official `.nvi` manifests and builds a declarative `PhysX\physx_manifest.json`;
    - Extracts the standalone Win32 Control Panel (`nvcplui.exe`) from `Display.Driver\NVCPL\*.appx`;
-   - Prunes hidden telemetry inside `Display.Driver` (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`) cleanly from all INFs (pass `--no-wsl` to also strip **~603 MiB** of WSL2 `.so` files, or `--desktop-only` to strip 42 laptop OEM INFs);
+   - Prunes hidden telemetry (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`) and **~610 MiB** of Linux/WSL2 GPU libraries (`*.so`, `nvidia-smi` ELF) inside `Display.Driver` cleanly from all INFs (pass `--keep-wsl` if you need WSL2 GPU compute, or `--desktop-only` to strip 42 laptop OEM INFs);
    - Compiles and signs `nv_disp.cat` (`CatalogVersion=2`, `SHA256`) with an RFC3161 DigiCert timestamp;
    - Compiles and signs [`src/setup_rust`](src/setup_rust), trims `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, bundles NVPI and the 17-game showcase, runs pre-pack **Smoke Checks**, builds the [`src/sfx_rust`](src/sfx_rust) stub, packs the monolithic `.exe`, and verifies signatures via `signtool verify /pa`.
 

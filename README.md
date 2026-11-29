@@ -106,7 +106,7 @@
    - Внедрит **70+ конфигураций видеокарт-мутантов** из [`data/devices.json`](data/devices.json) с динамическим маппингом INF-секций (`17134` / `26200`) и фиксом Ошибки 43 (`RM1457588=1`);
    - Выполнит **Phase Guard** официальных `.nvi`-фаз и соберёт декларативный `PhysX\physx_manifest.json`;
    - Извлечёт автономную Win32 Панель управления (`nvcplui.exe`) из `Display.Driver\NVCPL\*.appx`;
-   - Вырежет скрытую телеметрию внутри `Display.Driver` (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`) с чисткой INF-ссылок (опционально `--no-wsl` убирает **~603 МБ** Linux/WSL2 `.so`, а `--desktop-only` — 42 ноутбучных OEM INF);
+   - Вырежет скрытую телеметрию (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`) и **~610 МБ** Linux/WSL2-библиотек (`*.so`, `nvidia-smi` ELF) внутри `Display.Driver` с чисткой INF-ссылок (при необходимости их можно оставить флагом `--keep-wsl`, а `--desktop-only` убирает 42 ноутбучных OEM INF);
    - Пересоберёт и подпишет каталог безопасности `nv_disp.cat` (`CatalogVersion=2`, `SHA256`) со штампом времени RFC3161 DigiCert;
    - Скомпилирует и подпишет [`src/setup_rust`](src/setup_rust), обрежет `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, добавит NVPI и витрину игр, пройдёт **Smoke Check**, соберёт SFX-стаб [`src/sfx_rust`](src/sfx_rust) и проверит финальный `.exe` через `signtool verify /pa`.
 

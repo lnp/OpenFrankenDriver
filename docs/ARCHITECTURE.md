@@ -21,7 +21,7 @@ OpenFrankenDriver v2 — полностью нативный пакет уста
          - NVI Phase Guard (проверка новых фаз официальных .nvi)
          - Генерация декларативного PhysX/physx_manifest.json
          - Распаковка автономной Win32 NVCPL из NVCPL\*.appx
-         - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK + чистка Display.Driver (NvTelemetry64, _nvtopps, _DisplayDriverRAS, nvprofileupdaterplugin)
+         - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK + чистка Display.Driver (NvTelemetry64, _nvtopps, _DisplayDriverRAS, nvprofileupdaterplugin, WSL2 .so)
          - Сборка и RFC3161-подпись nv_disp.cat (CatalogVersion=2, SHA256)
                  |
                  v

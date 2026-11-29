@@ -445,8 +445,8 @@ def build_rust_sfx_stub(repo_dir, ver_str):
     return clean_pe + cfg
 
 
-def prune_display_driver(unpack_dir, strip_wsl=False, strip_oem_infs=False):
-    """Strip dead NVI2 remnants & telemetry binaries inside Display.Driver and scrub INF refs cleanly."""
+def prune_display_driver(unpack_dir, strip_wsl=True, strip_oem_infs=False):
+    """Strip dead NVI2 remnants, telemetry, and optional WSL2 Linux libs inside Display.Driver cleanly."""
     driver_dir = os.path.join(unpack_dir, "Display.Driver")
     if not os.path.isdir(driver_dir):
         return
@@ -463,6 +463,8 @@ def prune_display_driver(unpack_dir, strip_wsl=False, strip_oem_infs=False):
     }
 
     if strip_wsl:
+        # Include WSL2 ELF binaries without extension (keep Windows nvidia-smi.exe!)
+        remove_basenames.update({"nvidia-smi", "nvidia-ngx-updater"})
         for root, _, files in os.walk(driver_dir):
             for fn in files:
                 low = fn.lower()
@@ -476,7 +478,11 @@ def prune_display_driver(unpack_dir, strip_wsl=False, strip_oem_infs=False):
                 os.remove(os.path.join(driver_dir, fn))
                 removed_oems += 1
 
-    # Scrub SourceDisksFiles, CopyFiles, and UserModeDriverNameWsl refs across all remaining *.inf files
+    def _is_wsl_so_token(tok):
+        t = tok.strip().lower()
+        return t.endswith(".so") or ".so." in t
+
+    # Scrub SourceDisksFiles, CopyFiles (both dest & source tokens!), and UserModeDriverNameWsl across all *.inf
     for fn in os.listdir(driver_dir):
         if not fn.lower().endswith(".inf"):
             continue
@@ -503,13 +509,14 @@ def prune_display_driver(unpack_dir, strip_wsl=False, strip_oem_infs=False):
                 drop = True
             elif in_sdf and "=" in s:
                 lhs = s.split("=", 1)[0].strip().lower()
-                if lhs in remove_basenames:
+                if lhs in remove_basenames or (strip_wsl and _is_wsl_so_token(lhs)):
                     drop = True
-            elif "," in s:
-                first_tok = s.split(",", 1)[0].strip().lower()
-                if first_tok in remove_basenames:
+            elif "," in s and "=" not in s:
+                # INF CopyFiles item: dest[,source[,temp[,flags]]]
+                parts = [p.strip().lower() for p in s.split(",")[:2]]
+                if any(p in remove_basenames or (strip_wsl and _is_wsl_so_token(p)) for p in parts if p):
                     drop = True
-            elif low in remove_basenames:
+            elif low in remove_basenames or (strip_wsl and _is_wsl_so_token(low)):
                 drop = True
 
             if drop:
@@ -525,7 +532,8 @@ def prune_display_driver(unpack_dir, strip_wsl=False, strip_oem_infs=False):
     removed_files = 0
     for root, _, files in os.walk(driver_dir):
         for fn in files:
-            if fn.lower() in remove_basenames:
+            low = fn.lower()
+            if low in remove_basenames or (strip_wsl and _is_wsl_so_token(low)):
                 p = os.path.join(root, fn)
                 try:
                     reclaimed += os.path.getsize(p)
@@ -535,44 +543,75 @@ def prune_display_driver(unpack_dir, strip_wsl=False, strip_oem_infs=False):
                     pass
 
     print(
-        f"[+] Pruned Display.Driver: removed {removed_files} telemetry/dead files "
+        f"[+] Pruned Display.Driver: removed {removed_files} files "
         f"({reclaimed / (1024 * 1024):.1f} MiB), {removed_oems} OEM INFs"
-        + (" [WSL .so stripped]" if strip_wsl else "")
+        + (" [telemetry + WSL2 stripped]" if strip_wsl else " [telemetry stripped, WSL2 kept]")
     )
 
 
 def _verify_inf_source_files_exist(driver_dir, inf_path):
-    """Verify every file listed in [SourceDisksFiles] of nv_dispi.inf exists on disk (or .dl_/.ex_/.sy_)."""
+    """Verify every file in [SourceDisksFiles] exists AND no CopyFiles item references a pruned source."""
     with open(inf_path, "r", encoding="latin1", errors="replace") as f:
         lines = f.readlines()
 
     comp_exts = {".dll": ".dl_", ".exe": ".ex_", ".sys": ".sy_"}
-    in_sdf = False
-    missing = []
+    sdf_names = set()
+    copy_sections = set()
+    sections = {}
+    cur = None
+
     for line in lines:
         s = line.strip()
         if s.startswith("[") and s.endswith("]"):
-            in_sdf = s.lower().startswith("[sourcedisksfiles")
+            cur = s[1:-1].strip().lower()
+            sections.setdefault(cur, [])
             continue
-        if not in_sdf or not s or s.startswith(";") or "=" not in s:
+        if cur is not None and s and not s.startswith(";"):
+            sections[cur].append(s)
+            if "=" in s:
+                k, v = s.split("=", 1)
+                if k.strip().lower() == "copyfiles":
+                    for sec in v.split(","):
+                        sec = sec.strip().lower()
+                        if sec and not sec.startswith("@"):
+                            copy_sections.add(sec)
+
+    missing = []
+    for sec_name, sec_rows in sections.items():
+        if not sec_name.startswith("sourcedisksfiles"):
             continue
-        fname, rhs = [p.strip() for p in s.split("=", 1)]
-        subdir = ""
-        if "," in rhs:
-            parts = rhs.split(",", 1)
-            subdir = parts[1].strip().strip('"\\')
-        rel = os.path.join(subdir, fname) if subdir else fname
-        full = os.path.join(driver_dir, rel)
-        if os.path.isfile(full):
-            continue
-        root_no_ext, ext = os.path.splitext(full)
-        comp_ext = comp_exts.get(ext.lower())
-        if comp_ext and os.path.isfile(root_no_ext + comp_ext):
-            continue
-        missing.append(rel)
+        for s in sec_rows:
+            if "=" not in s:
+                continue
+            fname, rhs = [p.strip() for p in s.split("=", 1)]
+            sdf_names.add(fname.lower())
+            subdir = ""
+            if "," in rhs:
+                parts = rhs.split(",", 1)
+                subdir = parts[1].strip().strip('"\\')
+            rel = os.path.join(subdir, fname) if subdir else fname
+            full = os.path.join(driver_dir, rel)
+            if os.path.isfile(full):
+                continue
+            root_no_ext, ext = os.path.splitext(full)
+            comp_ext = comp_exts.get(ext.lower())
+            if comp_ext and os.path.isfile(root_no_ext + comp_ext):
+                continue
+            missing.append(rel)
 
     if missing:
         raise RuntimeError(f"Smoke check failed: nv_dispi.inf references missing SourceDisksFiles: {missing[:10]}")
+
+    dangling_copy = []
+    for csec in copy_sections:
+        for row in sections.get(csec, []):
+            parts = [p.strip() for p in row.split(",")]
+            src_name = (parts[1] if len(parts) > 1 and parts[1] else parts[0]).lower()
+            if src_name and src_name not in sdf_names:
+                dangling_copy.append(f"[{csec}] -> {row}")
+
+    if dangling_copy:
+        raise RuntimeError(f"Smoke check failed: dangling CopyFiles refs missing from SourceDisksFiles: {dangling_copy[:10]}")
 
 
 def run_beta_smoke_check(unpack_dir, signtool):

@@ -174,9 +174,9 @@ def main():
         help="Continue build even if new unknown NVI phases are detected",
     )
     parser.add_argument(
-        "--no-wsl",
+        "--keep-wsl",
         action="store_true",
-        help="Strip ~603 MiB of WSL2 Linux GPU libraries (*.so) from Display.Driver",
+        help="Keep ~610 MiB of WSL2 Linux GPU libraries (*.so, nvidia-smi ELF); stripped by default",
     )
     parser.add_argument(
         "--desktop-only",
@@ -254,9 +254,9 @@ def main():
     pkg_meta = beta_builder.extract_package_versions(unpack_dir, orig_exe)
     beta_builder.generate_physx_manifest(unpack_dir)
 
-    print("\n[3/8] Integrating custom subpackages & pruning telemetry inside Display.Driver...")
+    print("\n[3/8] Integrating custom subpackages & pruning telemetry + WSL2 libs inside Display.Driver...")
     integrate_custom_subpackages(unpack_dir, cer_path)
-    beta_builder.prune_display_driver(unpack_dir, strip_wsl=args.no_wsl, strip_oem_infs=args.desktop_only)
+    beta_builder.prune_display_driver(unpack_dir, strip_wsl=(not args.keep_wsl), strip_oem_infs=args.desktop_only)
 
     print("\n[4/8] Generating and signing security catalog (nv_disp.cat, v2/SHA256)...")
     generate_security_catalog(unpack_dir, makecat, signtool, pfx_path, args.pfx_pass)
