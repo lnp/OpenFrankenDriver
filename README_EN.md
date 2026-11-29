@@ -36,6 +36,12 @@
 
 The **v2** architecture is powered by two open-source **Rust + Win32 GDI/GDI+** binaries: the parallel `sevenz-turbo` SFX launcher [`src/sfx_rust`](src/sfx_rust) (Variant `03E`) and the native Windows SetupAPI installer/uninstaller [`src/setup_rust`](src/setup_rust).
 
+### Why Stock NVIDIA Installer (NVI2) Was Replaced
+
+<p align="center">
+  <img src="assets/legacy_nvi2_en.svg" alt="Why Stock NVIDIA Installer NVI2 Was Replaced" width="100%">
+</p>
+
 ---
 
 ## Quick Install
