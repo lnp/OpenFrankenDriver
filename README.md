@@ -34,7 +34,7 @@
   <tbody>
     <tr>
       <td width="28%" valign="middle">
-        <h3>~77–86s</h3>
+        <img src="assets/kpi_time_v2.svg" height="26" alt="~77–86s"><br>
         <sub>установка (~4.7с распаковка)</sub><br><br>
         <h3>~969 MB</h3>
         <sub>монолитный Rust SFX</sub><br><br>
@@ -50,7 +50,7 @@
     </tr>
     <tr>
       <td width="28%" valign="middle">
-        <h3>~4–5 мин</h3>
+        <img src="assets/kpi_time_nvi2_ru.svg" height="26" alt="~4–5 мин"><br>
         <sub>время штатного NVI2</sub><br><br>
         <h3>43 .inf</h3>
         <sub>в сумме &gt; 50 МБ до старта</sub><br><br>
