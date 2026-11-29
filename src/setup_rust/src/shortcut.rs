@@ -1,4 +1,4 @@
-//! Native COM IShellLinkW shortcut creation & cleanup (matching install_helper.c).
+//! Native COM IShellLinkW shortcut creation & cleanup for Control Panel / NVPI.
 
 use std::ffi::c_void;
 use std::fs;

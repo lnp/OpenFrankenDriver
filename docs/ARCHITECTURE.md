@@ -1,139 +1,100 @@
-# Архитектура OpenFrankenDriver
+# Архитектура OpenFrankenDriver v2
 
-> Техническое руководство по внутреннему устройству, архитектуре инсталлятора NVIDIA NVI2, механизмам обхода ограничений и интеграции классической панели управления.
-
----
-
-## 1. Аппаратный контекст: видеокарты-мутанты
-
-### 1.1 Что такое видеокарта-«мутант»?
-Видеокарты-мутанты (например, **RTX 3070m**, **RTX 3060m**, **RTX 2060m**, **GTX 1660m**) производятся на базе графических процессоров NVIDIA, изначально предназначенных для ноутбуков (мобильные кристаллы GA104, GA106, TU106 и др.). Китайские производители распаивают эти чипы и мобильную память GDDR6 на полноразмерные десктопные печатные платы с разъёмом PCI Express x16.
-
-### 1.2 Причина «Ошибки 43» (Error 43) в официальном драйвере
-Официальный драйвер NVIDIA при инициализации видеокарты проверяет её аппаратный контекст:
-1. Идентификатор устройства (`DEV_249D` и др.) относится к мобильной линейке.
-2. Однако физическая шина — полноразмерная десктопная PCIe без признаков мобильного хоста (отсутствует контроллер питания ноутбука, ACPI-таблицы мобильной платформы, модуль Optimus/MUX-switch).
-3. При обнаружении несоответствия драйвер возвращает ошибку инициализации, и диспетчер устройств Windows выставляет **Код 43 (Это устройство было остановлено, поскольку оно сообщило о возникновении неполадок)**.
-
-### 1.3 Аппаратный обход без модификации бинарных файлов ядра
-В архитектуре драйвера NVIDIA предусмотрен специальный недокументированный диагностический флаг инициализации Resource Manager: `RM1457588`.
-При установке значения:
-```ini
-HKR,,RM1457588,%REG_DWORD%,1
-```
-в разделах конфигурации реестра адаптера (`nv_miscBase_addreg__*`), драйвер `nvlddmkm.sys` игнорирует несовпадение платформы и корректно запускает устройство в полнофункциональном десктопном режиме WDDM.
+OpenFrankenDriver v2 — полностью нативный пакет установки модифицированных драйверов NVIDIA для видеокарт-мутантов (laptop-on-desktop сборок). Вся цепочка доставки и установки построена на собственном открытом коде на **Rust + Win32 SetupAPI**, без `NVI2.DLL`, 32-битного COM-инсталлятора NVIDIA и компонента `NVIDIA App`.
 
 ---
 
-## 2. Безопасность и совместимость с античитами (WHQL Integrity)
+## 1. Обзор пайплайна
 
-Ключевой принцип OpenFrankenDriver: **Ни один исполняемый файл ядра (`nvlddmkm.sys`, драйверы DirectX, Vulkan, CUDA, OpenCL) не модифицируется и не патчится**.
-
-- **Файлы ядра**: Сохраняют оригинальную цифровую подпись корпорации Microsoft (WHQL) и NVIDIA.
-- **Безопасный режим Windows**: Система работает с параметром `testsigning No`. Не требуется включать тестовый режим загрузки ОС или отключать проверку подписей (`bcdedit /set nointegritychecks on` **НЕ используется**).
-- **Античиты**: Игровые античиты уровня ядра (**Easy Anti-Cheat**, **BattlEye**, **Vanguard**, **Valve Anti-Cheat / CS2**, **FaceIT**) проверяют цифровую подпись бинарников ядра в оперативной памяти. Поскольку бинарники оригинальные, античиты работают штатно и без блокировок.
-- **Каталог безопасности (`nv_disp.cat`)**: Из-за изменения `nv_dispi.inf` генерируется собственный рекурсивный каталог Microsoft Security Catalog по всем файлам `Display.Driver` (включая временно распакованный `nvngx_dlssd.dll`) через системную утилиту `makecat.exe` и подписывается сертификатом со штампом времени RFC3161 DigiCert напрямую в `Display.Driver\NV_DISP.CAT`.
-
----
-
-## 3. Автоматический импорт сертификата (Zero-Touch)
-
-При установке самосборных или тестово-подписанных драйверов на чистую систему всплывает предупреждающее окно Windows Security красного цвета («Windows не может проверить издателя этого драйвера»), требующее ручного подтверждения или предварительной ручной установки сертификата через оснастку `certmgr.msc`.
-
-В OpenFrankenDriver реализован нативный механизм автоматической регистрации доверия:
-1. В манифесте `setup.cfg` объявлен скрытый субпакет:
-   ```xml
-   <sub-package name="FrankenDriverCert" disposition="default" hidden="true" />
-   ```
-2. Основной видеодрайвер имеет зависимость от этого пакета:
-   ```xml
-   <sub-package name="Display.Driver" disposition="critical">
-       <dependencies>
-           <package package="FrankenDriverCert" type="after" />
-       </dependencies>
-   ```
-3. Сценарий `FrankenDriver.nvi` вызывает системную утилиту Windows `certutil.exe` и регистрирует открытый ключ сертификата в трёх локальных хранилищах компьютера:
-   - `Root` (Доверенные корневые центры сертификации);
-   - `CA` (Промежуточные центры сертификации);
-   - `TrustedPublisher` (Доверенные издатели).
-4. В результате Windows считает инсталлятор и все связанные компоненты доверенными: установка проходит **в один клик без единого предупреждения**.
-
----
-
-## 4. Проблема DCH и восстановление Классической Панели Управления
-
-### 4.1 Почему в современных драйверах нет панели управления?
-Начиная с драйверов DCH (с 2018 года), NVIDIA перевела панель управления в формат UWP-приложения из Microsoft Store.
-1. В инсталляторах ветки 620+ шаг авторазвёртывания панели через DISM заблокирован флагом:
-   ```xml
-   condition="!IsNvCplUIPresent &amp;&amp; Feature.NvCpl"
-   ```
-   где `Feature.NvCpl = false`, так как NVIDIA форсирует переход на «NVIDIA App».
-2. На облегчённых сборках Windows (Windows 10/11 LTSC, сборки Flibustier Compact, AtlasOS, ReviOS) Microsoft Store вырезан или отключён. Пользователь остаётся без интерфейса настройки разрешения, частоты обновления, цветового диапазона и G-Sync/FreeSync.
-
-### 4.2 Скрытый механизм чистки NVIDIA (`removeCPLInstallData`)
-При анализе журнала NTFS (USN Journal) было обнаружено, что видеодрайвер NVIDIA содержит фазу удаления:
-```xml
-<custom phase="removeCPLInstallData" action="removeCPLInstallData" when="install"/>
-```
-Библиотека `DisplayDriverExt.dll` принудительно стирает файлы `nvcplui.exe` и `nvcpluir.dll` из директории `Program Files\NVIDIA Corporation\Control Panel Client\` спустя ровно 4 секунды после распаковки.
-
-### 4.3 Решение в OpenFrankenDriver
-1. В `DisplayDriver.nvi` строка вызова `removeCPLInstallData` нейтрализована (закомментирована).
-2. Создан независимый субпакет `Display.NVCPL`, содержащий Win32-бинарники, извлечённые из заводского пакета NVIDIA:
-   - `nvcplui.exe` — исполняемый файл Панели управления;
-   - `nvcpluir.dll` — библиотека локализации и интерфейсных ресурсов (включая русский язык);
-   - `nvImage.dll` — графический рендерер панели;
-   - `NvGpuUtilization.exe` — модуль мониторинга загрузки ГП.
-3. Развёртывание выполняется нативной C-утилитой `install_helper.exe` на фазе `when="installClose"` — строго после того, как все компоненты NVIDIA завершили работу.
-4. Создаются корректные ANSI/Unicode ярлыки `NVIDIA Control Panel.lnk` на Рабочем столе и в Меню «Пуск», регистрируется пункт контекстного меню рабочего стола и прописывается флаг:
-   ```ini
-   HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak -> EnableNvcplUIOnDCH = 1
-   ```
-
----
-
-## 5. Монолитный SFX и PE-структура инсталлятора
-
-Инсталлятор NVIDIA представляет собой самораспаковывающийся исполняемый файл (SFX), состоящий из:
-- PE-заголовка и распаковщика `PackageLauncher.exe` (граница определяется динамически по таблице PE-секций);
-- Конфигурационного блока параметров распаковки `;!@Install@!UTF-8!`..`;!@InstallEnd@!`;
-- Архива 7-Zip (LZMA2, определяется динамически по сигнатуре `7z\xBC\xAF\x27\x1C`).
-
-### 5.1 Обход ошибки `0xc0000005`
-При модификации SFX оригинальная цифровая подпись NVIDIA в конце файла аннулируется. Если не занулить указатель на таблицу сертификатов в PE-заголовке, загрузчик Windows пытается прочесть несуществующую структуру безопасности по старому смещению и падает с исключением `STATUS_ACCESS_VIOLATION (0xc0000005)`.
-Скрипт сборки использует библиотеку `pefile` для корректного обнуления записи `IMAGE_DIRECTORY_ENTRY_SECURITY` в `OPTIONAL_HEADER`:
-```python
-pe = pefile.PE(data=pe_bytes)
-sec_idx = pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_SECURITY']
-pe.OPTIONAL_HEADER.DATA_DIRECTORY[sec_idx].VirtualAddress = 0
-pe.OPTIONAL_HEADER.DATA_DIRECTORY[sec_idx].Size = 0
+```text
+  Официальный WHQL-драйвер NVIDIA (.exe)
+                 |
+                 v
+     [1] scripts/inject.py (INF)
+         - Удаление NVPCF
+         - Динамический маппинг SectionXXX для [17134] и [26200]
+         - Внедрение 70+ конфигураций из data/devices.json
+         - Инъекция HKR,,RM1457588,%REG_DWORD%,1 (обход Error 43)
+                 |
+                 v
+     [2] scripts/beta_builder.py + scripts/build.py
+         - NVI Phase Guard (проверка новых фаз официальных .nvi)
+         - Генерация декларативного PhysX/physx_manifest.json
+         - Распаковка автономной Win32 NVCPL из NVCPL\*.appx
+         - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK
+         - Сборка и RFC3161-подпись nv_disp.cat
+                 |
+                 v
+     [3] Компиляция Rust-бинарников (static CRT)
+         - setup.exe (src/setup_rust) -> подпись Authenticode
+         - sfx_stub.exe (src/sfx_rust) + ;!@OFD@!1 + payload.7z -> подпись Authenticode
 ```
 
-### 5.2 Совместимость со старым распаковщиком NVIDIA (ветка 1.x) и сжатие для 2.x
-В ветке **1.x** `PackageLauncher.exe` не поддерживает современные фильтры исполняемых файлов 7-Zip (`BCJ2`, фильтры ARM64). Для совместимости с 1.x и максимально быстрой многопоточной распаковки в 2.x упаковщик 7-Zip в `scripts/build.py` вызывается с параметрами `-mf=off` и `-mx=4`:
-```cmd
-7z.exe a payload.7z <files> -m0=LZMA2:d24 -mf=off -mx=4 -ms=on -mmt=16
-```
-После склейки готовый бинарник подписывается локальным сертификатом со штампом времени DigiCert RFC3161 и проходит финальную проверку `signtool verify /pa`.
+---
+
+## 2. База устройств и динамический резолвер (`scripts/inject.py`)
+
+NVIDIA меняет внутренние номера секций (`Section005`, `Section011` и т.д.) между версиями драйверов и ветками ОС.
+
+1. В [`data/devices.json`](../data/devices.json) хранятся эталонные донорские Hardware ID (`section_templates`) и 70+ целевых ID мутантов.
+2. Скрипт сканирует оригинальный `nv_dispi.inf` на наличие донорских ID в секциях:
+   - `[NVIDIA_Devices.NTamd64.10.0...17134]` (Windows 10 / 11 до 24H2)
+   - `[NVIDIA_Devices.NTamd64.10.0...26200]` (Windows 11 24H2 и новее)
+3. Автоматически перенаправляет записи мутантов на актуальные `SectionXXX` конкретного выпуска и добавляет `HKR,,RM1457588,%REG_DWORD%,1` только в задействованные `nv_miscBase_addreg__XX`.
+4. Удаляет ссылки на ноутбучный контроллер питания платформы `nvpcf.inf`.
 
 ---
 
-## 6. Внутренности инсталлятора (`NVI2`, `Extensions` и SFX)
+## 3. Сертификат и сохранность ядра WHQL (`nvlddmkm.sys`)
 
-Подробный разбор бинарников `setup.exe`, `NVI2.dll`, `NVI2UI.dll`, `DisplayDriverExt.dll`, `HDAudioExt.dll`, `PhysXExt.dll`, конфига `PackageLauncher.exe` и скрытых `.nvi`-фаз (включая `NGXCore` / `nvngx_update.exe`, двухархитектурный реестр `PhysX` и `RMIntrDisableMsixOnNextReload`) вынесен в [INSTALLER_REVERSE_ENGINEERING.md](INSTALLER_REVERSE_ENGINEERING.md).
+- **Подпись драйвера:** При модификации `nv_dispi.inf` штатная подпись `nv_disp.cat` перестаёт совпадать с INF. Скрипт сборки предварительно разворачивает сжатые библиотеки (`.dl_` / `.ex_` / `.sy_`), пересобирает каталог через `makecat.exe` и подписывает `nv_disp.cat` с меткой времени DigiCert RFC3161.
+- **Нетронутый бинарник ядра:** `nvlddmkm.sys`, а также пользовательские компоненты DirectX, Vulkan, CUDA и OpenCL не изменяются и сохраняют встроенную подпись Microsoft/NVIDIA WHQL. Тестовый режим Windows (`testsigning`) не используется, античиты (Easy Anti-Cheat, BattlEye, Riot Vanguard, VAC, FaceIT) работают без ограничений.
+- **Хранилище сертификатов:** На этапе установки `setup.exe` импортирует `FrankenDriver\FrankenDriver.cer` через `certutil -addstore -f` в `Root`, `CA` и `TrustedPublisher`, благодаря чему PnP устанавливает модифицированный INF без блокировок Windows и без красных окон безопасности.
 
 ---
 
-## 7. Архитектура ветки v2 (`--beta-installer`, Rust `sfx_stub.exe` + `setup.exe`)
+## 4. Нативный SFX-распаковщик (`src/sfx_rust`)
 
-При сборке с флагом `--beta-installer` (`scripts/beta_builder.py`) проект полностью отказывается от закрытых проприетарных обёрток `PackageLauncher.exe`, `NVI2.dll` / `NVI2UI.dll`, `NvApp` и телеметрии, заменяя их двумя открытыми нативными Win32-приложениями на Rust (статический CRT):
+[`src/sfx_rust`](../src/sfx_rust) полностью заменяет проприетарный `7zSD`-распаковщик NVIDIA (`PackageLauncher.exe`):
 
-1. **`src/sfx_rust` (`sfx_stub.exe`) — собственный самораспаковщик на Rust:**
-   - **UI:** безрамочное тёмно-зелёное окно `520×156` (PerMonitorV2 DPI-aware с DPI-клампом под 94% рабочей области и автоцентрированием при `WM_DISPLAYCHANGE`) с 4px акцентной полосой `#76B900`, матричным фоном и сканлайнами, путём распаковки (`C:\NVIDIA\OpenFrankenDriver\<ver>`), строками статуса `[OK]` / `[..]`, кнопкой отмены `[×]` (с очисткой недораспакованной папки) и рамкой прогресс-бара `#76B900`. Поддерживает тихий режим (`--silent` / `-s` / `/silent`) с пробросом флагов в `setup.exe`.
-   - **Движок распаковки:** [`sevenz-turbo`](https://crates.io/crates/sevenz-turbo) + [`lzma-turbo`](https://crates.io/crates/lzma-turbo) (чистый Rust + ассемблерные циклы 7-Zip, без внешнего C-компилятора), позиционный `SliceReadAt`, изоляция границ `.7z` по `find_pe_end` и `32 + next_offset + next_size` (не конфликтует с последующей подписью `signtool`), проверка путей `safe_join` против Zip-Slip, автоматическое снятие атрибута `Read-Only` перед перезаписью (`clear_readonly_if_exists`) и 256-КБ потоковый буфер (~4.7 с на полную распаковку ~3.24 ГБ пакета `621.40`).
+- **Многопоточная распаковка:** Использует крейт `sevenz-turbo` для параллельного декодирования блоков `LZMA2` (распаковка ~969 МБ занимает ~5 секунд против 30+ секунд у однопоточного стаба).
+- **Метаданные OFD:** Читает маркер `;!@OFD@!1` (версия драйвера и каталог распаковки `C:\NVIDIA\OpenFrankenDriver\<ver>`), не модифицирует PE-таблицы ресурсов и сохраняет полную совместимость с цифровой подписью Authenticode.
+- **Чистый Win32 UI + CLI:** Отрисовывается через нативный Win32 GDI/GDI+ с поддержкой DPI-масштабирования; при передаче `--silent` / `-s` / `/silent` выполняет тихую распаковку и пробрасывает аргументы в `setup.exe`.
 
-2. **`src/setup_rust` (`setup.exe`) — нативный инсталлятор и деинсталлятор:**
-   - Работает без `NVI2` и не тратит 1.5–3 минуты на разбор ~50 МБ посторонних `.inf`-файлов; автоматически перецентрируется при смене разрешения экрана после инициализации видеодрайвера.
-   - Устанавливает сертификат в `Root` / `CA` / `TrustedPublisher`, ставит `nv_dispi.inf` и `nvhda.inf` через Windows SetupAPI, запускает `<DriverStore>\nvngx_update.exe -forced_update` и прописывает `NGXCore`, разворачивает `PhysX` по манифесту `PhysX/physx_manifest.json` в обе ветки реестра (`WOW6432Node` и нативную 64-битную), интегрирует Win32 `Display.NVCPL` (ярлыки создаются строго после старта `NVDisplay.ContainerLocalSystem`), опциональный `NVProfileInspector` v3.0.2.1 (ярлык только в меню «Пуск») и регистрирует собственный деинсталлятор в системе (`--uninstall`).
-   - В процессе сборки `beta_builder.check_nvi_phases_guard` сверяет все фазы оригинальных `.nvi` с проверенным белым списком и останавливает сборку при появлении новой неизвестной фазы (переопределяется флагом `--ignore-phase-guard`), чтобы ничего критичного не потерять при выходе новых веток драйверов NVIDIA.
+---
+
+## 5. Нативный установщик и деинсталлятор (`src/setup_rust`)
+
+[`src/setup_rust`](../src/setup_rust) выполняет полный цикл установки и удаления напрямую через Win32 API, `SetupAPI` и `pnputil.exe`:
+
+| Модуль | Ответственность |
+| --- | --- |
+| [`main.rs`](../src/setup_rust/src/main.rs) | Точка входа, разбор CLI-ключей (`--silent`, `--clean`, `--nvpi`, `--uninstall`) |
+| [`installer.rs`](../src/setup_rust/src/installer.rs) | 10-шаговый пайплайн установки и полный деинсталлятор со сбросом OEM INF |
+| [`gpu.rs`](../src/setup_rust/src/gpu.rs) | Выбор подходящего INF через Hardware ID видеокарты (`select_display_inf`), обнаружение OEM INF и системных параметров |
+| [`physx_manifest.rs`](../src/setup_rust/src/physx_manifest.rs) | Декларативная установка и удаление PhysX-библиотек и веток реестра `x86`/`x64` из `physx_manifest.json` |
+| [`win32.rs`](../src/setup_rust/src/win32.rs) | Работа с реестром (`RegView::Native64`/`Wow32`), SetupAPI (проверка статуса devnode, чистка фантомных/зависших устройств, включение MSI-прерываний), службы и логирование в `C:\ProgramData\OpenFrankenDriver\setup.log` |
+| [`shortcut.rs`](../src/setup_rust/src/shortcut.rs) | Создание и очистка `.lnk`-ярлыков через COM `IShellLinkW` |
+| [`slides.rs`](../src/setup_rust/src/slides.rs) | Загрузка и перемешивание витрины 17 игр из `Showcase\showcase.json` |
+| [`ui.rs`](../src/setup_rust/src/ui.rs) | Окно мастера установки (Win32 GDI+, кастомные контролы, живой лог и витрина игр) |
+
+### Порядок шагов установки (`installer::run_install`)
+
+1. Проверка безопасного режима Windows (блокировка при Safe Mode) и очистка старых драйверов при включённом режиме **Чистой установки** (`--clean` / галочка в UI).
+2. Остановка `nvcplui.exe`, `nvidiaProfileInspector.exe` и службы `NVDisplay.ContainerLocalSystem`.
+3. Установка `FrankenDriver\FrankenDriver.cer` в системные хранилища сертификатов (`Root`, `CA`, `TrustedPublisher`).
+4. Предварительная настройка политик реестра до запуска PnP: отключение фонового плагина телеметрии `_nvtopps` (`DisableLoad=1`) и фиксация флагов `NVTweak` (`EnableNvcplUIOnDCH`, подавление автоудаления классической панели `DeleteControlPanelClient`).
+5. Удаление конфликтующих Store AppX-пакетов `NVIDIAControlPanel` и старого MSI-пакета PhysX.
+6. Установка видеодрайвера через `pnputil /add-driver <inf> /install` (при ошибке — автоматический откат добавленного OEM INF).
+7. Обновление `NGXCore` (`nvngx_update.exe -forced_update` с жёстким таймаутом 4 секунды), проверка режима прерываний MSI, удаление зависших корневых устройств (`ROOT\NVMODULETRACKER`, `ROOT\NVVHCI`) и подтверждение рабочего статуса устройства.
+8. Установка `HDAudio\nvhda.inf`, декларативное развёртывание `PhysX` через `physx_manifest.json`, опциональная установка **NVIDIA Profile Inspector v3.0.2.1** и при необходимости **VC++ Redistributable 2015–2022 (`x64`/`x86`)**.
+9. Копирование `C:\Program Files\OpenFrankenDriver\uninstaller.exe` и регистрация в «Установленных приложениях» Windows (`HKLM\...\Uninstall\OpenFrankenDriver`).
+10. Деплой автономной Win32 Панели управления NVIDIA (`nvcplui.exe`, `nvcpluir.dll`, `nvImage.dll`, `NvGpuUtilization.exe`, `EULA.txt`) строго в финале установки, регистрация контекстного меню рабочего стола, ярлыков и запуск `NVDisplay.ContainerLocalSystem`.
+
+---
+
+## 6. Автономная Win32 Панель управления (`Display.NVCPL`)
+
+Современные DCH-драйверы по умолчанию не содержат классической Win32-панели управления и устанавливают её только через Microsoft Store. На урезанных сборках Windows / LTSC без Store панель управления отсутствует полностью.
+
+Сборка извлекает Win32-бинари из `Display.Driver\NVCPL\*.appx`, а `setup.exe` разворачивает их напрямую в `C:\Program Files\NVIDIA Corporation\Control Panel Client\`, прописывает `App Paths`, пункт контекстного меню рабочего стола и ярлыки на рабочем столе и в меню «Пуск».

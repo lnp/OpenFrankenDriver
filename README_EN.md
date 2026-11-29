@@ -58,7 +58,15 @@
   </tbody>
 </table>
 
-The **v2** architecture is powered by two open-source **Rust + Win32 GDI/GDI+** binaries: the parallel `sevenz-turbo` SFX launcher [`src/sfx_rust`](src/sfx_rust) and the native Windows SetupAPI installer/uninstaller [`src/setup_rust`](src/setup_rust).
+### Why We Replaced NVIDIA's Official Installer (`NVI2`)
+
+NVIDIA's stock installer carries a 2000s-era COM legacy stack bundled with modern telemetry bloat. Every installation suffers from:
+
+- **1.5–3 minutes wasted before setup even starts:** Its 32-bit x86 COM engine (`NVI2.DLL`, `NVI2UI.DLL`) parses all **43 `.inf` files** single-threaded (>50 MB total, including the 14.8 MB laptop `nvlti.inf`), evaluates the `.nvi` dependency graph, and populates `Installer2` cache before invoking PnP. Total install time reaches **~4–5 minutes**.
+- **Embedded Internet Explorer (`MSHTML`) UI:** `NVI2UI.DLL` hosts `AtlAxWin140` / `CLSID_WebBrowser` and loads its installer presentation via an external `iframe` pointing to `gfwsl.geforce.com`.
+- **Bundled `NVIDIA App`, telemetry, and MS Store lock-in:** The stock flow drags in Chromium (`libcef.dll`), `NvContainer.*` services, `NvTelemetry`, and the `_nvtopps` plugin, while withholding the classic Win32 Control Panel behind Microsoft Store (leaving stripped or Windows LTSC installs without Control Panel access).
+
+**OpenFrankenDriver v2** removes `NVI2` and `NVIDIA App` completely. Our multi-threaded Rust SFX launcher [`src/sfx_rust`](src/sfx_rust) (`sevenz-turbo`) extracts the package in **~5 seconds**, and [`src/setup_rust`](src/setup_rust) matches your exact GPU Hardware ID to the right INF (`nv_dispi.inf`), installs directly via Windows SetupAPI & `pnputil`, disables `_nvtopps` (`DisableLoad=1`), and deploys the standalone Win32 `nvcplui.exe` — finishing in **~77–86 seconds** total.
 
 ---
 
@@ -66,67 +74,66 @@ The **v2** architecture is powered by two open-source **Rust + Win32 GDI/GDI+** 
 
 1. **Download the installer** via the button above or directly from [Yandex Disk (~969 MB)](https://disk.yandex.ru/d/Pcw3GemKN-cOfQ).
 2. *(Recommended if switching from older/broken drivers)* Run **DDU (Display Driver Uninstaller)** in Windows Safe Mode first.
-3. Launch `OpenFrankenDriver_v2_Beta_621.40.exe` *(if Windows SmartScreen prompts, click More info -> Run anyway — the package is signed with the project's local code-signing certificate)*.
-4. Unpacking finishes in **~5 seconds**, opening the setup window: select components (Driver + Win32 Control Panel, HD Audio, PhysX, VC++ Runtime, optional **Clean Install** and **NVIDIA Profile Inspector v3.0.2.1**) and click **Install**.
-5. In **~1.5 minutes**, your mutant GPU initializes without Error 43 or red security popups, with the classic **NVIDIA Control Panel** added to your desktop context menu and Start Menu.
+3. Launch `OpenFrankenDriver_v2_Beta_621.40.exe` *(if Windows SmartScreen prompts, click More info -> Run anyway — the package is signed with the project's local code-signing certificate; Windows `testsigning` mode is never required)*.
+4. Unpacking finishes in **~5 seconds**, opening the setup window: select components (Display Driver + Win32 Control Panel, HD Audio, PhysX, VC++ Runtime, optional **Clean Install** and **NVIDIA Profile Inspector v3.0.2.1**) and click **Install**.
+5. In **~1.5 minutes**, your mutant GPU initializes without Error 43, with the classic **NVIDIA Control Panel** added to your desktop context menu, Desktop, and Start Menu.
 
-> Unattended CLI flags are supported: `--silent`, `--clean`, `--nvpi`, `--uninstall`. See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for diagnostics and removal details.
+> **CLI & Logs:**
+> - Unattended install: `OpenFrankenDriver_v2_Beta_621.40.exe --silent` (`--clean` and `--nvpi` are also supported).
+> - Uninstall: **Settings -> Installed apps -> OpenFrankenDriver**, or `"C:\Program Files\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` for silent uninstall).
+> - Installer logs: `C:\ProgramData\OpenFrankenDriver\setup.log` (fallback `%TEMP%\OpenFrankenDriver_setup.log`). See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ---
 
 ## How to Build From Official NVIDIA Drivers
 
-You can build OpenFrankenDriver cleanly from any official NVIDIA DCH WHQL installer downloaded from nvidia.com.
+You can build OpenFrankenDriver v2 cleanly from any official NVIDIA DCH WHQL installer downloaded from [nvidia.com](https://www.nvidia.com/drivers).
 
 ### Method 1: Automated Build Script (Recommended)
 
-1. Prerequisites: **Python 3.10+** (`pip install pefile Pillow`), **7-Zip**, **Windows 10/11 SDK** (`makecat.exe`, `signtool.exe`), and **Rust (`cargo` / `rustc` MSVC)** when building the v2 native installer (`--beta-installer`).
+1. Prerequisites: **Python 3.10+** (`pip install Pillow`), **Rust (`cargo` / `rustc` MSVC)**, **7-Zip**, **Windows 10/11 SDK** (`makecat.exe`, `signtool.exe`), and **Visual Studio Build Tools** (MSVC linker).
 2. Download an official clean NVIDIA WHQL installer from nvidia.com.
-3. Run **v2 Beta build (pure-Rust installer, zero `NVI2`)**:
+3. Run the single build command:
    ```cmd
-   python scripts/build.py --nvidia-exe "path\to\official_driver.exe" --beta-installer
+   python scripts/build.py --nvidia-exe "path\to\official_driver.exe"
    ```
-   *(Omit `--beta-installer` for legacy 1.x `NVI2` packaging; add `--slim` to strip `NVIDIA App`/telemetry in 1.x mode.)*
 
    The builder automatically:
    - Extracts the official package and removes conflicting laptop `NVPCF` drivers;
    - Injects **70+ mutant GPU entries** from [`data/devices.json`](data/devices.json) with dynamic INF `SectionXXX` resolution (`17134` & `26200`) and Code 43 bypass (`RM1457588=1`);
-   - Compiles and signs `nv_disp.cat` with an RFC3161 DigiCert timestamp (expanding compressed DLSS payloads prior to hashing);
-   - Extracts the standalone Win32 Control Panel (`nvcplui.exe`) from `NVCPL\*.appx`;
-   - Runs **Smoke Checks** and `.nvi` **Phase Guard**, compiles [`src/setup_rust`](src/setup_rust) and [`src/sfx_rust`](src/sfx_rust), packs the monolithic `.exe`, and verifies signatures via `signtool verify /pa`.
+   - Runs **NVI Phase Guard** across official `.nvi` manifests and builds a declarative `PhysX\physx_manifest.json`;
+   - Extracts the standalone Win32 Control Panel (`nvcplui.exe`) from `Display.Driver\NVCPL\*.appx`;
+   - Compiles and signs `nv_disp.cat` with an RFC3161 DigiCert timestamp (temporarily expanding compressed `.dl_` / `.ex_` / `.sy_` payloads prior to hashing);
+   - Compiles and signs [`src/setup_rust`](src/setup_rust), trims `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, bundles NVPI and the 17-game showcase, runs pre-pack **Smoke Checks**, builds the [`src/sfx_rust`](src/sfx_rust) stub, packs the monolithic `.exe`, and verifies signatures via `signtool verify /pa`.
 
 ---
 
-### Method 2: Manual Step-by-Step Modification (v2 & 1.x Pipeline)
+### Method 2: Manual Step-by-Step Modification
 
 1. **Extract Official Package**:
-   Unpack the NVIDIA `.exe` with 7-Zip, delete `NVPCF`, and expand compressed DLSS binaries if present (`expand Display.Driver\ngx-builtins\nvngx_dlssd.dl_ Display.Driver\ngx-builtins\nvngx_dlssd.dll`).
+   Unpack the NVIDIA `.exe` with 7-Zip (`7z x "driver.exe" -obuild_work -y`).
 
 2. **Patch `Display.Driver\nv_dispi.inf`**:
-   - Locate `[NVIDIA_Devices.NTamd64.10.0...17134]` and `[NVIDIA_Devices.NTamd64.10.0...26200]` and append device rows from [`data/devices.json`](data/devices.json);
-   - Append the Code 43 fix inside `nv_miscBase_addreg__*` sections:
-     ```ini
-     HKR,,RM1457588,%REG_DWORD%,1
-     ```
+   Run `python scripts/inject.py build_work/Display.Driver/nv_dispi.inf` (strips `nvpcf.inf`, injects mutant hardware IDs for `[17134]` and `[26200]` from [`data/devices.json`](data/devices.json), and writes `HKR,,RM1457588,%REG_DWORD%,1` to active `nv_miscBase_addreg__*` sections).
 
-3. **Generate & Sign Security Catalog (`nv_disp.cat`)**:
-   - Build `nv_disp.cdf` covering `Display.Driver`;
-   - Compile and sign with DigiCert RFC3161 timestamp:
-     ```cmd
-     makecat -v nv_disp.cdf
-     signtool sign /f certs/OpenFrankenDriver.pfx /p 1234 /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 nv_disp.cat
-     ```
+3. **Certificate & Win32 Control Panel (`Display.NVCPL`)**:
+   - Generate a signing cert (`powershell -ExecutionPolicy Bypass -File scripts/create_cert.ps1`) and copy `.cer` to `build_work/FrankenDriver/FrankenDriver.cer`;
+   - Extract `nvcplui.exe`, `nvcpluir.dll`, `NvGpuUtilization.exe`, `nvImage.dll`, and `EULA.txt` from `build_work/Display.Driver/NVCPL/*.appx` into `build_work/Display.NVCPL/`, then delete `Display.Driver/NVCPL`.
 
-4. **Extract Win32 Control Panel (`Display.NVCPL`)**:
-   Extract `nvcplui.exe`, `nvcpluir.dll`, `NvGpuUtilization.exe`, `nvImage.dll`, and `EULA.txt` from `Display.Driver\NVCPL\*.appx` into `Display.NVCPL` (in v2, `setup.exe` handles deployment, shortcuts, and `EnableNvcplUIOnDCH` directly; 1.x uses `NVCPL.nvi` + `install_helper.exe`).
+4. **Generate & Sign Security Catalog (`nv_disp.cat`)**:
+   Temporarily expand compressed `.dl_` / `.ex_` / `.sy_` payloads inside `Display.Driver` via `expand`, generate `nv_disp.cdf`, compile and sign with DigiCert RFC3161 timestamp, then remove temporary expanded copies:
+   ```cmd
+   makecat -v nv_disp.cdf
+   signtool sign /f certs/OpenFrankenDriver.pfx /p 1234 /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 nv_disp.cat
+   ```
 
-5. **Compile Rust Binaries & Package Final `.exe` (v2 Beta)**:
-   - Build `setup.exe` and `sfx_stub.exe`:
-     ```cmd
-     cargo build --release --manifest-path src/setup_rust/Cargo.toml
-     cargo build --release --manifest-path src/sfx_rust/Cargo.toml
-     ```
-   - Assemble the staged payload (`Display.Driver`, `Display.NVCPL`, `HDAudio`, `PhysX` with `physx_manifest.json`, `Showcase`, `OpenFrankenDriver.cer`, `setup.exe`), pack `payload.7z` (`-m0=LZMA2:d24 -mf=off -mx=4 -ms=on`), and attach + sign via `scripts/beta_builder.py` (see [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) and [ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+5. **Compile Rust Binaries & Package Final `.exe`**:
+   ```cmd
+   set RUSTFLAGS=-C target-feature=+crt-static
+   cargo build --release --manifest-path src/setup_rust/Cargo.toml
+   cargo build --release --manifest-path src/sfx_rust/Cargo.toml
+   ```
+   Sign `setup.exe`, prepare `PhysX\physx_manifest.json`, `Showcase`, and `package_meta.json` (see [`scripts/beta_builder.py`](scripts/beta_builder.py)), pack `payload.7z` (`-m0=LZMA2:d24 -mf=off -mx=4 -ms=on`), prepend `sfx_stub.exe` + `;!@OFD@!1` metadata, and sign the final `.exe` (details in [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) and [ARCHITECTURE.md](docs/ARCHITECTURE.md)).
 
 ---
 

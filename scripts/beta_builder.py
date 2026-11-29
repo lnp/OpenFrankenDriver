@@ -1,8 +1,7 @@
-"""Variant 2 (Beta / v2) build helpers for OpenFrankenDriver.
+"""v2 native Rust build helpers for OpenFrankenDriver.
 
-Keeps Phase Guard (.nvi audit), PhysX manifest extraction, cover downloads,
-Rust setup.exe compilation/signing, slim Beta trimming, and 7zSD SFX config patching
-clean and modular without affecting Variant 1 (1.x) builds.
+Provides Phase Guard (.nvi audit), PhysX manifest extraction, cover downloads,
+Rust setup.exe compilation/signing, payload trimming, and OFD SFX stub assembly.
 """
 
 import hashlib
@@ -329,15 +328,12 @@ def apply_beta_trim(unpack_dir):
         os.path.join(unpack_dir, "PhysX", "PhysX.nvi"),
         os.path.join(unpack_dir, "MSVCRT", "MSVCRTExt.dll"),
         os.path.join(unpack_dir, "MSVCRT", "MSVCRuntime_2019.nvi"),
-        os.path.join(unpack_dir, "Display.NVCPL", "NVCPL.nvi"),
-        os.path.join(unpack_dir, "Display.NVCPL", "install_helper.exe"),
-        os.path.join(unpack_dir, "FrankenDriver", "FrankenDriver.nvi"),
     ]
     for p in extra_cleanup:
         if os.path.isfile(p):
             os.remove(p)
 
-    print(f"[+] Beta trim complete ({removed} bloat root items + NVI2/Ext files stripped).")
+    print(f"[+] Payload trim complete ({removed} bloat root items + NVI2/Ext files stripped).")
 
 
 def prepare_beta_nvpi(unpack_dir):
@@ -422,13 +418,13 @@ def prepare_beta_showcase_and_meta(unpack_dir, repo_dir, meta):
 
 
 def build_rust_sfx_stub(repo_dir, ver_str):
-    """Compile src/sfx_rust (pure Rust Variant 03E SFX) in release mode and append OFD metadata."""
+    """Compile src/sfx_rust (native Rust SFX) in release mode and append OFD metadata."""
     sfx_dir = os.path.join(repo_dir, "src", "sfx_rust")
     manifest = os.path.join(sfx_dir, "Cargo.toml")
     if not os.path.isfile(manifest):
         raise RuntimeError(f"Rust SFX Cargo.toml missing: {manifest}")
 
-    print("[*] Building native Rust SFX unpacker (sfx_stub.exe, Variant 03E, static CRT)...")
+    print("[*] Building native Rust SFX unpacker (sfx_stub.exe, static CRT)...")
     env = os.environ.copy()
     env.setdefault("RUSTFLAGS", "-C target-feature=+crt-static")
     subprocess.run(["cargo", "build", "--release"], cwd=sfx_dir, env=env, check=True)
@@ -446,31 +442,6 @@ def build_rust_sfx_stub(repo_dir, ver_str):
         ";!@OFD_END@!\r\n"
     ).encode("utf-8")
     print(f"[+] Pure Rust SFX stub ready: PE={len(clean_pe)} bytes, Config={len(cfg)} bytes")
-    return clean_pe + cfg
-
-
-def build_beta_sfx_stub(clean_pe_plus_orig_cfg, orig_exe, ver_str):
-    """Replace PackageLauncher 7zSD config with silent C:\\NVIDIA\\OpenFrankenDriver\\<ver> auto-extract."""
-    idx_cfg = clean_pe_plus_orig_cfg.find(b";!@Install@!UTF-8!")
-    if idx_cfg == -1:
-        raise RuntimeError("Could not locate SFX config block inside PackageLauncher stub!")
-    clean_pe = clean_pe_plus_orig_cfg[:idx_cfg]
-    _ = orig_exe
-
-    cfg = (
-        ";!@Install@!UTF-8!\r\n"
-        f'InstallPath="C:\\\\NVIDIA\\\\OpenFrankenDriver\\\\{ver_str}"\r\n'
-        'OverwriteMode="2"\r\n'
-        'RunProgram=".\\\\setup.exe"\r\n'
-        'SelfDelete="0"\r\n'
-        'GUIMode="1"\r\n'
-        'Progress="yes"\r\n'
-        f'Title="OpenFrankenDriver {ver_str}"\r\n'
-        f'ExtractTitle="OpenFrankenDriver {ver_str}"\r\n'
-        f'ExtractDialogWidth="520"\r\n'
-        f'ExtractDialogText="C:\\\\NVIDIA\\\\OpenFrankenDriver\\\\{ver_str}"\r\n'
-        ";!@InstallEnd@!\r\n"
-    ).encode("utf-8")
     return clean_pe + cfg
 
 

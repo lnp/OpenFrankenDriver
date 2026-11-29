@@ -284,7 +284,7 @@ where
     on_crt("UNINST.COPY:uninstaller.exe");
     on_crt("ARP.REG:OpenFrankenDriver");
 
-    // Step 10 (installClose parity with v1 NVCPL.nvi): Classic Win32 NVIDIA Control Panel strictly LAST
+    // Step 10: Classic Win32 NVIDIA Control Panel strictly LAST so startup cleanup flags are honored.
     // after Display.Driver + container + all other installers have settled!
     if opts.install_nvcpl && pkg_root.join("Display.NVCPL").is_dir() {
         on_progress(94, "[10/10] Установка классической Панели управления NVIDIA...");

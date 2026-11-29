@@ -1,4 +1,4 @@
-//! OpenFrankenDriver Pure-Rust Self-Extracting Launcher (Variant 03E UI + sevenz-turbo).
+//! OpenFrankenDriver Pure-Rust Self-Extracting Launcher (Win32 GDI+ UI + sevenz-turbo).
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
