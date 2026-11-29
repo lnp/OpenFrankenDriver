@@ -33,26 +33,26 @@
 <table>
   <tbody>
     <tr>
-      <td width="250" align="center" valign="middle">
-        <img src="assets/kpi_v2_ru.svg" width="236" alt="~77–86s, ~969 MB, 70+ GPU">
+      <td width="224" align="center" valign="middle">
+        <img src="assets/kpi_v2_ru.svg" width="212" alt="~77–86s, ~969 MB, 70+ GPU">
       </td>
       <td valign="middle">
-        <img src="assets/tag_g1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; Чистый Win32 на Rust: без NVI2, 32-bit COM, MSHTML, Chromium и сети<br>
-        <img src="assets/tag_g2.svg" height="16" align="absmiddle" alt="02 /">&nbsp; Вырезаны NvApp и NvTelemetry; фоновый _nvtopps отключён (DisableLoad=1)<br>
-        <img src="assets/tag_g3.svg" height="16" align="absmiddle" alt="03 /">&nbsp; Автономная панель nvcplui.exe для любых Windows 10/11 и LTSC без Store<br>
-        <img src="assets/tag_g4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; В комплекте 70+ карт (RM1457588=1), PhysX, HDAudio, NVPI v3.0.2.1 и 17 игр<br>
-        <img src="assets/tag_g5.svg" height="16" align="absmiddle" alt="05 /">&nbsp; Нетронутый nvlddmkm.sys без патча ядра (EAC/Vanguard OK) + --uninstall
+        <img src="assets/tag_g1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; Нативный Win32 на Rust: без NVI2, IE/MSHTML и CEF<br>
+        <img src="assets/tag_g2.svg" height="16" align="absmiddle" alt="02 /">&nbsp; Без NvApp и телеметрии (_nvtopps DisableLoad=1)<br>
+        <img src="assets/tag_g3.svg" height="16" align="absmiddle" alt="03 /">&nbsp; Win32-панель nvcplui.exe без Store и интернета<br>
+        <img src="assets/tag_g4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; 70+ карт (RM1457588=1), PhysX, HDAudio, NVPI, 17 игр<br>
+        <img src="assets/tag_g5.svg" height="16" align="absmiddle" alt="05 /">&nbsp; Нетронутый nvlddmkm.sys (EAC/Vanguard) + --uninstall
       </td>
     </tr>
     <tr>
-      <td width="250" align="center" valign="middle">
-        <img src="assets/kpi_nvi2_ru.svg" width="236" alt="~4–5 мин, 43 .inf, x86 COM">
+      <td width="224" align="center" valign="middle">
+        <img src="assets/kpi_nvi2_ru.svg" width="212" alt="~4–5 мин, 43 .inf, x86 COM">
       </td>
       <td valign="middle">
-        <img src="assets/tag_r1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; 32-битный x86 COM (NVI2.DLL, NVI2UI.DLL): кэш Installer2 и 1.5–3 мин пауза<br>
-        <img src="assets/tag_r2.svg" height="16" align="absmiddle" alt="02 /">&nbsp; Встроенный Internet Explorer (MSHTML): AtlAxWin140 + iframe gfwsl.geforce.com<br>
-        <img src="assets/tag_r3.svg" height="16" align="absmiddle" alt="03 /">&nbsp; Навязанный NVIDIA App и службы: тянет Chromium (libcef.dll) и NvTelemetry<br>
-        <img src="assets/tag_r4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; Однопоточный парсинг 43 ноутбучных INF (nvlti.inf 14.8 МБ) до этапа setup
+        <img src="assets/tag_r1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; 32-bit COM (NVI2.DLL): кэш Installer2, фриз старта<br>
+        <img src="assets/tag_r2.svg" height="16" align="absmiddle" alt="02 /">&nbsp; Встроенный IE (MSHTML) и iframe gfwsl.geforce.com<br>
+        <img src="assets/tag_r3.svg" height="16" align="absmiddle" alt="03 /">&nbsp; Тянет NVIDIA App (libcef.dll) и NvTelemetry<br>
+        <img src="assets/tag_r4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; 1-поточный перебор 43 INF (&gt; 50 МБ) до setup
       </td>
     </tr>
   </tbody>
