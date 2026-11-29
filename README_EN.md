@@ -33,34 +33,26 @@
 <table>
   <tbody>
     <tr>
-      <td width="28%" valign="middle">
-        <img src="assets/kpi_time_v2.svg" height="26" alt="~77–86s"><br>
-        <sub>install (~4.7s sevenz-turbo)</sub><br><br>
-        <h3>~969 MB</h3>
-        <sub>monolithic Rust SFX</sub><br><br>
-        <img src="assets/pill_v2.svg" alt="70+ GPU • 0 TELEMETRY">
+      <td width="250" align="center" valign="middle">
+        <img src="assets/kpi_v2_en.svg" width="236" alt="~77–86s, ~969 MB, 70+ GPU">
       </td>
       <td valign="middle">
-        <img src="assets/tag_g1.svg" height="18" align="absmiddle" alt="01/">&nbsp; Pure Rust &amp; Win32 GDI+: zero <code>NVI2</code>, 32-bit COM, <code>MSHTML</code>, Chromium, or network<br>
-        <img src="assets/tag_g2.svg" height="18" align="absmiddle" alt="02/">&nbsp; <code>NvApp</code> and <code>NvTelemetry</code> removed; background <code>_nvtopps</code> disabled (<code>DisableLoad=1</code>)<br>
-        <img src="assets/tag_g3.svg" height="18" align="absmiddle" alt="03/">&nbsp; Standalone Win32 <code>nvcplui.exe</code> Control Panel works offline on Win 10/11 &amp; LTSC<br>
-        <img src="assets/tag_g4.svg" height="18" align="absmiddle" alt="04/">&nbsp; 70+ mutant GPUs (<code>RM1457588=1</code>), <code>PhysX</code>, <code>HD Audio</code>, <code>NVPI v3.0.2.1</code> &amp; 17 games<br>
-        <img src="assets/tag_g5.svg" height="18" align="absmiddle" alt="05/">&nbsp; Untouched <code>nvlddmkm.sys</code> binary (testsigning Off, EAC/Vanguard) + <code>--uninstall</code>
+        <img src="assets/tag_g1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; Pure Rust &amp; Win32 GDI+: zero NVI2, 32-bit COM, MSHTML, Chromium, or network<br>
+        <img src="assets/tag_g2.svg" height="16" align="absmiddle" alt="02 /">&nbsp; NvApp &amp; NvTelemetry removed; background _nvtopps disabled (DisableLoad=1)<br>
+        <img src="assets/tag_g3.svg" height="16" align="absmiddle" alt="03 /">&nbsp; Standalone Win32 nvcplui.exe works offline on Win 10/11 &amp; LTSC without Store<br>
+        <img src="assets/tag_g4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; 70+ mutant GPUs (RM1457588=1), PhysX, HDAudio, NVPI v3.0.2.1 &amp; 17 games<br>
+        <img src="assets/tag_g5.svg" height="16" align="absmiddle" alt="05 /">&nbsp; Untouched nvlddmkm.sys kernel binary (EAC/Vanguard OK) + --uninstall
       </td>
     </tr>
     <tr>
-      <td width="28%" valign="middle">
-        <img src="assets/kpi_time_nvi2_en.svg" height="26" alt="~4–5 min"><br>
-        <sub>stock NVI2 runtime</sub><br><br>
-        <h3>43 .inf</h3>
-        <sub>&gt; 50 MB total before start</sub><br><br>
-        <img src="assets/pill_nvi2.svg" alt="x86 COM • IE/MSHTML • CEF">
+      <td width="250" align="center" valign="middle">
+        <img src="assets/kpi_nvi2_en.svg" width="236" alt="~4–5 min, 43 .inf, x86 COM">
       </td>
       <td valign="middle">
-        <img src="assets/tag_r1.svg" height="18" align="absmiddle" alt="01/">&nbsp; 32-bit x86 COM (<code>NVI2.DLL</code>, <code>NVI2UI.DLL</code>): <code>Installer2</code> cache &amp; 1.5–3 min startup stall<br>
-        <img src="assets/tag_r2.svg" height="18" align="absmiddle" alt="02/">&nbsp; Embedded Internet Explorer (<code>MSHTML</code>): <code>AtlAxWin140</code> hosting <code>gfwsl.geforce.com</code> iframe<br>
-        <img src="assets/tag_r3.svg" height="18" align="absmiddle" alt="03/">&nbsp; Bundled <code>NVIDIA App</code> &amp; telemetry: pulls Chromium (<code>libcef.dll</code>) and <code>NvTelemetry</code> bloat<br>
-        <img src="assets/tag_r4.svg" height="18" align="absmiddle" alt="04/">&nbsp; Single-threaded scan of 43 laptop INFs (<code>nvlti.inf</code> 14.8 MB, etc.) via SetupDi
+        <img src="assets/tag_r1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; 32-bit x86 COM (NVI2.DLL, NVI2UI.DLL): Installer2 cache &amp; 1.5–3 min startup stall<br>
+        <img src="assets/tag_r2.svg" height="16" align="absmiddle" alt="02 /">&nbsp; Embedded Internet Explorer (MSHTML): AtlAxWin140 hosting gfwsl.geforce.com iframe<br>
+        <img src="assets/tag_r3.svg" height="16" align="absmiddle" alt="03 /">&nbsp; Bundled NVIDIA App &amp; telemetry: pulls Chromium (libcef.dll) &amp; NvTelemetry bloat<br>
+        <img src="assets/tag_r4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; Single-threaded scan of 43 laptop INFs (nvlti.inf 14.8 MB) before setup begins
       </td>
     </tr>
   </tbody>
