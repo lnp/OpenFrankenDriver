@@ -257,12 +257,37 @@ where
     let removed_root = win32::remove_dangling_root_devices(&["ROOT\\NVMODULETRACKER", "ROOT\\NVVHCI"]);
     on_crt(&format!("DEV.PRUNE:ROOT={removed_root}"));
 
-    if let Err(e) = confirm_display_install(&sys32, !sys.hwids.is_empty()) {
-        on_crt("VERIFY:NVAPI64=FAIL");
+    if let Err(e) = confirm_display_install(&sys32, !sys.hwids.is_empty(), reboot_required) {
+        on_crt("VERIFY:FAIL");
         rollback_new_oems(&pnputil, &newly_added_infs);
         return Err(e);
     }
-    on_crt("VERIFY:nvinfo+nvapi64[OK]");
+    on_crt("VERIFY:nvinfo+devnode[OK]");
+
+    // Optional USB Type-C Policy Controller for Turing RTX 20xx VirtualLink GPUs
+    let ppc_inf = pkg_root.join("PPC").join("nvppc.inf");
+    let has_ppc_hw = sys.hwids.iter().any(|h| {
+        let up = h.to_ascii_uppercase();
+        up.contains("DEV_1AD7") || up.contains("DEV_1AD9") || up.contains("DEV_1ADB") || up.contains("DEV_1AED")
+    });
+    if has_ppc_hw && ppc_inf.is_file() {
+        on_crt("PPC.PNP:nvppc.inf");
+        let ppc_str = ppc_inf.to_string_lossy().into_owned();
+        match win32::run_hidden_timeout(&pnputil, &["/add-driver", &ppc_str, "/install"], 60_000) {
+            Ok((0 | 259, _, false)) => {
+                installed.push("NVIDIA USB-C PPC (VirtualLink)".to_string());
+                on_crt("PPC.OK");
+            }
+            Ok((3010, _, false)) => {
+                reboot_required = true;
+                installed.push("NVIDIA USB-C PPC (VirtualLink)".to_string());
+                on_crt("PPC.OK[REBOOT]");
+            }
+            Ok((_, _, true)) => warnings.push("PPC nvppc.inf: таймаут 60с".to_string()),
+            Ok((rc, out, false)) => warnings.push(format!("PPC nvppc.inf код {rc}: {}", out.trim())),
+            Err(e) => warnings.push(format!("PPC nvppc.inf: {e}")),
+        }
+    }
 
     // Step 7: HDAudio driver (if selected and folder exists)
     if opts.install_hdaudio {
@@ -709,7 +734,7 @@ fn find_latest_nv_driverstore() -> Option<PathBuf> {
     cands.into_iter().next().map(|(_, p)| p)
 }
 
-fn confirm_display_install(sys32: &Path, gpu_present: bool) -> Result<(), String> {
+fn confirm_display_install(sys32: &Path, gpu_present: bool, reboot_pending: bool) -> Result<(), String> {
     if !gpu_present {
         win32::log_line("Confirm-install: no NVIDIA PCI GPU detected; staged INF without active hardware binding.");
         return Ok(());
@@ -721,6 +746,23 @@ fn confirm_display_install(sys32: &Path, gpu_present: bool) -> Result<(), String
                 "Confirm-install не пройден: в System32 отсутствует {}. Установка драйвера откачена/прервана.",
                 f
             ));
+        }
+    }
+    if !reboot_pending {
+        for (inst, st, prob) in win32::check_nvidia_gpu_devnode_status() {
+            win32::log_line(&format!("Confirm-install devnode: {inst} -> Status=0x{st:08X}, Problem={prob}"));
+            if prob == 52 {
+                return Err(format!(
+                    "Подпись драйвера отклонена Windows (Code 52 на {}): проверьте установку FrankenDriver.cer в Root/TrustedPublisher. Установка откачена.",
+                    inst
+                ));
+            }
+            if prob == 43 {
+                return Err(format!(
+                    "Видеокарта {} сообщила Ошибку 43 (Code 43) сразу после установки драйвера. Проверьте Hardware ID в data/devices.json или очистите систему через DDU в Безопасном режиме. Установка откачена.",
+                    inst
+                ));
+            }
         }
     }
     Ok(())

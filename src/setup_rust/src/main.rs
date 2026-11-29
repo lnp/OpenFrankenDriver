@@ -65,6 +65,11 @@ fn main() {
         format!("PrevDriver: {:?} | PrevOFD: {:?} | VC++(x64={}, x86={})", sys.current_driver_version, sys.openfranken_installed_version, sys.vc_x64_ok, sys.vc_x86_ok),
     ]);
 
+    let mut opts = InstallOptions::default();
+    opts.clean_install = is_clean;
+    opts.install_nvpi = is_nvpi;
+    opts.block_wu = !allow_wu_drivers;
+
     if is_silent {
         let code = if is_uninstall {
             match uninstaller::run_uninstall(|_, msg| win32::log_line(msg)) {
@@ -78,10 +83,6 @@ fn main() {
                 }
             }
         } else {
-            let mut opts = InstallOptions::default();
-            opts.clean_install = is_clean;
-            opts.install_nvpi = is_nvpi;
-            opts.block_wu = !allow_wu_drivers;
             let res = installer::run_install(&pkg_root, &meta, &sys, &opts, |_, msg| win32::log_line(msg), |_| {});
             installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root);
             match res {
@@ -97,6 +98,6 @@ fn main() {
 
     let seed = win32::tick_count() ^ (std::process::id() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
     let slides = slides::load_from_package(&pkg_root, seed);
-    let code = ui::run_gui(pkg_root, meta, sys, slides, is_uninstall);
+    let code = ui::run_gui(pkg_root, meta, sys, slides, is_uninstall, opts);
     std::process::exit(code);
 }

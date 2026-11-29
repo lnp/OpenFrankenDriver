@@ -244,9 +244,11 @@ fn is_nvidia_display_or_hdaudio_inf(inf_path: &Path) -> bool {
     let is_nv = txt.contains("nvidia") || txt.contains("nv_disp") || txt.contains("nvhda");
     let is_target_class = txt.contains("{4d36e968-e325-11ce-bfc1-08002be10318}") // Display
         || txt.contains("{4d36e96c-e325-11ce-bfc1-08002be10318}") // MEDIA (HDAudio)
+        || txt.contains("{36fc9e60-c465-11cf-8056-444553540000}") // USB (UCSI PPC)
         || txt.contains("class       = display")
         || txt.contains("class=display")
-        || txt.contains("nvhda64v.sys");
+        || txt.contains("nvhda64v.sys")
+        || txt.contains("ucmcxucsinvppc.sys");
     is_nv && is_target_class
 }
 

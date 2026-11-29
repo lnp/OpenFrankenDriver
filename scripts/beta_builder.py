@@ -305,6 +305,7 @@ def apply_beta_trim(unpack_dir):
         "NVProfileInspector",
         "PhysX",
         "MSVCRT",
+        "PPC",
         "Showcase",
     }
     keep_top_files = {"setup.exe"}
@@ -328,6 +329,9 @@ def apply_beta_trim(unpack_dir):
         os.path.join(unpack_dir, "PhysX", "PhysX.nvi"),
         os.path.join(unpack_dir, "MSVCRT", "MSVCRTExt.dll"),
         os.path.join(unpack_dir, "MSVCRT", "MSVCRuntime_2019.nvi"),
+        os.path.join(unpack_dir, "PPC", "USBC.nvi"),
+        os.path.join(unpack_dir, "PPC", "USBCExt.dll"),
+        os.path.join(unpack_dir, "PPC", "USBCExt64.dll"),
     ]
     for p in extra_cleanup:
         if os.path.isfile(p):

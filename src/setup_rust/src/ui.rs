@@ -834,6 +834,7 @@ pub fn run_gui(
     sys: SystemSummary,
     slides: Vec<SlideItem>,
     start_uninstall: bool,
+    initial_opts: InstallOptions,
 ) -> i32 {
     unsafe {
         let mut gp_token: usize = 0;
@@ -871,7 +872,7 @@ pub fn run_gui(
             pkg_root: pkg_root.clone(),
             meta,
             sys,
-            opts: InstallOptions::default(),
+            opts: initial_opts,
             slides,
             slide_imgs,
             slide_idx: 0,
