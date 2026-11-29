@@ -22,56 +22,35 @@
 
 <br><br>
 
-[**Core v2 Advantages**](#-core-advantages-of-openfrankendriver-v2) • [**Quick Install**](#-quick-install) • [**Build From Source**](#️-how-to-build-from-official-nvidia-drivers) • [**Supported GPUs**](docs/SUPPORTED_DEVICES.md) • [**Architecture**](docs/ARCHITECTURE.md) • [**NVI2 Reversing**](docs/INSTALLER_REVERSE_ENGINEERING.md) • [**Troubleshooting**](docs/TROUBLESHOOTING.md)
+[**Engineering Blueprint**](#openfrankendriver-v2--engineering-blueprint) • [**Quick Install**](#quick-install) • [**Build From Source**](#how-to-build-from-official-nvidia-drivers) • [**Supported GPUs**](docs/SUPPORTED_DEVICES.md) • [**Architecture**](docs/ARCHITECTURE.md) • [**NVI2 Reversing**](docs/INSTALLER_REVERSE_ENGINEERING.md) • [**Troubleshooting**](docs/TROUBLESHOOTING.md)
 
 </div>
 
 ---
 
-## ⚡ Core Advantages of OpenFrankenDriver v2
+## OpenFrankenDriver v2 — Engineering Blueprint
 
-Starting with **v2**, OpenFrankenDriver completely removes NVIDIA's proprietary installer wrappers (`PackageLauncher.exe`, `NVI2.dll`, `NVI2UI.dll`), `NVIDIA App`, and telemetry — replacing them with two open-source native Win32 binaries written in **Rust** (`src/sfx_rust` + `src/setup_rust`) with zero browser engines.
+<p align="center">
+  <img src="assets/blueprint_en.svg" alt="OpenFrankenDriver v2 — Engineering Blueprint" width="100%">
+</p>
 
-### Why NVIDIA's Official Installer (`NVI2`) Took 4–5 Minutes
-- **32-bit COM + Embedded Internet Explorer (`MSHTML`):** Binary inspection of `NVI2UI.DLL` shows the stock installer is still 32-bit `x86`, rendering its progress screen via `CAxHostWindow` (`AtlAxWin140`) hosting **Internet Explorer** (`CLSID_WebBrowser`, `urlmon.dll`) that tries to pull promotional HTML from `gfwsl.geforce.com` in an `<iframe>`. Full NVIDIA packages additionally push **NVIDIA App (`libcef.dll` / Chromium CEF)** and telemetry services.
-- **Parsing 43 Foreign `.inf` Files (> 50 MB) Before Staging:** Before actually installing the display driver, `DisplayDriverExt.dll` maintains an `Installer2` cache, runs trust checks, and single-threadedly parses tens of megabytes of unrelated laptop INF files (`nvlti.inf`, `nvdmi.inf`, `nvami.inf`, etc.) — stalling for **1.5–3 minutes before installation even begins**.
-
-### What OpenFrankenDriver v2 Delivers
-| Metric | Stock `NVI2` + Full NVIDIA Package | **OpenFrankenDriver v2 Beta** |
-|---|---|---|
-| **Install Duration** | ~4–5 minutes (1.5–3 min INF parsing freeze) | ✅ **~77–86 seconds** *(unpacks `3.24 GB` in `~4.7 s` via `sevenz-turbo`)* |
-| **Installer Size** | ~1.15 GB+ (including `NVI2` / `NvApp` bloat) | ✅ **`~969 MB` (`0.95 GB`)** with every required module kept |
-| **UI Engine** | 32-bit x86 COM + `IE/MSHTML` + `CEF` (`NVIDIA App`) | ✅ **Pure native Rust + Win32 GDI/GDI+**, zero browsers, zero network calls |
-| **Telemetry & Bloat** | `NvTelemetry`, `_nvtopps` (SSD wear bug), `NvApp` | ✅ **Stripped cleanly out of the box**, `_nvtopps DisableLoad=1` |
-| **Control Panel** | MS Store UWP (missing on Windows LTSC / Compact) | ✅ **Standalone Classic Win32 `nvcplui.exe`** — works offline everywhere |
-| **Mutant GPU Support** | Code 43 block on mobile silicon on desktop PCIe | ✅ **70+ GPUs + `RM1457588=1`** + optional `NVPI v3.0.2.1` |
-| **WHQL & Anti-Cheats** | Official WHQL | ✅ **100% untouched `nvlddmkm.sys` kernel**, `testsigning No`, **EAC / BattlEye / Vanguard / VAC / FaceIT** |
-
-<details>
-<summary><b>📸 Native Rust v2 Installer Screenshots (03E Unpacker & Setup GUI)</b></summary>
-<br>
-<div align="center">
-  <img src="assets/v2_unpacker.png" alt="Variant 03E SFX Unpacker (sevenz-turbo)" width="520">
-  <br><br>
-  <img src="assets/v2_installer.png" alt="Native Rust Setup GUI during driver installation" width="840">
-</div>
-</details>
+The **v2** architecture is powered by two open-source **Rust + Win32 GDI/GDI+** binaries: the parallel `sevenz-turbo` SFX launcher [`src/sfx_rust`](src/sfx_rust) (Variant `03E`) and the native Windows SetupAPI installer/uninstaller [`src/setup_rust`](src/setup_rust).
 
 ---
 
-## 💾 Quick Install
+## Quick Install
 
-1. **Download the installer** using the button above or directly via [Yandex Disk (~969 MB)](https://disk.yandex.ru/d/Pcw3GemKN-cOfQ).
+1. **Download the installer** via the button above or directly from [Yandex Disk (~969 MB)](https://disk.yandex.ru/d/Pcw3GemKN-cOfQ).
 2. *(Recommended if switching from older/broken drivers)* Run **DDU (Display Driver Uninstaller)** in Windows Safe Mode first.
-3. Launch `OpenFrankenDriver_v2_Beta_621.40.exe` *(if Windows SmartScreen prompts, click **More info → Run anyway** — the package is signed with the project's local code-signing certificate)*.
-4. Unpacking finishes in **~5 seconds**, opening the setup GUI: select components (Driver + Win32 Control Panel, HD Audio, PhysX, VC++ Runtime, optional **Clean Install**, optional **NVIDIA Profile Inspector v3.0.2.1**) and click **Install**.
-5. In **~1.5 minutes**, your mutant GPU initializes cleanly without Code 43 or red security popups, with classic **NVIDIA Control Panel** added to your desktop context menu and Start Menu.
+3. Launch `OpenFrankenDriver_v2_Beta_621.40.exe` *(if Windows SmartScreen prompts, click More info -> Run anyway — the package is signed with the project's local code-signing certificate)*.
+4. Unpacking finishes in **~5 seconds**, opening the setup window: select components (Driver + Win32 Control Panel, HD Audio, PhysX, VC++ Runtime, optional **Clean Install** and **NVIDIA Profile Inspector v3.0.2.1**) and click **Install**.
+5. In **~1.5 minutes**, your mutant GPU initializes without Error 43 or red security popups, with the classic **NVIDIA Control Panel** added to your desktop context menu and Start Menu.
 
 > Unattended CLI flags are supported: `--silent`, `--clean`, `--nvpi`, `--uninstall`. See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for diagnostics and removal details.
 
 ---
 
-## 🛠️ How to Build From Official NVIDIA Drivers
+## How to Build From Official NVIDIA Drivers
 
 You can build OpenFrankenDriver cleanly from any official NVIDIA DCH WHQL installer downloaded from nvidia.com.
 
@@ -127,20 +106,20 @@ You can build OpenFrankenDriver cleanly from any official NVIDIA DCH WHQL instal
 
 ---
 
-## 🔒 Security & WHQL Integrity
+## Security & Integrity
 
-- **Zero patched kernel binaries:** `nvlddmkm.sys`, DirectX, Vulkan, CUDA, and OpenCL libraries remain byte-for-byte identical to the official NVIDIA WHQL package.
+- **Zero patched kernel binaries:** `nvlddmkm.sys`, DirectX, Vulkan, CUDA, and OpenCL libraries remain byte-for-byte identical to NVIDIA's official WHQL build with their embedded Microsoft/NVIDIA signature intact. Only `nv_disp.cat` is regenerated and signed by the project certificate due to the added INF hardware IDs.
 - **No `testsigning` mode:** `bcdedit /set testsigning on` is never enabled.
-- **Full anti-cheat compatibility:** **Easy Anti-Cheat**, **BattlEye**, **Riot Vanguard**, **VAC (CS2)**, and **FaceIT** operate cleanly without driver signature issues.
+- **Anti-cheat compatibility:** **Easy Anti-Cheat**, **BattlEye**, **Riot Vanguard**, **VAC (CS2)**, and **FaceIT** operate normally because the loaded kernel module `nvlddmkm.sys` is authentic.
 
 ---
 
-## 🤝 Contributing & Hardware Submissions
+## Contributing & Hardware Submissions
 
 If your mutant card is missing from [Supported Hardware](docs/SUPPORTED_DEVICES.md), open an [Issue](https://github.com/lnp/OpenFrankenDriver/issues) with its Hardware ID (from Device Manager) and a GPU-Z screenshot.
 
 ---
 
-## 📄 License
+## License
 
 The native installer, SFX launcher, build scripts, and device database are licensed under the **MIT License** ([LICENSE](LICENSE)). NVIDIA driver binaries remain property of NVIDIA Corporation.
