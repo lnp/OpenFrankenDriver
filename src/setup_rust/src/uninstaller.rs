@@ -93,7 +93,7 @@ where
     on_progress(92, tr("[5/5] Очистка реестра, кэшей шейдеров и записи удаления...", "[5/5] Cleaning registry, shader caches, and ARP entry..."));
     ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
     for plugin_key in &pkg_meta.disable_load_services {
-        ops.reg_delete_tree(plugin_key, RegView::Native64);
+        ops.reg_delete_value(plugin_key, "DisableLoad", RegView::Native64);
     }
 
     // Restore Windows Update driver policy ONLY if OpenFrankenDriver applied it
@@ -262,7 +262,7 @@ mod tests {
         ops.seed_file(Path::new(r"C:\Program Files\OpenFrankenDriver\uninstaller.exe"), b"MZ");
         ops.seed_file(
             Path::new(r"C:\Program Files\OpenFrankenDriver\package_meta.json"),
-            br#"{"nvcpl_reg_startup_flags":["VirtualCustomStartupFlag"]}"#,
+            br#"{"driver_version":"625.10","nvcpl_reg_startup_flags":["VirtualCustomStartupFlag"]}"#,
         );
         ops.reg_set_dword(
             r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\VirtualCustomStartupFlag",

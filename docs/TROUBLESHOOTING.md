@@ -49,7 +49,11 @@ OpenFrankenDriver подписан локальным сертификатом �
 - Основной путь: **`%ProgramData%\OpenFrankenDriver\setup.log`** (обычно `C:\ProgramData\OpenFrankenDriver\setup.log`)
 - Резервный путь (если нет доступа к `%ProgramData%`): **`%TEMP%\OpenFrankenDriver_setup.log`**
 
-При обращении в Issues обязательно прикладывайте содержимое `setup.log` (прямо из окна лога установщика кнопкой копирования или из файла) и скриншот окна Диспетчера устройств (вкладка «События» / «Состояние устройства»).
+При обращении в Issues обязательно прикладывайте содержимое `setup.log` (кнопкой **`Copy log`** прямо из шапки установщика или из файла) и скриншот окна Диспетчера устройств (вкладка «События» / «Состояние устройства»).
+
+Также доступны автономные headless-проверки через `setup.exe`:
+- `setup.exe --verify-installed --report-json check.json` — проверка активного devnode GPU, `NGXCore`, службы `NVDisplay.ContainerLocalSystem`, `nvcplui.exe`, `PhysX` и записи ARP;
+- `setup.exe --validate-package --package-dir <path>` — проверка целостности распакованного пакета без прав Администратора.
 
 ---
 

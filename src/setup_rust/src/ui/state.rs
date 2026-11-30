@@ -1,8 +1,7 @@
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
-use std::ffi::c_void;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use super::gdi::hash2_u32;
@@ -74,6 +73,7 @@ pub(super) enum HitId {
     ChkBlockWu,
     BtnInstall,
     BtnCancel,
+    ShowcaseArea,
     DotTrack,
     BtnDonePrimary,
     BtnDoneClose,
@@ -84,21 +84,6 @@ pub(super) enum HitId {
 pub(super) struct HitRect {
     pub(super) id: HitId,
     pub(super) rect: RECT,
-}
-
-pub(super) struct LoadedImage {
-    pub(super) gp_img: *mut c_void,
-    pub(super) w: u32,
-    pub(super) h: u32,
-}
-
-impl Drop for LoadedImage {
-    fn drop(&mut self) {
-        if !self.gp_img.is_null() {
-            unsafe { GdipDisposeImage(self.gp_img) };
-            self.gp_img = std::ptr::null_mut();
-        }
-    }
 }
 
 pub(super) struct WorkerProgress {
@@ -352,9 +337,27 @@ pub(super) struct AppState {
     pub(super) sys: SystemSummary,
     pub(super) opts: InstallOptions,
     pub(super) slides: Vec<SlideItem>,
-    pub(super) slide_imgs: Vec<Option<LoadedImage>>,
     pub(super) slide_idx: usize,
     pub(super) slide_visual_pos: f32,
+    pub(super) card_from_idx: usize,
+    pub(super) card_to_idx: usize,
+    pub(super) card_morph_t: f32,
+    pub(super) card_morph_fwd: bool,
+    pub(super) showcase_rc: RECT,
+    pub(super) swipe_active: bool,
+    pub(super) swipe_start_x: f64,
+    pub(super) swipe_start_y: f64,
+    pub(super) swipe_dx: f64,
+    pub(super) swipe_dy: f64,
+    pub(super) swipe_max_dist: f64,
+    pub(super) swipe_switched: bool,
+    pub(super) card_x: f64,
+    pub(super) card_y: f64,
+    pub(super) card_vx: f64,
+    pub(super) card_vy: f64,
+    pub(super) last_jelly_ms: u64,
+    pub(super) last_paint_ms: u64,
+    pub(super) showcase_dib: super::showcase_v12::ShowcaseDibCache,
     pub(super) dots_track_rc: RECT,
     pub(super) dots_first_cx: f32,
     pub(super) dots_step_x: f32,
@@ -373,6 +376,7 @@ pub(super) struct AppState {
     pub(super) uninstall_reboot: bool,
     pub(super) uninstall_succeeded: bool,
     pub(super) worker: Arc<Mutex<WorkerProgress>>,
+    pub(super) window_alive: Arc<AtomicBool>,
     pub(super) should_reboot_on_exit: bool,
     pub(super) started_in_uninstall: bool,
     pub(super) crt_tab: u8, // 0 = Система, 1 = Live MM:SS log
@@ -497,6 +501,32 @@ impl AppState {
         (((x as f32) - self.dots_first_cx) / self.dots_step_x).clamp(0.0, (n - 1) as f32)
     }
 
+    pub(super) fn switch_slide_dir(&mut self, hwnd: HWND, new_idx: usize, forward: bool) {
+        let n = self.slides.len();
+        if n == 0 {
+            return;
+        }
+        let target = new_idx.min(n - 1);
+        if target != self.slide_idx {
+            let cur = if self.card_morph_t >= 0.5 {
+                self.card_to_idx
+            } else {
+                self.card_from_idx
+            }
+            .min(n - 1);
+            self.card_from_idx = cur;
+            self.card_to_idx = target;
+            self.card_morph_t = 0.0;
+            self.card_morph_fwd = forward;
+            self.slide_idx = target;
+        }
+        if !hwnd.is_null() {
+            unsafe {
+                SetTimer(hwnd, TIMER_SLIDE, 9000, std::ptr::null());
+            }
+        }
+    }
+
     pub(super) fn set_slide_scrub(&mut self, hwnd: HWND, x: i32, snap_idx: bool) {
         let n = self.slides.len();
         if n == 0 {
@@ -504,13 +534,24 @@ impl AppState {
         }
         let pos = self.dot_continuous_pos_for_x(x);
         let idx = self.dot_index_for_x(x).min(n - 1);
-        if !snap_idx {
-            self.slide_visual_pos = pos;
+        if snap_idx {
+            let fwd = idx >= self.slide_idx;
+            self.switch_slide_dir(hwnd, idx, fwd);
+            return;
         }
+        self.slide_visual_pos = pos;
+        let idx_a = (pos.floor() as usize).min(n - 1);
+        let idx_b = (idx_a + 1).min(n - 1);
+        self.card_from_idx = idx_a;
+        self.card_to_idx = idx_b;
+        self.card_morph_t = (pos - (idx_a as f32)).clamp(0.0, 1.0);
+        self.card_morph_fwd = true;
         if idx != self.slide_idx {
             self.slide_idx = idx;
-            unsafe {
-                SetTimer(hwnd, TIMER_SLIDE, 9000, std::ptr::null());
+            if !hwnd.is_null() {
+                unsafe {
+                    SetTimer(hwnd, TIMER_SLIDE, 9000, std::ptr::null());
+                }
             }
         }
     }
@@ -519,42 +560,47 @@ impl AppState {
         if self.dots_dragging || self.slides.is_empty() {
             return;
         }
+        if self.card_morph_t < 1.0 {
+            self.card_morph_t = (self.card_morph_t + 0.14).min(1.0);
+        }
         let target = self.slide_idx.min(self.slides.len() - 1) as f32;
         let diff = target - self.slide_visual_pos;
-        if diff.abs() < 0.015 {
+        if diff.abs() < 0.01 || diff.abs() > 2.5 {
             self.slide_visual_pos = target;
         } else {
             self.slide_visual_pos += diff * 0.28;
         }
     }
-}
 
-pub(super) fn load_image_from_disk_no_lock(path: &Path) -> Option<LoadedImage> {
-    let bytes = fs::read(path).ok()?;
-    if bytes.is_empty() || bytes.len() > (u32::MAX as usize) {
-        return None;
-    }
-    unsafe {
-        let stream = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
-        if stream.is_null() {
-            return None;
+    /// Rigid 2D underdamped jelly/rubber-band spring for the showcase artwork (zero deformation).
+    pub(super) fn tick_showcase_jelly(&mut self, dt: f64) {
+        let dt = dt.clamp(0.002, 0.05);
+        if self.swipe_active && !self.swipe_switched {
+            let tx = (self.swipe_dx / 85.0).tanh() * 85.0;
+            let ty = (self.swipe_dy / 50.0).tanh() * 50.0;
+            let follow = 1.0 - (-dt * 28.0).exp();
+            let px0 = self.card_x;
+            let py0 = self.card_y;
+            self.card_x += (tx - self.card_x) * follow;
+            self.card_y += (ty - self.card_y) * follow;
+            self.card_vx = (self.card_x - px0) / dt;
+            self.card_vy = (self.card_y - py0) / dt;
+        } else {
+            let k = 285.0;
+            let damp = 8.4;
+            let ax = -k * self.card_x - damp * self.card_vx;
+            let ay = -k * self.card_y - damp * self.card_vy;
+            self.card_vx += ax * dt;
+            self.card_vy += ay * dt;
+            self.card_x += self.card_vx * dt;
+            self.card_y += self.card_vy * dt;
+            if self.card_x.hypot(self.card_y) < 0.04 && self.card_vx.hypot(self.card_vy) < 0.4 {
+                self.card_x = 0.0;
+                self.card_y = 0.0;
+                self.card_vx = 0.0;
+                self.card_vy = 0.0;
+            }
         }
-        let mut img: *mut c_void = std::ptr::null_mut();
-        let rc = GdipLoadImageFromStream(stream, &mut img);
-        // Release IStream (IUnknown::Release is vtable slot 2)
-        type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
-        let vtbl = *(stream as *const *const usize);
-        let release: FnRelease = std::mem::transmute(*vtbl.add(2));
-        release(stream);
-
-        if rc != 0 || img.is_null() {
-            return None;
-        }
-        let mut w = 0u32;
-        let mut h = 0u32;
-        GdipGetImageWidth(img, &mut w);
-        GdipGetImageHeight(img, &mut h);
-        Some(LoadedImage { gp_img: img, w, h })
     }
 }
 

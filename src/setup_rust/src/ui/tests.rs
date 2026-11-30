@@ -111,29 +111,38 @@ fn render_three_stage_screenshots() {
         let sys = gpu::detect_system_summary(&meta);
         let now_ms = win32::tick_count();
 
-        let slide = crate::slides::SlideItem {
-            id: "homm3".to_string(),
-            title: "Heroes of Might and Magic III".to_string(),
-            quote: "Астрологи объявили неделю Золотого Дракона. Прирост Золотых Драконов увеличен на 5.".to_string(),
-            author: String::new(),
-            slide_file: "slide_screen_homm3.png".to_string(),
-            kind: "classic".to_string(),
-            pinned: false,
-        };
-        let showcase_dir = std::env::var_os("OFD_SHOWCASE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| pkg_root.join("Showcase"));
-        let slide_img = load_image_from_disk_no_lock(&showcase_dir.join("slide_homm3.jpg"));
+        let mut slides = crate::slides::load_from_package(&pkg_root, 1);
+        if let Some(pos) = slides.iter().position(|s| s.id == "homm3") {
+            slides.swap(0, pos);
+        }
 
         let mut st = AppState {
             pkg_root,
             meta,
             sys,
             opts: InstallOptions::default(),
-            slides: vec![slide],
-            slide_imgs: vec![slide_img],
+            slides,
             slide_idx: 0,
             slide_visual_pos: 0.0,
+            card_from_idx: 0,
+            card_to_idx: 0,
+            card_morph_t: 1.0,
+            card_morph_fwd: true,
+            showcase_rc: RECT::default(),
+            swipe_active: false,
+            swipe_start_x: 0.0,
+            swipe_start_y: 0.0,
+            swipe_dx: 0.0,
+            swipe_dy: 0.0,
+            swipe_max_dist: 0.0,
+            swipe_switched: false,
+            card_x: 0.0,
+            card_y: 0.0,
+            card_vx: 0.0,
+            card_vy: 0.0,
+            last_jelly_ms: now_ms,
+            last_paint_ms: now_ms,
+            showcase_dib: super::showcase_v12::ShowcaseDibCache::default(),
             dots_track_rc: RECT::default(),
             dots_first_cx: 0.0,
             dots_step_x: 0.0,
@@ -158,6 +167,7 @@ fn render_three_stage_screenshots() {
                 install_res: None,
                 uninstall_res: None,
             })),
+            window_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             should_reboot_on_exit: false,
             started_in_uninstall: false,
             crt_tab: 0,
@@ -353,22 +363,13 @@ fn render_all_showcase_covers() {
         .and_then(|p| p.parent())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\drivers\OpenFrankenDriver"));
-    let showcase_dir = std::env::var_os("OFD_SHOWCASE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| pkg_root.join("Showcase"));
     let out_dir = std::env::var_os("OFD_SCREENSHOT_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("ofd_screenshots").join("all_covers_bmp"));
     std::fs::create_dir_all(&out_dir).expect("mkdir out_dir");
 
-    let json_path = if showcase_dir.join("showcase.json").is_file() {
-        showcase_dir.join("showcase.json")
-    } else {
-        pkg_root.join("data").join("games_showcase.json")
-    };
-    let json_txt = std::fs::read_to_string(&json_path).expect("read showcase json");
-    let slides = crate::slides::parse_slides(&json_txt).expect("parse_slides");
-    assert!(!slides.is_empty(), "expected non-empty slides");
+    let slides = crate::slides::load_from_package(&pkg_root, 1);
+    assert_eq!(slides.len(), 17, "expected all 17 baked V12+ showcase slides");
 
     let cw = 900i32;
     let ch = 580i32;
@@ -382,11 +383,6 @@ fn render_all_showcase_covers() {
             suppress_external_codecs: 0,
         };
         let _ = GdiplusStartup(&mut gp_token, &gp_in, std::ptr::null_mut());
-
-        let slide_imgs: Vec<Option<LoadedImage>> = slides
-            .iter()
-            .map(|s| load_image_from_disk_no_lock(&showcase_dir.join(&s.slide_file)))
-            .collect();
 
         let scr_dc = GetDC(std::ptr::null_mut());
         let mem = CreateCompatibleDC(scr_dc);
@@ -422,9 +418,27 @@ fn render_all_showcase_covers() {
             sys,
             opts: InstallOptions::default(),
             slides,
-            slide_imgs,
             slide_idx: 0,
             slide_visual_pos: 0.0,
+            card_from_idx: 0,
+            card_to_idx: 0,
+            card_morph_t: 1.0,
+            card_morph_fwd: true,
+            showcase_rc: RECT::default(),
+            swipe_active: false,
+            swipe_start_x: 0.0,
+            swipe_start_y: 0.0,
+            swipe_dx: 0.0,
+            swipe_dy: 0.0,
+            swipe_max_dist: 0.0,
+            swipe_switched: false,
+            card_x: 0.0,
+            card_y: 0.0,
+            card_vx: 0.0,
+            card_vy: 0.0,
+            last_jelly_ms: now_ms,
+            last_paint_ms: now_ms,
+            showcase_dib: super::showcase_v12::ShowcaseDibCache::default(),
             dots_track_rc: RECT::default(),
             dots_first_cx: 0.0,
             dots_step_x: 0.0,
@@ -449,6 +463,7 @@ fn render_all_showcase_covers() {
                 install_res: None,
                 uninstall_res: None,
             })),
+            window_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             should_reboot_on_exit: false,
             started_in_uninstall: false,
             crt_tab: 1,
@@ -499,6 +514,9 @@ fn render_all_showcase_covers() {
         for idx in 0..n {
             st.slide_idx = idx;
             st.slide_visual_pos = idx as f32;
+            st.card_from_idx = idx;
+            st.card_to_idx = idx;
+            st.card_morph_t = 1.0;
             let id = st.slides[idx].id.clone();
             let cr = RECT { left: 0, top: 0, right: cw, bottom: ch };
             st.hits.clear();
@@ -553,20 +571,41 @@ fn dot_scrubbing_snaps_nearest_and_clamps() {
             title: format!("T{i}"),
             quote: "q".to_string(),
             author: String::new(),
-            slide_file: "x.jpg".to_string(),
+            slide_file: String::new(),
             kind: "classic".to_string(),
             pinned: false,
+            cols: 0,
+            rows: 0,
+            grid: Vec::new(),
         })
         .collect();
-    let st = AppState {
+    let mut st = AppState {
         pkg_root: PathBuf::from("."),
         meta: gpu::PackageMeta::default(),
         sys: gpu::detect_system_summary(&gpu::PackageMeta::default()),
         opts: InstallOptions::default(),
         slides,
-        slide_imgs: Vec::new(),
         slide_idx: 0,
         slide_visual_pos: 0.0,
+        card_from_idx: 0,
+        card_to_idx: 0,
+        card_morph_t: 1.0,
+        card_morph_fwd: true,
+        showcase_rc: RECT::default(),
+        swipe_active: false,
+        swipe_start_x: 0.0,
+        swipe_start_y: 0.0,
+        swipe_dx: 0.0,
+        swipe_dy: 0.0,
+        swipe_max_dist: 0.0,
+        swipe_switched: false,
+        card_x: 0.0,
+        card_y: 0.0,
+        card_vx: 0.0,
+        card_vy: 0.0,
+        last_jelly_ms: now_ms,
+        last_paint_ms: now_ms,
+        showcase_dib: super::showcase_v12::ShowcaseDibCache::default(),
         dots_track_rc: RECT::default(),
         dots_first_cx: 500.0,
         dots_step_x: 12.0,
@@ -591,6 +630,7 @@ fn dot_scrubbing_snaps_nearest_and_clamps() {
             install_res: None,
             uninstall_res: None,
         })),
+        window_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         should_reboot_on_exit: false,
         started_in_uninstall: false,
         crt_tab: 0,
@@ -620,6 +660,34 @@ fn dot_scrubbing_snaps_nearest_and_clamps() {
     assert!((st.dot_continuous_pos_for_x(506) - 0.5).abs() < 0.01);
     assert!((st.dot_continuous_pos_for_x(300) - 0.0).abs() < 0.01);
     assert!((st.dot_continuous_pos_for_x(999) - 16.0).abs() < 0.01);
+
+    // Rigid 2D jelly drag + underdamped settle back to origin
+    st.swipe_active = true;
+    st.swipe_dx = 60.0;
+    st.swipe_dy = -30.0;
+    for _ in 0..15 {
+        st.tick_showcase_jelly(0.033);
+    }
+    assert!(st.card_x > 30.0 && st.card_y < -15.0);
+    st.swipe_active = false;
+    for _ in 0..60 {
+        st.tick_showcase_jelly(0.033);
+    }
+    assert!(st.card_x.abs() < 0.1 && st.card_y.abs() < 0.1);
+
+    // Direct wrap-around morph pair never flashes intermediate slides 1..15
+    st.switch_slide_dir(std::ptr::null_mut(), 16, true);
+    st.card_morph_t = 1.0;
+    st.switch_slide_dir(std::ptr::null_mut(), 0, true);
+    assert_eq!(st.card_from_idx, 16);
+    assert_eq!(st.card_to_idx, 0);
+    assert_eq!(st.card_morph_t, 0.0);
+    assert!(st.card_morph_fwd);
+    st.card_morph_t = 1.0;
+    st.switch_slide_dir(std::ptr::null_mut(), 16, false);
+    assert_eq!(st.card_from_idx, 0);
+    assert_eq!(st.card_to_idx, 16);
+    assert!(!st.card_morph_fwd);
 }
 
 #[test]
@@ -635,4 +703,5 @@ fn desk_geometry_and_hit_test_scale_consistently_across_dpi() {
     ];
     assert_eq!(super::hit_test(&hits, 50, 35), HitId::BtnCopyLog);
     assert_eq!(super::hit_test(&hits, 5, 35), HitId::None);
+    assert_eq!(super::showcase_v12::dib_rgb(0x76, 0xB9, 0x00), 0x0076_B900);
 }

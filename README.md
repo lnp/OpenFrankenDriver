@@ -18,11 +18,11 @@
 
 <br>
 
-<a href="https://disk.yandex.ru/d/Pcw3GemKN-cOfQ"><img src="assets/btn_download_ru.svg" alt="Скачать OpenFrankenDriver 621.40 v2 Beta (Яндекс Диск, ~803 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty.svg" alt="Поддержать проект на Boosty" height="48"></a>
+<a href="https://disk.yandex.ru/d/hukdz2y3uE8GzQ"><img src="assets/btn_download_ru.svg" alt="Скачать OpenFrankenDriver 621.40 v2 Beta (Яндекс Диск, ~809 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty.svg" alt="Поддержать проект на Boosty" height="48"></a>
 
 <br><br>
 
-[**Ключевые возможности**](#openfrankendriver-v2--инженерная-сводка) • [**Быстрая установка**](#быстрая-установка) • [**Сборка с нуля**](#как-собрать-драйвер-самостоятельно) • [**Видеокарты**](docs/SUPPORTED_DEVICES.md) • [**Архитектура**](docs/ARCHITECTURE.md) • [**Разбор NVI2**](docs/INSTALLER_REVERSE_ENGINEERING.md) • [**Проблемы**](docs/TROUBLESHOOTING.md)
+[**Ключевые возможности**](#openfrankendriver-v2--инженерная-сводка) • [**Быстрая установка**](#быстрая-установка) • [**Релизы и Changelog**](https://github.com/lnp/OpenFrankenDriver/releases) • [**Сборка с нуля**](#как-собрать-драйвер-самостоятельно) • [**Видеокарты**](docs/SUPPORTED_DEVICES.md) • [**Архитектура**](docs/ARCHITECTURE.md) • [**Разбор NVI2**](docs/INSTALLER_REVERSE_ENGINEERING.md) • [**Проблемы**](docs/TROUBLESHOOTING.md)
 
 </div>
 
@@ -34,7 +34,7 @@
   <tbody>
     <tr>
       <td width="224" align="center" valign="middle">
-        <img src="assets/kpi_v2_ru.svg" width="212" alt="~77–86s, ~803 MiB, 70 GPU">
+        <img src="assets/kpi_v2_ru.svg" width="212" alt="~77–86s, ~809 MiB, 70 GPU">
       </td>
       <td valign="middle">
         <img src="assets/tag_g1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; Нативный Win32 на Rust: без NVI2, IE/MSHTML и CEF<br>
@@ -72,19 +72,20 @@
 
 ## Быстрая установка
 
-1. **Скачайте установщик** по кнопке в шапке или по прямой ссылке: [Яндекс Диск (~803 МиБ / 842 МБ)](https://disk.yandex.ru/d/Pcw3GemKN-cOfQ).
+1. **Скачайте установщик** по кнопке в шапке или по прямой ссылке: [Яндекс Диск (~809 МиБ / 849 МБ)](https://disk.yandex.ru/d/hukdz2y3uE8GzQ).
 2. *(При упорной Ошибке 43 или переходе со старых/битых сборок)* Удалите предыдущий драйвер через **DDU (Display Driver Uninstaller)** в безопасном режиме Windows.
 3. Запустите `OpenFrankenDriver_v2_Beta_621.40.exe` *(при срабатывании Windows SmartScreen нажмите «Подробнее» -> «Выполнить в любом случае» — пакет подписан локальным сертификатом проекта; отключать проверку подписи драйверов Windows и включать `testsigning` не нужно)*.
 4. Распаковка займёт **~5–9 секунд**, после чего откроется окно установщика:
-   - Отметьте нужные компоненты (видеодрайвер + классическая Панель управления Win32, HD Audio, PhysX, VC++ Runtime, опционально **NVIDIA Profile Inspector v3.0.2.1**).
+   - Отметьте нужные компоненты (видеодрайвер + классическая Панель управления Win32, HD Audio, PhysX, VC++ Runtime, **NVIDIA Profile Inspector v3.0.2.1** — по умолчанию включён).
    - **Рекомендуется при переходе с официального драйвера NVIDIA** отметить галочку **«Чистая установка»**: она остановит фоновые службы `NVIDIA App`/`NvTelemetry`, удалит их каталоги, кэши шейдеров и прежние OEM INF после проверки и резервного экспорта текущего драйвера (`pnputil /export-driver`) для отката (если старый драйвер занят системой, установщик сам попросит перезагрузку в конце).
    - По умолчанию включена опция **«Запретить перезапись через Windows Update»** — сохраняет прежние значения политик перед блокировкой и не даёт Windows Update молча затереть драйвер стоковым (возвращаются при снятии галочки или удалении).
 5. Через **~1.5 минуты** видеокарта заработает без Ошибки 43, а классическая **Панель управления NVIDIA** появится в контекстном меню рабочего стола, на рабочем столе и в меню «Пуск». Временная папка распаковки удаляется автоматически после завершения установки.
 
 > **CLI и логи:**
-> - Тихая установка: `OpenFrankenDriver_v2_Beta_621.40.exe --silent` (также `/s`, `/q`, `--clean`, `--nvpi`, `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--lang=ru|en`; возвращает код `3010`, если требуется перезагрузка).
+> - Тихая установка: `OpenFrankenDriver_v2_Beta_621.40.exe --silent` (также `/s`, `/q`, `--clean`, `--nvpi`, `--no-nvpi`, `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--lang=ru|en`, `--verify`, `--version`, `--help`; возвращает код `3010`, если требуется перезагрузка).
+> - Проверка и автоматизация (`setup.exe`): `--dry-run` (симуляция в виртуальной ФС/реестре без изменений ОС), `--validate-package`, `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
 > - Удаление: **Параметры -> Установленные приложения -> OpenFrankenDriver** или `"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` для тихого удаления).
-> - Лог установки: `%ProgramData%\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`). Подробнее — в [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+> - Лог установки: `%ProgramData%\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`, либо кнопка **`Copy log`** в окне установщика). Подробнее — в [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ---
 
@@ -94,7 +95,7 @@
 
 ### Способ 1: Автоматическая сборка скриптом (Рекомендуется)
 
-1. Установите зависимости: **Python 3.10+** и **`Pillow`** (`pip install Pillow`), **Rust (`cargo` / `rustc` MSVC)**, **7-Zip**, **Windows 10/11 SDK** (`rc.exe`, `makecat.exe`, `signtool.exe`) и **Visual Studio Build Tools** (линковщик MSVC).
+1. Установите зависимости: **Python 3.10+** (только стандартная библиотека Python — `Pillow` не требуется), **Rust (`cargo` / `rustc` MSVC)**, **7-Zip**, **Windows 10/11 SDK** (`rc.exe`, `makecat.exe`, `signtool.exe`) и **Visual Studio Build Tools** (линковщик MSVC).
 2. Скачайте чистый драйвер NVIDIA WHQL с сайта NVIDIA.
 3. Запустите сборку одной командой *(при первом запуске без готового сертификата откройте консоль от имени Администратора, чтобы `certutil` установил его в доверенные хранилища)*:
    ```cmd
@@ -103,12 +104,12 @@
 
    Скрипт автоматически:
    - Распакует официальный драйвер и удалит конфликтующие `CopyINF` (`nvpcf.inf`, `nvppc.inf`) из `Display.Driver\*.inf`;
-   - Внедрит **70 конфигураций видеокарт-мутантов** из [`data/devices.json`](data/devices.json) с динамическим маппингом INF-секций (`17134` / `26200`) и фиксом Ошибки 43 (`RM1457588=1`);
+   - Внедрит **70 конфигураций видеокарт-мутантов** из [`data/devices.json`](data/devices.json) с динамическим маппингом INF-секций (5- и 6-значные OS-секции `17134` / `26200` и старше) и фиксом Ошибки 43 (`RM1457588=1`);
    - Выполнит **Phase Guard** официальных `.nvi`-фаз и соберёт декларативный `PhysX\physx_manifest.json`;
-   - Извлечёт автономную Win32 Панель управления (`nvcplui.exe`) из `Display.Driver\NVCPL\*.appx`;
-   - Вырежет NVI2-остатки (`DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), скрытую телеметрию (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`) и **~610 МБ** Linux/WSL2-библиотек (`*.so`, `nvidia-smi` ELF) внутри `Display.Driver` с чисткой INF-ссылок (флаг `--keep-wsl` оставляет WSL2, `--desktop-only` убирает 42 ноутбучных OEM INF);
-   - Пересоберёт и подпишет каталог безопасности `nv_disp.cat` (`CatalogVersion=2`, `SHA256`) со штампом времени RFC3161 DigiCert;
-   - Скомпилирует и подпишет [`src/setup_rust`](src/setup_rust), обрежет `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, добавит NVPI и витрину игр, пройдёт **Smoke Check** по всем INF пакета, соберёт SFX-стаб [`src/sfx_rust`](src/sfx_rust) и проверит финальный `.exe` через `signtool verify /pa`.
+   - Извлечёт автономную Win32 Панель управления (`nvcplui.exe`) из `Display.Driver\NVCPL\*.appx|*.msix|*.msixbundle`;
+   - Вырежет NVI2-остатки (`DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), скрытую телеметрию (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`), ноутбучные OEM INF (по умолчанию; `--keep-oem-infs` сохраняет их) и **~610 МБ** Linux/WSL2-библиотек (`*.so`, `nvidia-smi` ELF) внутри `Display.Driver` с чисткой INF-ссылок (флаг `--keep-wsl` оставляет WSL2);
+   - Пересоберёт и подпишет каталог безопасности `nv_disp.cat` (`CatalogVersion=2`, `SHA256`) со штампом времени RFC3161 (или чисто офлайн без TSA при `--offline`);
+   - Скомпилирует и подпишет [`src/setup_rust`](src/setup_rust) с запечённым V12+ ASCII/Braille Showcase (`data/showcase_v12.bin`, быстрый DIBSection-рендерер, кеш `build_cache/engine/<hash>/` + `--prebuilt-engine`), обрежет `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, добавит NVPI, пройдёт **Smoke Check** (вкл. проверку INF через WDK `infverif.exe` и висячих секций `AddReg`/`Services`/`RegisterDlls`), соберёт SFX-стаб [`src/sfx_rust`](src/sfx_rust) и проверит финальный `.exe` через `signtool verify /pa`.
 
 ---
 

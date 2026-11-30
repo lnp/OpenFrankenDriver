@@ -1,8 +1,4 @@
 {
-  "last_release": {
-    "version": "621.40",
-    "size_bytes": 841539064
-  },
   "nvpi": {
     "version": "3.0.2.1",
     "url": "https://github.com/Orbmu2k/nvidiaProfileInspector/releases/download/v3.0.2.1/nvidiaProfileInspector.zip",

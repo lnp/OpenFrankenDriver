@@ -31,11 +31,17 @@ pub struct PhysxManifest {
     pub copy_files: Vec<CopyItem>,
     pub registries: Vec<RegEntry>,
     pub path_add: String,
+    pub confirm_files: Vec<String>,
 }
 
 pub fn parse_manifest(json_text: &str) -> Result<PhysxManifest, String> {
     let root = json_mini::parse(json_text)?;
-    let version = root.get_str("version").unwrap_or("9.26.0904").to_string();
+    let version = root
+        .get_str("version")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "physx_manifest.json missing non-empty 'version'".to_string())?
+        .to_string();
     let path_add = root.get_str("path_add").unwrap_or("").to_string();
 
     let upgrade_codes = root
@@ -63,12 +69,34 @@ pub fn parse_manifest(json_text: &str) -> Result<PhysxManifest, String> {
         }
     }
 
+    let confirm_files = if let Some(arr) = root.get("confirm_files").and_then(|v| v.as_arr()) {
+        arr.iter()
+            .filter_map(|x| x.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
+    } else if let Some(loader) = copy_files
+        .iter()
+        .find(|c| c.target.replace('/', "\\").eq_ignore_ascii_case(r"Common\PhysXLoader.dll"))
+    {
+        vec![loader.target.clone()]
+    } else if let Some(dll) = copy_files
+        .iter()
+        .find(|c| c.target.to_ascii_lowercase().ends_with(".dll"))
+        .or_else(|| copy_files.first())
+    {
+        vec![dll.target.clone()]
+    } else {
+        Vec::new()
+    };
+
     Ok(PhysxManifest {
         version,
         upgrade_codes,
         copy_files,
         registries,
         path_add,
+        confirm_files,
     })
 }
 
@@ -163,11 +191,16 @@ pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<usize, S
         append_system_path_with_ops(ops, &target_dir);
     }
 
-    if !ops.path_is_file(&dst_root.join("Common").join("PhysXLoader.dll")) {
-        return Err(tr(
-            "Confirm-install PhysX не пройден: отсутствует PhysXLoader.dll",
-            "PhysX confirm-install failed: PhysXLoader.dll is missing",
-        ).to_string());
+    for rel in &manifest.confirm_files {
+        if !ops.path_is_file(&dst_root.join(rel)) {
+            return Err(format!(
+                "{}: {rel}",
+                tr(
+                    "Confirm-install PhysX не пройден: отсутствует файл",
+                    "PhysX confirm-install failed: missing file",
+                )
+            ));
+        }
     }
 
     ops.log_line(&format!("PhysX {} installed successfully ({} files).", manifest.version, manifest.copy_files.len()));
@@ -175,8 +208,37 @@ pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<usize, S
 }
 
 pub fn uninstall_with_ops(ops: &dyn SystemOps) {
+    uninstall_with_manifest_hint(ops, None);
+}
+
+pub fn uninstall_with_manifest_hint(ops: &dyn SystemOps, pkg_root: Option<&Path>) {
     let dst_root = physx_install_root_with_ops(ops);
-    remove_from_system_path_with_ops(ops, &dst_root.join("Common").to_string_lossy());
+    let mut path_entries = Vec::new();
+    let candidate_manifests = [
+        pkg_root.map(|r| r.join("PhysX").join("physx_manifest.json")),
+        Some(ops.program_files_64().join("OpenFrankenDriver").join("physx_manifest.json")),
+    ];
+    for mp in candidate_manifests.into_iter().flatten() {
+        if let Ok(txt) = ops.read_to_string(&mp) {
+            if let Ok(m) = parse_manifest(&txt) {
+                let expanded = expand_physx_placeholders(&m.path_add, &dst_root);
+                for seg in expanded.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !path_entries.iter().any(|x: &String| x.eq_ignore_ascii_case(seg)) {
+                        path_entries.push(seg.to_string());
+                    }
+                }
+                if !path_entries.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    if path_entries.is_empty() {
+        path_entries.push(dst_root.join("Common").to_string_lossy().into_owned());
+    }
+    for entry in path_entries {
+        remove_from_system_path_with_ops(ops, &entry);
+    }
 
     for view in [RegView::Wow32, RegView::Native64] {
         ops.reg_delete_tree(r"HKLM\SOFTWARE\AGEIA Technologies", view);
@@ -289,5 +351,18 @@ mod tests {
         assert_eq!(m.registries[0].view, "x86");
         assert_eq!(m.registries[1].view, "x64");
         assert_eq!(m.upgrade_codes.len(), 1);
+        assert_eq!(m.confirm_files, vec![r"Common\PhysXLoader.dll"]);
+
+        assert!(parse_manifest(r#"{"copy_files":[]}"#).is_err());
+
+        let ops = crate::sys_ops::VirtualOps::new_empty();
+        let pkg = Path::new(r"C:\pkg");
+        ops.seed_file(&pkg.join("PhysX").join("files").join("PhysX64.dll"), b"MZ");
+        ops.seed_file(
+            &pkg.join("PhysX").join("physx_manifest.json"),
+            br#"{"version":"10.0.1","copy_files":[{"source":"files\\PhysX64.dll","target":"Engine64\\PhysX64.dll"}],"path_add":"${InstallLocation}\\Engine64"}"#,
+        );
+        let cnt = install_with_ops(&ops, pkg).expect("64-bit-only PhysX without PhysXLoader.dll should succeed");
+        assert_eq!(cnt, 1);
     }
 }

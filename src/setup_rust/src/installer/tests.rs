@@ -26,6 +26,13 @@ fn make_pkg(ops: &VirtualOps) -> (PathBuf, PackageMeta, SystemSummary) {
 }
 
 #[test]
+fn install_options_default_enables_nvpi() {
+    let opts = InstallOptions::default();
+    assert!(opts.install_nvpi, "NVPI checkbox must be enabled by default");
+    assert!(opts.install_nvcpl && opts.install_hdaudio && opts.install_physx && opts.install_vcpp && opts.block_wu);
+}
+
+#[test]
 fn aborts_in_safe_mode_without_side_effects() {
     let mut ops = VirtualOps::new_empty();
     ops.safe_mode = true;
@@ -313,4 +320,95 @@ fn installer_honors_custom_declarative_package_meta_contracts() {
         Some(1)
     );
     assert!(ops.path_is_file(Path::new(r"C:\Program Files\NVIDIA Corporation\Control Panel Client\nvcpl_extra.dll")));
+}
+
+#[test]
+fn exit_259_with_stale_nvidia_version_rolls_back_cleanly() {
+    let ops = VirtualOps::new_empty();
+    let (root, mut meta, sys) = make_pkg(&ops);
+    meta.driver_version = "625.10".to_string();
+    *ops.active_nv_version.borrow_mut() = Some("566.36".to_string());
+    *ops.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
+        if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") && args.contains(&"/add-driver") {
+            if args.contains(&"/install") {
+                return Ok((259, String::new(), false));
+            }
+            v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+            return Ok((0, "Published Name: oem99.inf".to_string(), false));
+        }
+        Ok((0, String::new(), false))
+    });
+
+    let err = run_install_with_ops(&ops, &root, &meta, &sys, &InstallOptions::default(), |_, _| {}, |_| {})
+        .expect_err("exit 259 leaving older NVIDIA version active must roll back");
+    assert!(err.contains("566.36") && err.contains("625.10"));
+    assert!(ops.trace.borrow().join("\n").contains("oem99.inf"));
+}
+
+#[test]
+fn display_failure_defers_clean_purge_so_existing_physx_and_hdaudio_survive() {
+    let ops = VirtualOps::new_empty();
+    *ops.devnodes.borrow_mut() = vec![(r"PCI\VEN_10DE&DEV_249D\1".to_string(), 0, 10)];
+    ops.nv_oem_infs.borrow_mut().extend(["oem5.inf".to_string(), "oem8.inf".to_string()]);
+    ops.nv_display_oems.borrow_mut().push("oem5.inf".to_string());
+    ops.seed_file(Path::new(r"C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common\PhysXLoader.dll"), b"old");
+    ops.reg_set_string(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\OldKey",
+        "Keep",
+        "yes",
+        RegView::Native64,
+    ).unwrap();
+    ops.reg_set_string(
+        r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_nvtopps",
+        "OtherVal",
+        "stay",
+        RegView::Native64,
+    ).unwrap();
+
+    let (root, meta, sys) = make_pkg(&ops);
+    let mut opts = InstallOptions::default();
+    opts.clean_install = true;
+    let err = run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect_err("devnode problem 10 must roll back");
+    assert!(err.contains("Code 10"));
+
+    assert!(ops.path_is_file(Path::new(r"C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common\PhysXLoader.dll")));
+    assert_eq!(ops.reg_read_string(r"HKLM\SOFTWARE\NVIDIA Corporation\OldKey", "Keep", RegView::Native64).as_deref(), Some("yes"));
+    assert!(!ops.trace.borrow().iter().any(|t| t.contains("/delete-driver oem8.inf")));
+    assert_eq!(
+        ops.reg_read_string(
+            r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_nvtopps",
+            "OtherVal",
+            RegView::Native64,
+        ).as_deref(),
+        Some("stay")
+    );
+    assert!(!ops.reg_value_exists(
+        r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_nvtopps",
+        "DisableLoad",
+        RegView::Native64,
+    ));
+}
+
+#[test]
+fn wu_block_upgrade_rollback_restores_original_arp_snapshot() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    let wu_pol = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+    let drv_search = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching";
+    ops.reg_set_dword(ARP_KEY_PATH, "BlockWuApplied", 1, RegView::Native64).unwrap();
+    ops.reg_set_dword(ARP_KEY_PATH, "PrevExcludeWUDrivers", u32::MAX, RegView::Native64).unwrap();
+    ops.reg_set_dword(ARP_KEY_PATH, "PrevSearchOrderConfig", 2, RegView::Native64).unwrap();
+    ops.reg_set_dword(wu_pol, "ExcludeWUDriversInQualityUpdate", 1, RegView::Native64).unwrap();
+    ops.reg_set_dword(drv_search, "SearchOrderConfig", 0, RegView::Native64).unwrap();
+
+    ops.remove_file(&root.join("Display.NVCPL").join("nvcpluir.dll")).unwrap();
+    let mut opts = InstallOptions::default();
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+
+    let _ = run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect_err("late NVCPL failure should restore original pre-OFD WU snapshot");
+    assert_eq!(ops.reg_read_dword(wu_pol, "ExcludeWUDriversInQualityUpdate", RegView::Native64), None);
+    assert_eq!(ops.reg_read_dword(drv_search, "SearchOrderConfig", RegView::Native64), Some(2));
 }

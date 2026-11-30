@@ -587,6 +587,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            st.shared.window_alive.store(false, Ordering::Release);
             KillTimer(hwnd, TIMER_UI);
             PostQuitMessage(0);
             0
@@ -683,7 +684,9 @@ pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<Stri
                 }
             }
             shared_bg.done.store(true, Ordering::Release);
-            PostMessageW(hwnd_raw as HWND, WM_APP_DONE, 0, 0);
+            if shared_bg.window_alive.load(Ordering::Acquire) {
+                PostMessageW(hwnd_raw as HWND, WM_APP_DONE, 0, 0);
+            }
         });
 
         let mut msg: MSG = std::mem::zeroed();
@@ -739,13 +742,14 @@ pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<Stri
                     break;
                 }
                 if let Ok(Some(st)) = child.try_wait() {
+                    let code = st.code().unwrap_or(1);
                     if !st.success() {
-                        let code = st.code().unwrap_or(1);
                         log_sfx_line(&format!("setup.exe exited early with code {code} before acquiring SETUP_MUTEX"));
-                        cleanup_partial_unpack_dir(&meta.install_dir);
-                        return code;
+                    } else {
+                        log_sfx_line("setup.exe completed before acquiring SETUP_MUTEX; cleaning up unpack dir");
                     }
-                    break;
+                    cleanup_partial_unpack_dir(&meta.install_dir);
+                    return code;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }

@@ -12,14 +12,212 @@ pub mod constants {
     pub const OFD_MAGIC_END: &[u8] = b";!@OFD_END@!";
 
     pub fn has_silent_flag(args: &[String]) -> bool {
-        args.iter().any(|a| {
-            a.eq_ignore_ascii_case("--silent")
-                || a.eq_ignore_ascii_case("-silent")
-                || a.eq_ignore_ascii_case("-s")
-                || a.eq_ignore_ascii_case("/s")
-                || a.eq_ignore_ascii_case("/silent")
-                || a.eq_ignore_ascii_case("/q")
-        })
+        crate::cli::parse_cli_args(args, false).silent
+    }
+}
+
+pub mod cli {
+    //! Unified CLI flag parsing and parent/piped console output for subsystem=windows binaries.
+
+    use crate::win_types::HANDLE;
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+
+    extern "system" {
+        fn GetStdHandle(nStdHandle: u32) -> HANDLE;
+        fn AttachConsole(dwProcessId: u32) -> i32;
+        fn FreeConsole() -> i32;
+        fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: *mut u32) -> i32;
+        fn WriteConsoleW(
+            hConsoleOutput: HANDLE,
+            lpBuffer: *const u16,
+            nNumberOfCharsToWrite: u32,
+            lpNumberOfCharsWritten: *mut u32,
+            lpReserved: *mut c_void,
+        ) -> i32;
+        fn WriteFile(
+            hFile: HANDLE,
+            lpBuffer: *const u8,
+            nNumberOfBytesToWrite: u32,
+            lpNumberOfBytesWritten: *mut u32,
+            lpOverlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct CliArgs {
+        pub silent: bool,
+        pub uninstall: bool,
+        pub clean: bool,
+        pub nvpi: bool,
+        pub no_nvpi: bool,
+        pub allow_wu_drivers: bool,
+        pub no_physx: bool,
+        pub no_hdaudio: bool,
+        pub no_nvcpl: bool,
+        pub no_vcpp: bool,
+        pub dry_run: bool,
+        pub validate_package: bool,
+        pub verify_installed: bool,
+        pub help: bool,
+        pub version: bool,
+        pub verify: bool,
+        pub package_dir: Option<PathBuf>,
+        pub log_file: Option<PathBuf>,
+        pub report_json: Option<PathBuf>,
+        pub unknown: Vec<String>,
+    }
+
+    fn take_path_opt(args: &[String], idx: &mut usize, raw: &str, low: &str, names: &[&str]) -> Option<Result<PathBuf, ()>> {
+        for name in names {
+            if low == *name {
+                if *idx + 1 < args.len() {
+                    let v = args[*idx + 1].trim();
+                    if !v.is_empty() {
+                        *idx += 2;
+                        return Some(Ok(PathBuf::from(v)));
+                    }
+                }
+                *idx += 1;
+                return Some(Err(()));
+            }
+            for sep in ['=', ':'] {
+                let pref = format!("{name}{sep}");
+                if low.starts_with(&pref) {
+                    let v = raw[pref.len()..].trim();
+                    *idx += 1;
+                    if v.is_empty() {
+                        return Some(Err(()));
+                    }
+                    return Some(Ok(PathBuf::from(v)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Parse command-line arguments (excluding `argv[0]`), validating known OpenFrankenDriver flags.
+    pub fn parse_cli_args(args: &[String], allow_verify: bool) -> CliArgs {
+        let mut out = CliArgs::default();
+        let mut i = 0usize;
+        while i < args.len() {
+            let raw = args[i].trim();
+            if raw.is_empty() {
+                i += 1;
+                continue;
+            }
+            let low = raw.to_ascii_lowercase();
+            if matches!(low.as_str(), "--lang" | "-lang" | "/lang") {
+                if i + 1 < args.len() {
+                    let next = args[i + 1].trim().to_ascii_lowercase();
+                    if next.starts_with("en") || next.starts_with("ru") {
+                        i += 2;
+                        continue;
+                    }
+                }
+                out.unknown.push(raw.to_string());
+                i += 1;
+                continue;
+            }
+            if low.starts_with("--lang=")
+                || low.starts_with("-lang=")
+                || low.starts_with("/lang=")
+                || low.starts_with("--lang:")
+                || low.starts_with("-lang:")
+                || low.starts_with("/lang:")
+            {
+                let val = low.split_once(['=', ':']).map(|x| x.1).unwrap_or("");
+                if !val.starts_with("en") && !val.starts_with("ru") {
+                    out.unknown.push(raw.to_string());
+                }
+                i += 1;
+                continue;
+            }
+
+            if let Some(res) = take_path_opt(args, &mut i, raw, &low, &["--package-dir", "/package-dir"]) {
+                match res {
+                    Ok(p) => out.package_dir = Some(p),
+                    Err(()) => out.unknown.push(raw.to_string()),
+                }
+                continue;
+            }
+            if let Some(res) = take_path_opt(args, &mut i, raw, &low, &["--log-file", "/log-file"]) {
+                match res {
+                    Ok(p) => out.log_file = Some(p),
+                    Err(()) => out.unknown.push(raw.to_string()),
+                }
+                continue;
+            }
+            if let Some(res) = take_path_opt(args, &mut i, raw, &low, &["--report-json", "/report-json"]) {
+                match res {
+                    Ok(p) => out.report_json = Some(p),
+                    Err(()) => out.unknown.push(raw.to_string()),
+                }
+                continue;
+            }
+
+            match low.as_str() {
+                "--silent" | "-silent" | "-s" | "/s" | "/silent" | "/q" => out.silent = true,
+                "--uninstall" | "-uninstall" | "/uninstall" => out.uninstall = true,
+                "--clean" | "-clean" | "/clean" => out.clean = true,
+                "--nvpi" | "-nvpi" | "/nvpi" => out.nvpi = true,
+                "--no-nvpi" | "/no-nvpi" => out.no_nvpi = true,
+                "--no-wu-block" | "--allow-wu-drivers" | "/no-wu-block" => out.allow_wu_drivers = true,
+                "--no-physx" | "/no-physx" => out.no_physx = true,
+                "--no-hdaudio" | "/no-hdaudio" => out.no_hdaudio = true,
+                "--no-nvcpl" | "/no-nvcpl" => out.no_nvcpl = true,
+                "--no-vcpp" | "/no-vcpp" => out.no_vcpp = true,
+                "--dry-run" | "-dry-run" | "/dry-run" => out.dry_run = true,
+                "--validate-package" | "/validate-package" => out.validate_package = true,
+                "--verify-installed" | "/verify-installed" => out.verify_installed = true,
+                "--help" | "-help" | "-h" | "/h" | "/?" => out.help = true,
+                "--version" | "-version" | "-v" | "/version" => out.version = true,
+                "--verify" | "/verify" if allow_verify => out.verify = true,
+                _ => out.unknown.push(raw.to_string()),
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Write text to standard output pipe (UTF-8) or interactive Win32 console (UTF-16 via WriteConsoleW).
+    pub fn write_console(text: &str) -> bool {
+        let normalized = if text.ends_with('\n') {
+            text.to_string()
+        } else {
+            format!("{text}\r\n")
+        };
+        unsafe {
+            let mut h = GetStdHandle(STD_OUTPUT_HANDLE);
+            let mut attached = false;
+            if !crate::win_types::OwnedHandle::is_valid_raw(h) {
+                if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+                    attached = true;
+                    h = GetStdHandle(STD_OUTPUT_HANDLE);
+                }
+            }
+            let ok = if crate::win_types::OwnedHandle::is_valid_raw(h) {
+                let mut mode: u32 = 0;
+                if GetConsoleMode(h, &mut mode) != 0 {
+                    let wide: Vec<u16> = normalized.encode_utf16().collect();
+                    let mut written: u32 = 0;
+                    WriteConsoleW(h, wide.as_ptr(), wide.len() as u32, &mut written, std::ptr::null_mut()) != 0
+                } else {
+                    let bytes = normalized.as_bytes();
+                    let mut written: u32 = 0;
+                    WriteFile(h, bytes.as_ptr(), bytes.len() as u32, &mut written, std::ptr::null_mut()) != 0
+                }
+            } else {
+                false
+            };
+            if attached {
+                FreeConsole();
+            }
+            ok
+        }
     }
 }
 
@@ -431,6 +629,16 @@ pub mod logging {
             })
     }
 
+    pub fn set_custom_log_path(path: impl Into<PathBuf>) {
+        let p = path.into();
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let _ = LOG_PATH_CACHE.set(p);
+    }
+
     pub fn log_file_path() -> PathBuf {
         LOG_PATH_CACHE
             .get_or_init(|| {
@@ -578,5 +786,39 @@ mod tests {
     fn owned_handle_rejects_null_and_invalid_handle_value() {
         assert!(OwnedHandle::new(std::ptr::null_mut()).is_none());
         assert!(OwnedHandle::new(-1isize as HANDLE).is_none());
+    }
+
+    #[test]
+    fn cli_parser_validates_known_and_unknown_flags() {
+        let ok = crate::cli::parse_cli_args(
+            &[
+                "--silent".into(),
+                "--clean".into(),
+                "--lang".into(),
+                "en".into(),
+                "--no-physx".into(),
+                "--no-nvpi".into(),
+                "--dry-run".into(),
+                "--package-dir".into(),
+                r"C:\Temp\pkg".into(),
+                "--log-file=C:\\Temp\\my.log".into(),
+                "--report-json".into(),
+                r"C:\Temp\rep.json".into(),
+                "--validate-package".into(),
+                "--verify".into(),
+            ],
+            true,
+        );
+        assert!(ok.silent && ok.clean && ok.no_physx && ok.no_nvpi && ok.dry_run && ok.validate_package && ok.verify);
+        assert_eq!(ok.package_dir.as_deref(), Some(std::path::Path::new(r"C:\Temp\pkg")));
+        assert_eq!(ok.log_file.as_deref(), Some(std::path::Path::new(r"C:\Temp\my.log")));
+        assert_eq!(ok.report_json.as_deref(), Some(std::path::Path::new(r"C:\Temp\rep.json")));
+        assert!(ok.unknown.is_empty());
+
+        let setup_reject = crate::cli::parse_cli_args(
+            &["--verify".into(), "--bogus-flag".into(), "--lang=de".into(), "--package-dir".into()],
+            false,
+        );
+        assert_eq!(setup_reject.unknown, vec!["--verify", "--bogus-flag", "--lang=de", "--package-dir"]);
     }
 }

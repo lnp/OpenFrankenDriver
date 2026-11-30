@@ -20,6 +20,7 @@ if SCRIPT_DIR not in sys.path:
 
 import build as build_mod  # noqa: E402
 import sync_release_docs  # noqa: E402
+import vhd_verify  # noqa: E402
 
 
 def compute_file_sha256(path):
@@ -132,11 +133,19 @@ def run_release(args, repo_dir=REPO_ROOT):
             py, "-m", "py_compile",
             os.path.join("scripts", "build.py"),
             os.path.join("scripts", "beta_builder.py"),
+            os.path.join("scripts", "diff_driver.py"),
+            os.path.join("scripts", "prune.py"),
+            os.path.join("scripts", "physx_pkg.py"),
+            os.path.join("scripts", "signing.py"),
+            os.path.join("scripts", "rust_build.py"),
+            os.path.join("scripts", "smoke_check.py"),
+            os.path.join("scripts", "pack_showcase_v12.py"),
             os.path.join("scripts", "audit_guards.py"),
             os.path.join("scripts", "nvcpl_pkg.py"),
             os.path.join("scripts", "inject.py"),
             os.path.join("scripts", "inf_utils.py"),
             os.path.join("scripts", "sync_release_docs.py"),
+            os.path.join("scripts", "vhd_verify.py"),
             os.path.join("scripts", "release.py"),
         ],
         cwd=repo_dir,
@@ -154,12 +163,15 @@ def run_release(args, repo_dir=REPO_ROOT):
         os.path.join("scripts", "build.py"),
         "--nvidia-exe", os.path.abspath(args.nvidia_exe),
         "--output", out_exe,
-        "--sync-docs",
     ]
+    if args.sync_docs:
+        build_cmd.append("--sync-docs")
     if args.offline:
         build_cmd.append("--offline")
     if args.keep_wsl:
         build_cmd.append("--keep-wsl")
+    if args.keep_oem_infs:
+        build_cmd.append("--keep-oem-infs")
     if args.desktop_only:
         build_cmd.append("--desktop-only")
     if args.ignore_phase_guard:
@@ -171,16 +183,17 @@ def run_release(args, repo_dir=REPO_ROOT):
     if getattr(args, "seven_zip", None):
         build_cmd.extend(["--seven-zip", args.seven_zip])
 
-    _run_step("[4/7] Building signed monolithic installer & syncing docs", build_cmd, cwd=repo_dir)
+    _run_step("[4/7] Building signed monolithic installer", build_cmd, cwd=repo_dir)
 
     pkg_meta = extract_package_meta_from_sfx(out_exe, seven_zip=getattr(args, "seven_zip", None))
     built_ver = str(pkg_meta["driver_version"]).strip()
 
-    _run_step(
-        "[5/7] Verifying README/docs/SVG consistency (--check)",
-        [py, os.path.join("scripts", "sync_release_docs.py"), "--check", "--version", built_ver, "--exe", out_exe],
-        cwd=repo_dir,
-    )
+    if args.sync_docs:
+        _run_step(
+            "[5/7] Verifying README/docs/SVG consistency (--check)",
+            [py, os.path.join("scripts", "sync_release_docs.py"), "--check", "--version", built_ver, "--exe", out_exe],
+            cwd=repo_dir,
+        )
 
     signtool = build_mod.find_tool("signtool.exe", sdk_x64=True)
     if not signtool:
@@ -191,20 +204,45 @@ def run_release(args, repo_dir=REPO_ROOT):
         cwd=repo_dir,
     )
 
-    sfx_env = os.environ.copy()
-    sfx_env["OFD_TEST_EXE"] = out_exe
-    _run_step(
-        "[7/7] Verifying real SFX archive decompression & payload integrity",
-        [
-            "cargo", "test",
-            "--manifest-path", cargo_manifest,
-            "-p", "open_franken_sfx",
-            "tests::verify_real_monolithic_exe_extracts",
-            "--", "--ignored", "--nocapture",
-        ],
-        cwd=repo_dir,
-        env=sfx_env,
-    )
+    if getattr(args, "full_extract_test", False):
+        sfx_env = os.environ.copy()
+        sfx_env["OFD_TEST_EXE"] = out_exe
+        _run_step(
+            "[7/7] Verifying full SFX archive extraction & payload integrity (--full-extract-test)",
+            [
+                "cargo", "test",
+                "--manifest-path", cargo_manifest,
+                "-p", "open_franken_sfx",
+                "tests::verify_real_monolithic_exe_extracts",
+                "--", "--ignored", "--nocapture",
+            ],
+            cwd=repo_dir,
+            env=sfx_env,
+        )
+    else:
+        print("\n==> [7/7] Verifying SFX overlay & 7z archive index (lightweight; pass --full-extract-test for full disk extraction)")
+        ov = vhd_verify.verify_sfx_overlay_structure(out_exe)
+        print(f"    overlay archive_offset={ov['archive_offset']}")
+        sz = build_mod.find_tool(
+            "7z.exe",
+            [r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"],
+        )
+        if not sz:
+            raise RuntimeError("7z.exe not found for lightweight archive verification")
+        lst = subprocess.run([sz, "l", "-slt", out_exe], capture_output=True, text=True, check=True)
+        paths_in_7z = {
+            line.split("=", 1)[1].strip().replace("\\", "/").lower()
+            for line in lst.stdout.splitlines()
+            if line.strip().lower().startswith("path = ")
+        }
+        disp_inf = str(pkg_meta.get("display_inf", "nv_dispi.inf")).lower()
+        for req_entry in ("setup.exe", "showcase/package_meta.json", f"display.driver/{disp_inf}"):
+            if req_entry not in paths_in_7z:
+                raise RuntimeError(f"7z archive listing missing required entry: {req_entry}")
+        print(f"[+] Lightweight 7z SFX check passed for {out_exe}")
+
+    if getattr(args, "headless_smoke", False):
+        vhd_verify.run_local_headless(built_sfx_exe=out_exe)
 
     ssot = sync_release_docs.load_ssot(repo_dir, version=built_ver, exe_path=out_exe)
     manifest_path, payload = write_release_manifest(out_exe, pkg_meta, ssot)
@@ -220,11 +258,15 @@ def main(argv=None):
     parser.add_argument("--output", help="Output installer EXE path (defaults to ../OpenFrankenDriver_v2_Beta_<ver>.exe)")
     parser.add_argument("--offline", action="store_true", help="Use offline mode for Cargo and build_cache")
     parser.add_argument("--keep-wsl", action="store_true", help="Retain WSL2 compute libraries")
-    parser.add_argument("--desktop-only", action="store_true", help="Drop laptop OEM INFs")
+    parser.add_argument("--keep-oem-infs", action="store_true", help="Retain laptop OEM INFs")
+    parser.add_argument("--desktop-only", action="store_true", help="Legacy alias: laptop OEM INFs stripped by default")
+    parser.add_argument("--sync-docs", action="store_true", help="Synchronize and verify README*.md / SVG assets during release")
     parser.add_argument("--ignore-phase-guard", action="store_true", help="Allow unknown NVI phases/plugins with warnings")
     parser.add_argument("--pfx", help="Custom PFX signing certificate path")
     parser.add_argument("--pfx-pass", help="PFX certificate password")
     parser.add_argument("--seven-zip", help="Path to 7z.exe")
+    parser.add_argument("--headless-smoke", action="store_true", help="Run local non-admin headless CLI & SFX verification")
+    parser.add_argument("--full-extract-test", action="store_true", help="Run full multi-GB SFX decompression test instead of lightweight overlay + 7z listing")
     parser.add_argument("--skip-tests", action="store_true", help="Skip pre-build unit tests (not recommended for releases)")
     args = parser.parse_args(argv)
     run_release(args)

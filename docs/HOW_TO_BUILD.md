@@ -6,10 +6,7 @@ OpenFrankenDriver v2 позволяет взять любой чистый оф�
 
 ## 1. Необходимые зависимости (Windows x64)
 
-- **Python 3.10+** и библиотека **`Pillow`** (обязательна для конвертации и обрезки обложек витрины игр; все остальные модули скриптов сборки — стандартная библиотека Python):
-  ```cmd
-  pip install Pillow
-  ```
+- **Python 3.10+** — все скрипты сборки (`build.py`, `prune.py`, `physx_pkg.py`, `signing.py`, `rust_build.py`, `smoke_check.py`, `vhd_verify.py` и др.) используют только стандартную библиотеку Python (`Pillow` больше не требуется).
 - **Rust (`rustup` / `cargo` / `rustc` MSVC)** — для компиляции Rust-воркспейса [`src/Cargo.toml`](../src/Cargo.toml): общей библиотеки (`src/crates/ofd_core`), нативного установщика (`src/setup_rust`) и многопоточного SFX-распаковщика (`src/sfx_rust`) со статическим CRT (зафиксировано в [`src/.cargo/config.toml`](../src/.cargo/config.toml)).
 - **7-Zip** (`C:\Program Files\7-Zip\7z.exe`) — для распаковки официального установщика NVIDIA и упаковки `payload.7z` (`LZMA2:d24`, `-mf=off`, `-mx=4`, `-ms=on`, `-mmt=16`).
 - **Windows 10/11 SDK** (`rc.exe`, `makecat.exe` и `signtool.exe`) и **Visual Studio Build Tools** (линковщик MSVC, необходимый для Rust).
@@ -44,18 +41,18 @@ python scripts\build.py --nvidia-exe "путь\к\официальному_др�
 
 1. **Распаковка исходного пакета (`[1/8]`):** Извлекает содержимое официального установщика NVIDIA через `7z.exe` во временный каталог `<work-dir>\driver_unpacked`.
 2. **Патчинг INF, Phase Guard и PhysX-манифест (`[2/8]`):**
-   - Вызывает [`scripts/inject.py`](../scripts/inject.py): автоопределяет кодировку INF (UTF-16LE / UTF-8 BOM / `latin1`), проверяет целостность `devices.json` и коллизии со стоковым `nv_dispi.inf`, удаляет cross-INF `CopyINF` (`nvpcf.inf`, `nvppc.inf`), находит `ntamd64`-таблицы через `[Manufacturer]` (с fallback на `[NVIDIA_Devices.NTamd64*]`) и сопоставляет доноров из `templates` (`donor` -> `fallbacks` -> базовый префикс `VEN+DEV`; статические `fallback_sections` по умолчанию заблокированы и разрешаются только флагом `--allow-fallback-sections` / `--ignore-phase-guard`), внедряет 70 Hardware ID, вставляет строки внутрь `[Strings]` и прописывает `HKR,,RM1457588,%REG_DWORD%,1` для снятия Ошибки 43.
+   - Вызывает [`scripts/inject.py`](../scripts/inject.py): автоопределяет кодировку INF (UTF-16LE / UTF-8 BOM / `latin1`), проверяет целостность `devices.json` и коллизии со стоковым `nv_dispi.inf`, удаляет cross-INF `CopyINF` (`nvpcf.inf`, `nvppc.inf`), находит `ntamd64`-таблицы через `[Manufacturer]` (с fallback на `[NVIDIA_Devices.NTamd64*]`) и сопоставляет доноров из `templates` (`donor` -> `fallbacks` -> базовый префикс `VEN+DEV`; статические `fallback_sections` по умолчанию заблокированы и разрешаются только явным флагом `--allow-fallback-sections`), внедряет 70 Hardware ID, вставляет строки внутрь `[Strings]` и прописывает `HKR,,RM1457588,%REG_DWORD%,1` для снятия Ошибки 43.
    - Запускает **NVI Phase Guard** ([`audit_guards.py`](../scripts/audit_guards.py)) и **Container Plugin Guard**: проверяет `.nvi`-манифесты во всех оставляемых каталогах и плагины `Display.NvContainer\plugins` (при неизвестных элементах сборка останавливается; для принудительной сборки предусмотрен `--ignore-phase-guard`).
    - Извлекает точные версии компонентов драйвера/HD Audio/PhysX и парсит `PhysX\PhysX.nvi` в декларативный `PhysX\physx_manifest.json` (обработка в Rust — [`physx_manifest.rs`](../src/setup_rust/src/physx_manifest.rs)).
 3. **Сертификат, Win32 Панель управления и чистка `Display.Driver` (`[3/8]`):**
-   - Копирует `.cer`-сертификат в `FrankenDriver\FrankenDriver.cer`, извлекает автономные файлы `nvcplui.exe`, `nvcpluir.dll`, `nvImage.dll`, `NvGpuUtilization.exe` и `EULA.txt` из `Display.Driver\NVCPL\*.appx|*.msix|*.msixbundle|*.appxbundle` (через [`nvcpl_pkg.py`](../scripts/nvcpl_pkg.py), с проверкой PE-импортов DLL) в `Display.NVCPL\` и удаляет исходный Store-пакет.
-   - Вызывает `prune_display_driver` (с поддержкой UTF-16LE / UTF-8 BOM / `latin1` INF): удаляет мёртвые файлы NVI2 (`DisplayDriver.nvi`, `DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), телеметрию (`NvTelemetry64.dll`, `_nvtopps.dll`, `nvtopps.db3`, `nvprofileupdaterplugin.dll`, `_DisplayDriverRAS.dll` и их сжатые `.??_` версии), ~640 МБ Linux/WSL2 GPU-библиотек (`*.so*`, ELF `nvidia-smi` / `nvidia-ngx-updater`), а также вычищает висячие `CopyINF` (`nvpcf.inf`, `nvppc.inf`) и упоминания удалённых файлов из `SourceDisksFiles`/`CopyFiles`/`UserModeDriverNameWsl` во всех остающихся `Display.Driver\*.inf`. Флаг `--keep-wsl` сохраняет WSL2-библиотеки; `--desktop-only` удаляет ноутбучные OEM `.inf`.
-4. **Каталог безопасности (`[4/8]`):** Временно разворачивает сжатые `.dl_` / `.ex_` / `.sy_` (по `[SourceDisksFiles*]`) через системный `expand.exe`, строит `nv_disp.cdf` (`CatalogVersion=2`, `HashAlgorithms=SHA256`) по всем файлам `Display.Driver`, компилирует `nv_disp.cat` через `makecat.exe` и подписывает каталог через `signtool.exe` с меткой времени RFC3161 (DigiCert с fallback на Sectigo / GlobalSign; очистка `nv_disp.cdf` и временных копий гарантирована через `try/finally`).
-5. **Компиляция Rust `setup.exe`, обрезка блоат-компонентов и витрина (`[5/8]`):**
-   - Собирает `src/setup_rust` в `--release` со статическим CRT и подписывает `setup.exe` тем же сертификатом.
+   - Копирует `.cer`-сертификат в `FrankenDriver\FrankenDriver.cer`, извлекает автономные файлы `nvcplui.exe`, `nvcpluir.dll`, `nvImage.dll`, `NvGpuUtilization.exe` и `EULA.txt` из `Display.Driver\NVCPL\*.appx|*.msix|*.msixbundle|*.appxbundle` (через [`nvcpl_pkg.py`](../scripts/nvcpl_pkg.py), с проверкой PE-импортов и `DELAY_IMPORT`, приоритет локалей `root > en-US`) в `Display.NVCPL\` и удаляет исходный Store-пакет.
+   - Вызывает `prune_display_driver` ([`scripts/prune.py`](../scripts/prune.py), с поддержкой UTF-16LE / UTF-8 BOM / `latin1` INF): удаляет мёртвые файлы NVI2 (`DisplayDriver.nvi`, `DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), телеметрию (`NvTelemetry64.dll`, `_nvtopps.dll`, `nvtopps.db3`, `nvprofileupdaterplugin.dll`, `_DisplayDriverRAS.dll` и их `.p_`/`.pb_`/`.??_` сжатые версии), ~640 МБ Linux/WSL2 GPU-библиотек (`*.so*`, ELF `nvidia-smi` / `nvidia-ngx-updater`), а также вычищает висячие `CopyINF` и упоминания удалённых файлов из `SourceDisksFiles`/`CopyFiles`/`UserModeDriverNameWsl` во всех остающихся `Display.Driver\*.inf`. Ноутбучные OEM `.inf` удаляются по умолчанию (флаг `--keep-oem-infs` сохраняет их; `--keep-wsl` сохраняет WSL2-библиотеки).
+4. **Каталог безопасности (`[4/8]`):** Временно разворачивает сжатые `.dl_` / `.ex_` / `.sy_` (по `[SourceDisksFiles*]`) через системный `expand.exe`, строит `nv_disp.cdf` (`CatalogVersion=2`, `HashAlgorithms=SHA256`) по всем файлам `Display.Driver`, компилирует `nv_disp.cat` через `makecat.exe` и подписывает каталог через [`signing.py`](../scripts/signing.py) (RFC3161 DigiCert/Sectigo/GlobalSign либо чистый SHA256 без TSA при `--offline`; очистка `nv_disp.cdf` гарантирована через `try/finally`).
+5. **Кешируемая компиляция Rust `setup.exe`, обрезка и метаданные (`[5/8]`):**
+   - Получает `setup.exe` через [`rust_build.py`](../scripts/rust_build.py): использует content-hash кеш `build_cache/engine/<hash>/` (или `--prebuilt-engine`, или принудительную пересборку `--rebuild-engine`) со встроенной V12+ ASCII/Braille витриной [`data/showcase_v12.bin`](../data/showcase_v12.bin), затем подписывает `setup.exe`.
    - Оставляет только рабочие каталоги (`Display.Driver`, `Display.NVCPL`, `HDAudio`, `PhysX`, `MSVCRT`, `PPC`, `FrankenDriver`, `NVProfileInspector`, `Showcase`) и `setup.exe` — полностью вырезает `NVI2`, `NvApp`, `ShadowPlay`, `FrameViewSDK`, `NvContainer` и `NvTelemetry`.
-   - Загружает и проверяет по SHA-256 **NVIDIA Profile Inspector v3.0.2.1** (постоянный кеш `./build_cache` / `--cache-dir`, с автомиграцией из `%TEMP%\OpenFrankenDriver_cache` -> `NVProfileInspector\`), формирует `Showcase\package_meta.json` и двуязычную витрину 17 игр из [`data/games_showcase.json`](../data/games_showcase.json) (кеш обработанных JPEG-обложек сохраняется в `<cache-dir>\showcase` для ускорения повторных и офлайн-сборок).
-6. **Pre-pack Smoke Check (`[6/8]`):** Проверяет наличие модификаций `nv_dispi.inf`, отсутствие проблем с `CopyINF`/`SourceDisksFiles`/`CopyFiles` и наличие `CatalogFile*` во всех `Display.Driver\*.inf`, а также все обнаруженные `HDAudio\*.inf` и (при наличии `PPC\`) `PPC\*.inf`; проверяет цифровую подпись `nv_disp.cat` и `setup.exe` (`signtool verify /pa`), PE-импорты `Display.NVCPL`, структуру `physx_manifest.json`, целостность обложек витрины и отсутствие запрещённых директорий (`NVI2`, `NvApp`, `NvTelemetry`, `ShadowPlay`, `FrameViewSDK`, `DisplayDriverExt*.dll`).
+   - Загружает и проверяет по SHA-256 **NVIDIA Profile Inspector v3.0.2.1** (постоянный кеш `./build_cache` / `--cache-dir`) и формирует декларативный `Showcase\package_meta.json` (витрина 17 игр уже запечена внутри `setup.exe`, JPEG-кеш больше не используется).
+6. **Pre-pack Smoke Check (`[6/8]`):** Выполняется [`smoke_check.py`](../scripts/smoke_check.py): проверяет `nv_dispi.inf`, целостность `CopyINF`/`SourceDisksFiles`/`CopyFiles`, висячие ссылки в `AddReg`/`Services`/`RegisterDlls` и `CatalogFile*` во всех `Display.Driver\*.inf`, `HDAudio\*.inf` и `PPC\*.inf`, при наличии WDK прогоняет `infverif.exe` (ищет в SDK рядом с `makecat.exe`), проверяет цифровую подпись `nv_disp.cat` и `setup.exe` (`signtool verify /pa`), PE-импорты `Display.NVCPL`, структуру `physx_manifest.json` и отсутствие запрещённых директорий.
 7. **SFX-стаб и упаковка (`[7/8]`):** Собирает `src/sfx_rust` в `--release`, дописывает блок метаданных `;!@OFD@!1 ... ;!@OFD_END@!`, упаковывает распакованный пакет в `payload.7z` и объединяет в монолитный `.exe`.
 8. **Финальная подпись (`[8/8]`):** Подписывает готовый `OpenFrankenDriver_v2_Beta_<ver>.exe` с меткой времени RFC3161 и верифицирует через `signtool verify /pa`.
 
@@ -63,7 +60,7 @@ python scripts\build.py --nvidia-exe "путь\к\официальному_др�
 
 ## 4. Ручная сборка шаг за шагом
 
-> **Внимание:** автоматическая сборка через `python scripts\build.py` предпочтительна, так как формирует `nv_disp.cdf` с уникальными тегами, генерирует `physx_manifest.json` и кеширует обложки витрины автоматически.
+> **Внимание:** автоматическая сборка через `python scripts\build.py` предпочтительна, так как формирует `nv_disp.cdf` с уникальными тегами, генерирует `physx_manifest.json`, проводит статические проверки директив INF / WDK `infverif.exe` и собирает `Showcase\package_meta.json` автоматически.
 
 1. **Распакуйте исходный драйвер:**
    ```cmd
@@ -89,7 +86,7 @@ python scripts\build.py --nvidia-exe "путь\к\официальному_др�
    ```
    Скопируйте `src\target\release\setup.exe` в `build_work\setup.exe` и подпишите его через `signtool`.
 6. **Подготовьте `PhysX\physx_manifest.json`, `NVProfileInspector` и `Showcase`:**
-   Генерация `physx_manifest.json`, загрузка `NVProfileInspector v3.0.2.1`, обрезка блоат-каталогов (`apply_beta_trim`) и создание `Showcase\package_meta.json` + `showcase.json` реализованы функциями модуля [`scripts/beta_builder.py`](../scripts/beta_builder.py) на базе профиля [`data/build_profile.json`](../data/build_profile.json); оставьте в `build_work` только перечисленные в профиле каталоги и `setup.exe`.
+   Генерация `physx_manifest.json`, загрузка `NVProfileInspector v3.0.2.1`, обрезка блоат-каталогов (`apply_beta_trim`) и создание `Showcase\package_meta.json` реализованы функциями модулей [`scripts/physx_pkg.py`](../scripts/physx_pkg.py) / [`scripts/beta_builder.py`](../scripts/beta_builder.py) на базе профиля [`data/build_profile.json`](../data/build_profile.json); оставьте в `build_work` только перечисленные в профиле каталоги и `setup.exe`.
 7. **Запакуйте и соберите финальный `.exe`:**
    ```cmd
    7z a payload.7z build_work\* -m0=LZMA2:d24 -mf=off -mx=4 -ms=on -mmt=16
@@ -98,22 +95,18 @@ python scripts\build.py --nvidia-exe "путь\к\официальному_др�
 
 ---
 
-## 5. Релизный пайплайн одной командой и ручная проверка перед публикацией
+## 5. Релизный пайплайн, документация и headless-проверка VHD
 
-Самый надёжный способ собрать, пересинхронизировать документацию и проверить будущий релиз (включая обновления до новых веток драйвера NVIDIA) — запустить [`scripts/release.py`](../scripts/release.py):
+Самый надёжный способ собрать и проверить будущий релиз — запустить [`scripts/release.py`](../scripts/release.py):
 
 ```cmd
 python scripts\release.py --nvidia-exe C:\drivers\621.40-desktop-win10-win11-64bit-international-dch-whql.exe --output C:\drivers\OpenFrankenDriver_v2_Beta_621.40.exe
 ```
 
-(Для оффлайн-сборки из локального `build_cache/` добавьте `--offline`.)
+(Для оффлайн-сборки добавьте `--offline`, для обновления README/SVG — `--sync-docs`, для локального прогона CLI/--dry-run — `--headless-smoke`, для полной распаковки многогигабайтного архива — `--full-extract-test`.)
 
-Скрипт последовательно выполняет и верифицирует:
-1. `cargo test --manifest-path src\Cargo.toml --workspace`
-2. `py_compile` для всех модулей в `scripts\` и `python -m unittest discover -s tests -v`
-3. Полную сборку через `scripts\build.py --sync-docs` (включая **NVI Phase Guard**, **Container Plugin Guard**, проверку импортов PE для `Display.NVCPL`, пересчёт `component_sizes_mb` и публикацию декларативных контрактов в `Showcase\package_meta.json`)
-4. `python scripts\sync_release_docs.py --check --exe <out_exe>`
-5. `signtool verify /pa <out_exe>` и распаковку реального монолита (`verify_real_monolithic_exe_extracts -- --ignored`)
-6. Запись итогового манифеста `<output>.release.json` (версия, `size_bytes`, `sha256`, версии компонентов, счётчик GPU).
+Для локальной и VHD-проверки предусмотрен [`scripts/vhd_verify.py`](../scripts/vhd_verify.py):
+- `python scripts\vhd_verify.py local-headless` — не требующая прав Администратора проверка `--help`, `--version`, `--validate-package`, `--verify-installed`, `--dry-run`, `--uninstall --dry-run` и валидации неизвестных/конфликтующих флагов;
+- `python scripts\vhd_verify.py stage --target win11 --installer <exe> --mode dry-run|live` / `collect` / `rollback` — автоматическая работа с `D:\TestWin.vhd` (`TestWin10.vhd`) через `diskpart` от имени Администратора.
 
-> При переходе на новую крупную ветку драйвера NVIDIA сначала прогоните `python scripts\build.py --audit-only --nvidia-exe <новый.exe>`, проверьте вывод **NVI Phase Guard**, **Container Plugin Guard** и новых верхних каталогов (`--ignore-phase-guard` используйте только осознанно), после чего при необходимости обновите [`data/build_profile.json`](../data/build_profile.json) и шаблоны `templates` (`donor`, `fallbacks`, `fallback_sections`) в [`data/devices.json`](../data/devices.json).
+> При переходе на новую крупную ветку драйвера NVIDIA прогоните `python scripts\build.py --audit-only --nvidia-exe <новый.exe> --baseline <snapshot.json>` ([`diff_driver.py`](../scripts/diff_driver.py)), проверьте вывод **NVI Phase Guard**, **Container Plugin Guard** и новых верхних каталогов (`--ignore-phase-guard` используйте только осознанно), после чего при необходимости обновите [`data/build_profile.json`](../data/build_profile.json) и шаблоны `templates` (`donor`, `fallbacks`, `fallback_sections`) в [`data/devices.json`](../data/devices.json).

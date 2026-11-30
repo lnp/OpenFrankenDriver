@@ -189,17 +189,25 @@ pub(super) fn apply_wu_driver_block(ops: &dyn SystemOps, warnings: &mut Vec<Stri
     let wu_pol = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
     let drv_search = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching";
 
-    let prev_excl = ops
-        .reg_read_dword(wu_pol, "ExcludeWUDriversInQualityUpdate", RegView::Native64)
-        .unwrap_or(u32::MAX);
-    let prev_search = ops
-        .reg_read_dword(drv_search, "SearchOrderConfig", RegView::Native64)
-        .unwrap_or(u32::MAX);
-
-    if ops.reg_read_dword(ARP_KEY_PATH, "BlockWuApplied", RegView::Native64) != Some(1) {
-        let _ = ops.reg_set_dword(ARP_KEY_PATH, "PrevExcludeWUDrivers", prev_excl, RegView::Native64);
-        let _ = ops.reg_set_dword(ARP_KEY_PATH, "PrevSearchOrderConfig", prev_search, RegView::Native64);
-    }
+    let already_applied = ops.reg_read_dword(ARP_KEY_PATH, "BlockWuApplied", RegView::Native64) == Some(1);
+    let (prev_excl, prev_search) = if already_applied {
+        (
+            ops.reg_read_dword(ARP_KEY_PATH, "PrevExcludeWUDrivers", RegView::Native64)
+                .unwrap_or(u32::MAX),
+            ops.reg_read_dword(ARP_KEY_PATH, "PrevSearchOrderConfig", RegView::Native64)
+                .unwrap_or(u32::MAX),
+        )
+    } else {
+        let cur_excl = ops
+            .reg_read_dword(wu_pol, "ExcludeWUDriversInQualityUpdate", RegView::Native64)
+            .unwrap_or(u32::MAX);
+        let cur_search = ops
+            .reg_read_dword(drv_search, "SearchOrderConfig", RegView::Native64)
+            .unwrap_or(u32::MAX);
+        let _ = ops.reg_set_dword(ARP_KEY_PATH, "PrevExcludeWUDrivers", cur_excl, RegView::Native64);
+        let _ = ops.reg_set_dword(ARP_KEY_PATH, "PrevSearchOrderConfig", cur_search, RegView::Native64);
+        (cur_excl, cur_search)
+    };
 
     if let Err(e) = ops.reg_set_dword(
         wu_pol,

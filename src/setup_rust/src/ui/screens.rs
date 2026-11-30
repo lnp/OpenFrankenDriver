@@ -141,9 +141,13 @@ pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i3
     let f_author = make_font(st, 12, FW_NORMAL, false);
     let f_stat = make_font(st, 13, FW_SEMIBOLD, false);
 
-    // Full-bleed borderless showcase artwork + bottom dark fade into COL_BG (#16191D)
+    // Pure #0E1114 dark background showcase viewport (zero blurred background duplicate)
     let img_box = RECT { left, top: st.s(46), right, bottom: ch - st.s(86) };
     fill_rect(hdc, img_box, rgb(14, 17, 20));
+    st.showcase_rc = img_box;
+    if !st.slides.is_empty() {
+        st.hits.push(HitRect { id: HitId::ShowcaseArea, rect: img_box });
+    }
 
     // Variant 02 ("Elongated Pill"): right-aligned micro-dot strip with generous hit track + smooth scrub
     let scale_f = (st.dpi as f32) / 96.0;
@@ -185,65 +189,7 @@ pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i3
         let slide_quote = st.slides[idx].quote.clone();
         let slide_author = st.slides[idx].author.clone();
 
-        if let Some(Some(img)) = st.slide_imgs.get(idx) {
-            if img.w > 0 && img.h > 0 && img_box.w() > 0 && img_box.h() > 0 {
-                let mut gp: *mut c_void = std::ptr::null_mut();
-                if GdipCreateFromHDC(hdc, &mut gp) == 0 && !gp.is_null() {
-                    GdipSetInterpolationMode(gp, 7 /* HighQualityBicubic */);
-                    let bw = img_box.w() as f64;
-                    let bh = img_box.h() as f64;
-                    let box_ar = bw / bh;
-                    let iw = img.w as f64;
-                    let ih = img.h as f64;
-                    let img_ar = iw / ih;
-
-                    let (sx, sy, sw, sh) = if img_ar > box_ar {
-                        let crop_w = (ih * box_ar).round().max(1.0) as i32;
-                        (((img.w as i32 - crop_w) / 2).max(0), 0, crop_w.min(img.w as i32), img.h as i32)
-                    } else {
-                        let crop_h = (iw / box_ar).round().max(1.0) as i32;
-                        (0, ((img.h as i32 - crop_h) / 4).max(0), img.w as i32, crop_h.min(img.h as i32))
-                    };
-                    GdipDrawImageRectRectI(
-                        gp,
-                        img.gp_img,
-                        img_box.left,
-                        img_box.top,
-                        img_box.w(),
-                        img_box.h(),
-                        sx,
-                        sy,
-                        sw,
-                        sh,
-                        2, /* UnitPixel */
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                    );
-
-                    // Soft dark gradient over bottom portion seamlessly matching COL_BG
-                    let grad_h = st.s(190).min(img_box.h());
-                    let grad_top = img_box.bottom - grad_h;
-                    let p1 = POINT { x: img_box.left, y: grad_top };
-                    let p2 = POINT { x: img_box.left, y: img_box.bottom };
-                    let mut br: *mut c_void = std::ptr::null_mut();
-                    if GdipCreateLineBrushI(
-                        &p1,
-                        &p2,
-                        argb(0, 22, 25, 29),
-                        argb(252, 22, 25, 29),
-                        3, /* WrapModeTileFlipXY */
-                        &mut br,
-                    ) == 0
-                        && !br.is_null()
-                    {
-                        GdipFillRectangleI(gp, br, img_box.left, grad_top, img_box.w(), grad_h);
-                        GdipDeleteBrush(br);
-                    }
-                    GdipDeleteGraphics(gp);
-                }
-            }
-        }
+        super::showcase_v12::paint_v12_showcase(hdc, st, img_box);
 
         // Overlaid Variant 2 editorial block (bottom-left with green accent bar) kept clear of dot pill track
         let tx0 = img_box.left + st.s(30);
@@ -404,7 +350,7 @@ pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i3
 
     let track = RECT { left, top: bar_top, right, bottom: bar_top + st.s(14) };
     draw_square_box(hdc, track, rgb(32, 37, 44), COL_BORDER);
-    let fw = ((track.w() as u32) * st.progress.min(100) / 100) as i32;
+    let fw = ((track.w().max(0) as u32) * st.progress.min(100) / 100) as i32;
     if fw > 0 {
         fill_rect(hdc, RECT { left: track.left, top: track.top, right: track.left + fw, bottom: track.bottom }, COL_GREEN);
     }
@@ -527,7 +473,7 @@ pub(super) unsafe fn paint_screen_uninstalling(hdc: HDC, st: &mut AppState, x0: 
 
     let track = RECT { left, top: st.s(212), right, bottom: st.s(226) };
     draw_square_box(hdc, track, rgb(32, 37, 44), COL_BORDER);
-    let fw = ((track.w() as u32) * st.progress.min(100) / 100) as i32;
+    let fw = ((track.w().max(0) as u32) * st.progress.min(100) / 100) as i32;
     if fw > 0 {
         fill_rect(hdc, RECT { left: track.left, top: track.top, right: track.left + fw, bottom: track.bottom }, COL_GREEN);
     }

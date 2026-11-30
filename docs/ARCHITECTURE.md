@@ -18,13 +18,14 @@ OpenFrankenDriver v2 — полностью нативный пакет уста
          - Инъекция HKR,,RM1457588,%REG_DWORD%,1 (обход Error 43)
                  |
                  v
-     [2] scripts/audit_guards.py + nvcpl_pkg.py + beta_builder.py + build.py + release.py
-         - NVI Phase Guard (все .nvi в оставляемых каталогах) + Container Plugin Guard
+     [2] scripts/audit_guards.py + diff_driver.py + nvcpl_pkg.py + prune.py + physx_pkg.py + pack_showcase_v12.py + signing.py + rust_build.py + smoke_check.py + build.py + release.py + vhd_verify.py
+         - NVI Phase Guard (все .nvi в оставляемых каталогах) + Container Plugin Guard + structural diff (`--audit-only --baseline`)
          - Генерация декларативного PhysX/physx_manifest.json
-         - Распаковка Win32 NVCPL из NVCPL\*.appx|*.msix|*.msixbundle|*.appxbundle и проверка PE-импортов
-         - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK + чистка Display.Driver (вкл. `.??_` и WSL2 .so) и CopyINF во всех Display.Driver/*.inf
-         - Сборка и RFC3161-подпись nv_disp.cat (CatalogVersion=2, SHA256, DigiCert/Sectigo/GlobalSign, try/finally)
-         - Pre-pack Smoke Check (SourceDisksFiles, CopyFiles, CopyINF, CatalogFile* у всех Display.Driver/*.inf, HDAudio, PPC и PE-импорты NVCPL)
+         - Распаковка Win32 NVCPL из NVCPL\*.appx|*.msix|*.msixbundle|*.appxbundle и проверка PE-импортов + DELAY_IMPORT + локалей (`root > en-US`)
+         - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK + чистка Display.Driver (вкл. `.p_`/`.pb_`/`.??_` и WSL2 .so) и CopyINF во всех Display.Driver/*.inf
+         - Сборка и подпись nv_disp.cat (CatalogVersion=2, SHA256, RFC3161 или --offline без TSA, try/finally)
+         - Кеш движка Rust по SHA-256 (`build_cache/engine/<hash>/`, `--prebuilt-engine`, `--rebuild-engine`)
+         - Pre-pack Smoke Check (SourceDisksFiles, CopyFiles, CopyINF, висячие AddReg/Services/RegisterDlls, CatalogFile*, WDK `infverif.exe` у всех INF, HDAudio, PPC и PE-импорты NVCPL) + headless проверка (`vhd_verify.py`)
                  |
                  v
      [3] Компиляция Rust-воркспейса (`src/Cargo.toml`, static CRT)
@@ -40,7 +41,7 @@ OpenFrankenDriver v2 — полностью нативный пакет уста
 NVIDIA меняет внутренние номера секций (`Section005`, `Section011` и т.д.) между версиями драйверов и ветками ОС.
 
 1. В [`data/devices.json`](../data/devices.json) хранится схема `schema_version: 2`: секция `templates` (эталонные донорские ID `donor`, резервные `fallbacks` и `fallback_sections`) и 70 целевых конфигураций мутантов (`devices`).
-2. Скрипт находит таблицы через `[Manufacturer]` (выбирая `ntamd64`-модели, с резервным поиском `[NVIDIA_Devices.NTamd64*]`) в оригинальном `nv_dispi.inf` и сопоставляет доноров из `templates` (`donor` -> `fallbacks` -> базовый `VEN+DEV`; переход к статическим `fallback_sections` по умолчанию запрещён и требует `--allow-fallback-sections` / `--ignore-phase-guard`), исключая дубликаты со стоком.
+2. Скрипт находит таблицы через `[Manufacturer]` (выбирая `ntamd64`-модели, с резервным поиском `[NVIDIA_Devices.NTamd64*]`) в оригинальном `nv_dispi.inf` и сопоставляет доноров из `templates` (`donor` -> `fallbacks` -> базовый `VEN+DEV`; переход к статическим `fallback_sections` по умолчанию запрещён и требует явного `--allow-fallback-sections`), исключая дубликаты со стоком.
 3. Автоматически перенаправляет записи мутантов на актуальные `SectionXXX` конкретного выпуска, вставляет строки строго внутрь `[Strings]` и добавляет `HKR,,RM1457588,%REG_DWORD%,1` только в задействованные `nv_miscBase_addreg__XX`.
 4. Удаляет висячие ссылки `CopyINF` (`nvpcf.inf`, `nvppc.inf`) и сохраняет исходную кодировку INF (UTF-16LE, UTF-8 BOM или `latin1`).
 
@@ -58,7 +59,7 @@ NVIDIA меняет внутренние номера секций (`Section005`
 
 [`src/sfx_rust`](../src/sfx_rust) полностью заменяет проприетарный `7zSD`-распаковщик NVIDIA (`PackageLauncher.exe`):
 
-- **Многопоточная распаковка с retry:** Использует крейт `sevenz-turbo` для параллельного декодирования блоков `LZMA2` (~803 МиБ распаковываются за ~5–9 секунд против 30+ секунд у однопоточного стаба), повторяет операции при кратковременных блокировках Defender/AV и сбрасывает `HIDDEN|SYSTEM|READONLY`.
+- **Многопоточная распаковка с retry:** Использует крейт `sevenz-turbo` для параллельного декодирования блоков `LZMA2` (~809 МиБ распаковываются за ~5–9 секунд против 30+ секунд у однопоточного стаба), повторяет операции при кратковременных блокировках Defender/AV и сбрасывает `HIDDEN|SYSTEM|READONLY`.
 - **Метаданные OFD и безопасность путей:** Читает блок `;!@OFD@!1 ... ;!@OFD_END@!` (версия драйвера и каталог распаковки `%SystemDrive%\NVIDIA\OpenFrankenDriver\<ver>`), проверяет целостность 7z-оверлея, в `safe_join` блокирует traversal, NTFS ADS (`:`) и DOS-имена (`CON`, `NUL`, `COM*`/`LPT*`), а маркер `.ofd_sfx_unpack` защищает пользовательские папки от случайного удаления.
 - **Защита от параллельного запуска:** Перед распаковкой проверяет `Local\OpenFrankenDriver_SetupMutex` и удерживает `Local\OpenFrankenDriver_SFXMutex` вплоть до захвата мьютекса процессом `setup.exe`, логирует ошибки в `%ProgramData%\OpenFrankenDriver\setup.log`.
 - **Чистый Win32 GDI UI + CLI:** Отрисовывается через чистый Win32 GDI (с `ExtTextOutW` `ETO_OPAQUE`) с поддержкой DPI-масштабирования и автоопределением языка RU/EN (`--lang=ru|en`); при передаче `--silent` / `-s` / `/s` / `/silent` / `/q` выполняет тихую распаковку, пробрасывает аргументы в `setup.exe` и синхронно удаляет временную папку после выхода `setup.exe`.
@@ -71,18 +72,18 @@ NVIDIA меняет внутренние номера секций (`Section005`
 
 | Модуль | Ответственность |
 | --- | --- |
-| [`ofd_core`](../src/crates/ofd_core/src/lib.rs) | Общий крейт воркспейса: IPC/mutex-константы, парсер CLI-флагов, EN/RU локализация, Win32 FFI-структуры и `OwnedHandle`, GDI-примитивы (`get_dpi_for_window`), потокобезопасный `setup.log`, retry при блокировке AV и [`rc_finder.rs`](../src/crates/ofd_core/rc_finder.rs) |
-| [`main.rs`](../src/setup_rust/src/main.rs) | Точка входа, `Local\OpenFrankenDriver_SetupMutex`, `panic::set_hook` в лог, разбор CLI-ключей (`--silent`/`/s`, `--clean`, `--nvpi`, `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--dry-run`, `--uninstall`), возврат кода `3010` при ребуте |
+| [`ofd_core`](../src/crates/ofd_core/src/lib.rs) | Общий крейт воркспейса: IPC/mutex-константы, единый CLI-парсер и вывод в родительскую консоль (`cli`), EN/RU локализация, Win32 FFI-структуры и `OwnedHandle`, GDI-примитивы (`get_dpi_for_window`), потокобезопасный `setup.log`, retry при блокировке AV и [`rc_finder.rs`](../src/crates/ofd_core/rc_finder.rs) |
+| [`main.rs`](../src/setup_rust/src/main.rs) | Точка входа, `Local\OpenFrankenDriver_SetupMutex`, `panic::set_hook` в лог, разбор и валидация CLI-ключей (`--silent`/`/s`, `--clean`, `--nvpi`, `--no-nvpi`, `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--dry-run`, `--validate-package`, `--verify-installed`, `--package-dir`, `--log-file`, `--report-json`, `--uninstall`, `--version`, `--help`, exit `2` на неизвестном флаге), возврат кода `3010` при ребуте |
 | [`i18n.rs`](../src/setup_rust/src/i18n.rs) | Реэкспорт EN/RU локализации из `ofd_core::i18n` (`GetUserDefaultUILanguage`, `0x19` = RU) и `--lang` |
-| [`sys_ops.rs`](../src/setup_rust/src/sys_ops.rs) | Трейт транзакционных системных операций `SystemOps`, реальная реализация `LiveWin32Ops` и виртуальный `VirtualOps` для dry-run и юнит-тестов |
-| [`installer/`](../src/setup_rust/src/installer/mod.rs) | Модульный 10-шаговый транзакционный пайплайн с `InstallTxn`-откатом: `mod.rs` (оркестратор), `cleanup.rs` (кэши/OEM/ARP/WU-политика), `post_install.rs` (верификация, NGXCore, NVPI, VC++, ARP), `nvcpl.rs` (Store AppX + Win32 NVCPL), `tests.rs` |
+| [`sys_ops.rs`](../src/setup_rust/src/sys_ops.rs) | Трейт транзакционных системных операций `SystemOps`, реальная реализация `LiveWin32Ops` и виртуальный `VirtualOps` (`list_dir_paths`, `reg_enum_subkeys`) для dry-run и юнит-тестов |
+| [`installer/`](../src/setup_rust/src/installer/mod.rs) | Модульный 10-шаговый транзакционный пайплайн с `InstallTxn`-откатом: `mod.rs` (оркестратор), `cleanup.rs` (кэши/OEM/ARP/WU-политика), `post_install.rs` (верификация, NGXCore, NVPI, VC++, ARP), `nvcpl.rs` (Store AppX + `Remove-AppxProvisionedPackage` + Win32 NVCPL), `tests.rs` |
 | [`uninstaller.rs`](../src/setup_rust/src/uninstaller.rs) | Полное удаление Display/Audio/PPC/Virtual Audio (`nvvad.cat`) с отчётом об ошибках `pnputil`, Win32 NVCPL (и флагов `package_meta.json`), плагинов/NVI, PhysX, кэшей, восстановлением политики Windows Update и самоочисткой |
 | [`gpu.rs`](../src/setup_rust/src/gpu.rs) | Отделение PCI Display GPU (`is_display_gpu`) от Audio/USB-C, проверка `ProviderName == NVIDIA`, скоринг специфичности `HWID`, защита OEM INF мутантов по `RM1457588=1` и декларативные контракты `PackageMeta` |
 | [`physx_manifest.rs`](../src/setup_rust/src/physx_manifest.rs) | Декларативная установка и удаление PhysX-библиотек, реестра `x86`/`x64` и безопасное обновление `PATH` без риска перезаписи при сбое чтения |
 | [`win32/`](../src/setup_rust/src/win32/mod.rs) | Модульные Win32-примитивы: `ffi.rs`, `registry.rs` (`RegView`, `reg_read_string_checked`), `process.rs` (`CREATE_SUSPENDED` + Job Object, службы, самоочистка), `devnode.rs` (SetupAPI/`CM_Get_DevNode_Status`, MSI, DriverStore), `mod.rs`, `tests.rs` |
 | [`shortcut.rs`](../src/setup_rust/src/shortcut.rs) | Создание и адресная очистка известных `.lnk`-ярлыков NVCPL/NVPI через COM `IShellLinkW` с RAII COM-гардами и проверкой `HRESULT` |
-| [`slides.rs`](../src/setup_rust/src/slides.rs) | Загрузка, EN/RU локализация (`title_en`/`quote_en`) и перемешивание витрины 17 игр из `Showcase\showcase.json` |
-| [`ui/`](../src/setup_rust/src/ui/mod.rs) | Модульный Win32 GDI+ интерфейс (`mod.rs`, `win_ffi.rs`, `state.rs` с `DeskGeometry`, `gdi.rs`, `sidebar.rs`, `screens.rs`, `mascot_physics.rs`, `mascot_render.rs`, `tests.rs`) |
+| [`slides.rs`](../src/setup_rust/src/slides.rs) | Встроенный Cell-RLE декодер запечённого пака `data/showcase_v12.bin`, EN/RU локализация и перемешивание витрины 17 игр |
+| [`ui/`](../src/setup_rust/src/ui/mod.rs) | Модульный Win32 GDI/GDI+ интерфейс (`mod.rs`, `win_ffi.rs`, `state.rs` с `DeskGeometry` и физикой свайпа/желе с `WM_MOUSEMOVE` + `UpdateWindow`, `gdi.rs`, `sidebar.rs`, `screens.rs`, `showcase_v12.rs` на быстром 32-bpp `DIBSection` + 2×4 пиксели + `BitBlt`, `mascot_physics.rs`, `mascot_render.rs`, `tests.rs`) |
 
 ### Порядок шагов установки (`installer::run_install`)
 
@@ -93,9 +94,9 @@ NVIDIA меняет внутренние номера секций (`Section005`
 5. Только после успешного stage: очистка старых кэшей (`cleanup_legacy_and_caches`), удаление старых `oem*.inf` (`Clean Install`: Display/Audio/PPC/`nvvad`; Upgrade: только старые Display OEM), в `Clean Install` — чистка `PhysX`/каталогов/`ARP`/реестра NVIDIA, затем установка `pnputil /add-driver <inf> /install` (лимит 600 с).
 6. **Верификация (`confirm_display_install`) и пост-настройка:** проверка файлов `System32` (при `pnputil /install != 3010`) и devnode Display GPU (обязательная проверка `Code 52` / `Code 43` в т.ч. при pending reboot; при сбое — удаление нового OEM INF и восстановление прежнего драйвера из backup); далее настройка `NGXCore` для выбранного INF, проверка MSI-прерываний и очистка `ROOT\NVMODULETRACKER` / `ROOT\NVVHCI`.
 7. Установка USB-C контроллера `PPC\nvppc.inf` (при наличии VirtualLink RTX 20xx) и аудиодрайвера `HDAudio\nvhda.inf` (таймаут 60 с).
-8. Декларативное развёртывание `PhysX` через `physx_manifest.json` и опциональная установка **NVIDIA Profile Inspector v3.0.2.1**.
+8. Декларативное развёртывание `PhysX` через `physx_manifest.json` и установка **NVIDIA Profile Inspector v3.0.2.1** (отмечен по умолчанию, отключается ключом `--no-nvpi`).
 9. Тихая установка недостающих **VC++ Redistributable 2015–2022 (`x64`/`x86`)** (таймаут 180 с на пакет), копирование `%ProgramFiles%\OpenFrankenDriver\uninstaller.exe` и регистрация в «Установленных приложениях» Windows (`EstimatedSize`, `BlockWuApplied`, снимок WU).
-10. Если выбрана классическая панель: удаление конфликтующего Store AppX `NVIDIAControlPanel` (включая 0-байтные ключи `InstalledPfns`), краткая остановка `NVDisplay.ContainerLocalSystem` перед копированием 5 файлов в `Control Panel Client`, регистрация контекстного меню/ярлыков и запуск службы контейнера. После выхода `setup.exe` папка с маркером `.ofd_sfx_unpack` удаляется автоматически (или через `MoveFileExW` при перезагрузке).
+10. Если выбрана классическая панель: удаление конфликтующего Store AppX `NVIDIAControlPanel` (включая `Remove-AppxProvisionedPackage -Online` и 0-байтные ключи `InstalledPfns`), краткая остановка `NVDisplay.ContainerLocalSystem` перед копированием 5 файлов в `Control Panel Client`, регистрация контекстного меню/ярлыков и запуск службы контейнера. После выхода `setup.exe` папка с маркером `.ofd_sfx_unpack` удаляется автоматически (или через `MoveFileExW` при перезагрузке).
 
 ---
 

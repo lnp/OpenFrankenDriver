@@ -3,8 +3,8 @@
 Single Sources of Truth:
 - `data/devices.json` -> GPU count & `docs/SUPPORTED_DEVICES.md`
 - `data/games_showcase.json` -> showcase slide count
-- `data/build_profile.json` -> `last_release` (`version`, `size_bytes`) & `nvpi.version`
-- Optional build artifact / `--version` -> overrides `last_release` and updates SSOT when syncing
+- `data/build_profile.json` -> `nvpi.version` (static build rules only, never mutated)
+- Optional build artifact / `--version` -> overrides version and size when explicitly syncing
 """
 
 import argparse
@@ -47,7 +47,6 @@ def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
     with open(profile_path, "r", encoding="utf-8") as f:
         profile = json.load(f)
 
-    last_rel = profile.get("last_release", {})
     ver = (version or "").strip()
     if not ver and exe_path:
         m = re.search(rf"({VER_RX})(?=\.exe$|$)", os.path.basename(exe_path), re.I)
@@ -55,8 +54,6 @@ def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
             m = re.search(rf"_({VER_RX})", os.path.basename(exe_path))
         if m:
             ver = m.group(1)
-    if not ver:
-        ver = str(last_rel.get("version", "")).strip()
     if not ver:
         readme_p = os.path.join(repo_dir, "README.md")
         if os.path.isfile(readme_p):
@@ -74,8 +71,11 @@ def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
 
     if size_bytes is None and resolved_exe and os.path.isfile(resolved_exe):
         size_bytes = os.path.getsize(resolved_exe)
-    if (size_bytes is None or size_bytes <= 0) and last_rel.get("size_bytes"):
-        size_bytes = int(last_rel["size_bytes"])
+    if (size_bytes is None or size_bytes <= 0) and resolved_exe:
+        rel_json = f"{os.path.abspath(resolved_exe)}.release.json"
+        if os.path.isfile(rel_json):
+            with open(rel_json, "r", encoding="utf-8") as rf:
+                size_bytes = json.load(rf).get("size_bytes")
 
     if size_bytes and size_bytes > 0:
         size_mib = round(size_bytes / (1024 * 1024))
@@ -235,23 +235,6 @@ def _normalize_eol(new_text, orig_text):
     return new_text.replace("\r\n", "\n")
 
 
-def _update_profile_last_release(repo_dir, ssot, check=False):
-    profile_path = os.path.join(repo_dir, "data", "build_profile.json")
-    if not os.path.isfile(profile_path) or not ssot.get("size_bytes"):
-        return False
-    with open(profile_path, "r", encoding="utf-8") as f:
-        profile = json.load(f)
-    desired = {"version": ssot["version"], "size_bytes": int(ssot["size_bytes"])}
-    if profile.get("last_release") == desired:
-        return False
-    if not check:
-        profile["last_release"] = desired
-        with open(profile_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(profile, f, indent=2)
-            f.write("\n")
-    return True
-
-
 def sync_all(repo_dir=REPO_DEFAULT, version=None, exe_path=None, size_bytes=None, check=False):
     """Synchronize (or check) all generated docs and SVG assets; returns list of changed relpaths."""
     ssot = load_ssot(repo_dir, version=version, exe_path=exe_path, size_bytes=size_bytes)
@@ -280,10 +263,6 @@ def sync_all(repo_dir=REPO_DEFAULT, version=None, exe_path=None, size_bytes=None
                 os.makedirs(os.path.dirname(full), exist_ok=True)
                 with open(full, "w", encoding="utf-8", newline="") as f:
                     f.write(desired_eol)
-
-    if exe_path or size_bytes:
-        if _update_profile_last_release(repo_dir, ssot, check=check):
-            changed.append(os.path.join("data", "build_profile.json"))
 
     return changed, ssot
 

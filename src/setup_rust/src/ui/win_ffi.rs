@@ -74,6 +74,27 @@ pub(super) const MB_OK: u32 = 0;
 pub(super) const MB_ICONERROR: u32 = 0x10;
 
 #[repr(C)]
+pub(super) struct BitmapInfoHeader {
+    pub(super) bi_size: u32,
+    pub(super) bi_width: i32,
+    pub(super) bi_height: i32,
+    pub(super) bi_planes: u16,
+    pub(super) bi_bit_count: u16,
+    pub(super) bi_compression: u32,
+    pub(super) bi_size_image: u32,
+    pub(super) bi_x_pels: i32,
+    pub(super) bi_y_pels: i32,
+    pub(super) bi_clr_used: u32,
+    pub(super) bi_clr_important: u32,
+}
+
+#[repr(C)]
+pub(super) struct BitmapInfo {
+    pub(super) bmi_header: BitmapInfoHeader,
+    pub(super) bmi_colors: [u32; 3],
+}
+
+#[repr(C)]
 pub(super) struct GdiplusStartupInput {
     pub(super) gdiplus_version: u32,
     pub(super) debug_event_callback: usize,
@@ -134,6 +155,15 @@ extern "system" {
     pub(super) fn CreateCompatibleDC(hdc: HDC) -> HDC;
     pub(super) fn DeleteDC(hdc: HDC) -> i32;
     pub(super) fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+    pub(super) fn CreateDIBSection(
+        hdc: HDC,
+        pbmi: *const BitmapInfo,
+        usage: u32,
+        ppv_bits: *mut *mut c_void,
+        h_section: *mut c_void,
+        offset: u32,
+    ) -> HBITMAP;
+    pub(super) fn GdiFlush() -> i32;
     pub(super) fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     pub(super) fn DeleteObject(ho: HGDIOBJ) -> i32;
     pub(super) fn BitBlt(hdc: HDC, x: i32, y: i32, cx: i32, cy: i32, hdcSrc: HDC, x1: i32, y1: i32, rop: u32) -> i32;

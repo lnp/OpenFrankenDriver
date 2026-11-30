@@ -39,7 +39,7 @@ impl Default for InstallOptions {
             install_hdaudio: true,
             install_physx: true,
             install_vcpp: true,
-            install_nvpi: false,
+            install_nvpi: true,
             clean_install: false,
             block_wu: true,
         }
@@ -57,8 +57,14 @@ pub struct InstallReport {
 enum UndoOp {
     DeleteRegTree(String, RegView),
     DeleteRegValue(String, String, RegView),
+    RestoreRegDword {
+        key: String,
+        value_name: String,
+        prev: Option<u32>,
+        view: RegView,
+    },
     RemoveDirAll(PathBuf),
-    UninstallPhysx,
+    UninstallPhysx(Option<PathBuf>),
     RestoreWuPolicySnapshot { prev_excl: u32, prev_search: u32 },
 }
 
@@ -91,7 +97,13 @@ impl InstallTxn {
                 }
                 UndoOp::DeleteRegTree(k, v) => ops.reg_delete_tree(&k, v),
                 UndoOp::DeleteRegValue(k, val, v) => ops.reg_delete_value(&k, &val, v),
-                UndoOp::UninstallPhysx => physx_manifest::uninstall_with_ops(ops),
+                UndoOp::RestoreRegDword { key, value_name, prev, view } => match prev {
+                    Some(val) => {
+                        let _ = ops.reg_set_dword(&key, &value_name, val, view);
+                    }
+                    None => ops.reg_delete_value(&key, &value_name, view),
+                },
+                UndoOp::UninstallPhysx(root) => physx_manifest::uninstall_with_manifest_hint(ops, root.as_deref()),
                 UndoOp::RemoveDirAll(d) => {
                     let _ = ops.remove_dir_all(&d);
                 }
@@ -207,43 +219,35 @@ where
         }
     }
 
-    // Step 3: Pre-configure telemetry container plugin DisableLoad=1 and optional NVCPL flags
+    // Step 3: Pre-configure telemetry container plugin DisableLoad=1 (restoring only DisableLoad on rollback)
     on_progress(18, tr("[3/10] Отключение телеметрии контейнера и настройка политик...", "[3/10] Disabling telemetry plugins & applying policies..."));
     for svc_sub in &meta.disable_load_services {
+        let prev = ops.reg_read_dword(svc_sub, "DisableLoad", RegView::Native64);
         let _ = ops.reg_set_dword(svc_sub, "DisableLoad", 1, RegView::Native64);
-        txn.undo_ops.push(UndoOp::DeleteRegTree(svc_sub.clone(), RegView::Native64));
+        txn.undo_ops.push(UndoOp::RestoreRegDword {
+            key: svc_sub.clone(),
+            value_name: "DisableLoad".to_string(),
+            prev,
+            view: RegView::Native64,
+        });
     }
     on_crt("REG:PLUGINS.DisableLoad=1");
-    if opts.install_nvcpl {
-        let _ = nvcpl::apply_nvcpl_policy_flags_with_ops(ops, &meta.nvcpl_reg_startup_flags);
-        txn.undo_ops.push(UndoOp::DeleteRegValue(
-            r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\NVTweak".to_string(),
-            "EnableNvcplUIOnDCH".to_string(),
-            RegView::Native64,
-        ));
-        txn.undo_ops.push(UndoOp::DeleteRegValue(
-            r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak".to_string(),
-            "EnableNvcplUIOnDCH".to_string(),
-            RegView::Native64,
-        ));
-        for flag in &meta.nvcpl_reg_startup_flags {
-            txn.undo_ops.push(UndoOp::DeleteRegTree(
-                format!(r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\{flag}"),
-                RegView::Native64,
-            ));
-        }
-        on_crt("REG:NVTweak.DCH_UI=1");
-    }
 
     // Step 4: Verify/stage new driver package first BEFORE any destructive cleanup
     on_progress(24, tr("[4/10] Проверка и подготовка пакета видеодрайвера (stage)...", "[4/10] Verifying & staging display driver package..."));
     let display_dir = pkg_root.join("Display.Driver");
-    let target_inf = ops.select_display_inf(&display_dir, &sys.hwids, &meta.mutant_hwids);
+    let target_inf = ops.select_display_inf(
+        &display_dir,
+        &sys.hwids,
+        &meta.mutant_hwids,
+        &meta.display_inf,
+        &meta.catalog_file,
+    );
     if !ops.path_is_file(&target_inf) {
         txn.rollback(ops, &pnputil);
         return Err(format!("{}: {}", tr("Не найден INF-файл видеодрайвера", "Display INF not found"), target_inf.display()));
     }
-    let inf_name = target_inf.file_name().and_then(|n| n.to_str()).unwrap_or("nv_dispi.inf");
+    let inf_name = target_inf.file_name().and_then(|n| n.to_str()).unwrap_or(&meta.display_inf);
     on_crt(&format!("MATCH.INF=>{inf_name}"));
 
     let before_infs = ops.snapshot_oem_infs(&windows_inf_dir);
@@ -288,25 +292,16 @@ where
     }
     txn.new_oems = newly_staged_only;
 
-    // Export existing Display OEM(s) to a temporary rollback backup BEFORE purging old OEMs (kept until Step 10 finishes)
+    // Export existing Display OEM(s) to a temporary rollback backup BEFORE replacing Display OEMs
     txn.backup_dir = post_install::backup_existing_display_oems(ops, &windows_inf_dir, &pnputil, &keep_staged_infs);
     if txn.backup_dir.is_some() {
         on_crt("BACKUP:OLD_DRV[OK]");
     }
 
-    // Step 5: Purge old OEMs / clean old caches now that new package staged cleanly, then /install
+    // Step 5: Replace Display OEM only (backed up above) and run /install; defer destructive cleanup until display confirm succeeds!
     on_progress(32, tr("[5/10] Установка видеодрайвера NVIDIA (pnputil)...", "[5/10] Installing NVIDIA Display Driver (pnputil)..."));
-    cleanup::cleanup_legacy_and_caches(ops, opts.clean_install);
-    on_crt("CACHE.PURGE:NV+GL+DRS");
-    if cleanup::purge_old_nvidia_oems(ops, &windows_inf_dir, &pnputil, &keep_staged_infs, !opts.clean_install, &mut on_crt) {
+    if cleanup::purge_old_nvidia_oems(ops, &windows_inf_dir, &pnputil, &keep_staged_infs, true, &mut on_crt) {
         reboot_required = true;
-    }
-    if opts.clean_install {
-        cleanup::cleanup_existing_driver_after_stage(ops, meta, &mut on_crt);
-        let _ = ops.remove_phantom_nvidia_devices();
-    } else {
-        let _ = cleanup::cleanup_conflicting_official_arp(ops, meta);
-        on_crt("ARP.CLEAN:CONFLICTS");
     }
 
     on_crt("PNP.ADD:/install");
@@ -357,12 +352,27 @@ where
         0 => {}
         259 => {
             ops.log_line("Warning: pnputil /add-driver /install returned 259 (ERROR_NO_MORE_ITEMS).");
-            if !sys.hwids.is_empty() && !ops.has_active_nvidia_display_driver() {
-                txn.rollback(ops, &pnputil);
-                return Err(tr(
-                    "pnputil сообщил, что подходящий драйвер не был установлен для найденного GPU (код 259).",
-                    "pnputil reported no driver update was applied to the detected GPU (exit 259).",
-                ).to_string());
+            if !sys.hwids.is_empty() {
+                if !ops.has_active_nvidia_display_driver() {
+                    txn.rollback(ops, &pnputil);
+                    return Err(tr(
+                        "pnputil сообщил, что подходящий драйвер не был установлен для найденного GPU (код 259).",
+                        "pnputil reported no driver update was applied to the detected GPU (exit 259).",
+                    ).to_string());
+                }
+                if let Some(active_ver) = ops.active_nvidia_display_version() {
+                    if !active_ver.eq_ignore_ascii_case(&meta.driver_version) {
+                        txn.rollback(ops, &pnputil);
+                        return Err(format!(
+                            "{} ({active_ver} != {}).",
+                            tr(
+                                "pnputil завершил установку с кодом 259, но в системе осталась прежняя версия драйвера",
+                                "pnputil exited 259 and left a mismatched driver version active"
+                            ),
+                            meta.driver_version
+                        ));
+                    }
+                }
             }
         }
         3010 => reboot_required = true,
@@ -381,13 +391,13 @@ where
     ops.log_line(&format!("New oem*.inf after Display install: {:?}", newly_added_infs));
     let mut active_oems = newly_added_infs.clone();
     if active_oems.is_empty() {
-        active_oems = keep_staged_infs;
+        active_oems = keep_staged_infs.clone();
     }
     let oem_label = active_oems.first().map(|s| s.as_str()).unwrap_or("nv_dispi");
     on_crt(&format!("PNP.MOUNT:+{oem_label}[0x0]"));
     installed.push(format!("{} {}", tr("Видеодрайвер NVIDIA", "NVIDIA Display Driver"), meta.driver_version));
 
-    // Step 6: Verify driver installation first, then configure NGXCore, MSI interrupts & root devices
+    // Step 6: Verify display installation FIRST, then safely run destructive legacy/clean purge + configure NGXCore, NVCPL policies, MSI interrupts
     on_progress(52, tr("[6/10] Проверка установки, DLSS / NGXCore и прерываний...", "[6/10] Verifying install, DLSS / NGXCore & interrupts..."));
     if let Err(e) = post_install::confirm_display_install(
         ops,
@@ -403,6 +413,43 @@ where
         return Err(e);
     }
     on_crt("VERIFY:nvinfo+devnode[OK]");
+
+    // Now that the display driver is confirmed healthy, perform deferred cache/legacy/clean cleanup safely
+    if opts.clean_install {
+        cleanup::cleanup_legacy_and_caches(ops, true);
+        on_crt("CACHE.PURGE:NV+GL+DRS");
+        if cleanup::purge_old_nvidia_oems(ops, &windows_inf_dir, &pnputil, &keep_staged_infs, false, &mut on_crt) {
+            reboot_required = true;
+        }
+        cleanup::cleanup_existing_driver_after_stage(ops, meta, &mut on_crt);
+        let _ = ops.remove_phantom_nvidia_devices();
+    } else {
+        cleanup::cleanup_legacy_and_caches(ops, false);
+        on_crt("CACHE.PURGE:NV+GL+DRS");
+        let _ = cleanup::cleanup_conflicting_official_arp(ops, meta);
+        on_crt("ARP.CLEAN:CONFLICTS");
+    }
+
+    if opts.install_nvcpl {
+        let _ = nvcpl::apply_nvcpl_policy_flags_with_ops(ops, &meta.nvcpl_reg_startup_flags);
+        txn.undo_ops.push(UndoOp::DeleteRegValue(
+            r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\NVTweak".to_string(),
+            "EnableNvcplUIOnDCH".to_string(),
+            RegView::Native64,
+        ));
+        txn.undo_ops.push(UndoOp::DeleteRegValue(
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak".to_string(),
+            "EnableNvcplUIOnDCH".to_string(),
+            RegView::Native64,
+        ));
+        for flag in &meta.nvcpl_reg_startup_flags {
+            txn.undo_ops.push(UndoOp::DeleteRegTree(
+                format!(r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\{flag}"),
+                RegView::Native64,
+            ));
+        }
+        on_crt("REG:NVTweak.DCH_UI=1");
+    }
 
     ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
     on_crt("REG.DEL:NGXCore");
@@ -424,31 +471,42 @@ where
     on_crt(&format!("DEV.PRUNE:ROOT={removed_root}"));
 
     // Optional USB Type-C Policy Controller for Turing RTX 20xx VirtualLink GPUs
-    let ppc_inf_name = if meta.ppc_inf.is_empty() { "nvppc.inf" } else { meta.ppc_inf.as_str() };
-    let ppc_inf = pkg_root.join("PPC").join(ppc_inf_name);
-    if sys.has_ppc_hw && ops.path_is_file(&ppc_inf) {
-        on_crt(&format!("PPC.PNP:{ppc_inf_name}"));
-        let before_ppc = ops.snapshot_oem_infs(&windows_inf_dir);
-        let ppc_str = ppc_inf.to_string_lossy().into_owned();
-        match ops.run_hidden_timeout(&pnputil, &["/add-driver", &ppc_str, "/install"], 60_000) {
-            Ok((0 | 259, _, false)) => {
-                for oem in ops.snapshot_oem_infs(&windows_inf_dir).difference(&before_ppc) {
-                    if !txn.new_oems.contains(oem) { txn.new_oems.push(oem.clone()); }
-                }
-                installed.push("NVIDIA USB-C PPC (VirtualLink)".to_string());
-                on_crt("PPC.OK");
+    if sys.has_ppc_hw {
+        let mut ppc_installed_any = false;
+        let mut ppc_reboot = false;
+        for ppc_inf_name in &meta.ppc_infs {
+            let ppc_inf = pkg_root.join("PPC").join(ppc_inf_name);
+            if !ops.path_is_file(&ppc_inf) {
+                continue;
             }
-            Ok((3010, _, false)) => {
-                for oem in ops.snapshot_oem_infs(&windows_inf_dir).difference(&before_ppc) {
-                    if !txn.new_oems.contains(oem) { txn.new_oems.push(oem.clone()); }
+            on_crt(&format!("PPC.PNP:{ppc_inf_name}"));
+            let before_ppc = ops.snapshot_oem_infs(&windows_inf_dir);
+            let ppc_str = ppc_inf.to_string_lossy().into_owned();
+            match ops.run_hidden_timeout(&pnputil, &["/add-driver", &ppc_str, "/install"], 60_000) {
+                Ok((0 | 259, _, false)) => {
+                    for oem in ops.snapshot_oem_infs(&windows_inf_dir).difference(&before_ppc) {
+                        if !txn.new_oems.contains(oem) { txn.new_oems.push(oem.clone()); }
+                    }
+                    ppc_installed_any = true;
+                    on_crt("PPC.OK");
                 }
-                reboot_required = true;
-                installed.push("NVIDIA USB-C PPC (VirtualLink)".to_string());
-                on_crt("PPC.OK[REBOOT]");
+                Ok((3010, _, false)) => {
+                    for oem in ops.snapshot_oem_infs(&windows_inf_dir).difference(&before_ppc) {
+                        if !txn.new_oems.contains(oem) { txn.new_oems.push(oem.clone()); }
+                    }
+                    reboot_required = true;
+                    ppc_reboot = true;
+                    ppc_installed_any = true;
+                    on_crt("PPC.OK[REBOOT]");
+                }
+                Ok((_, _, true)) => warnings.push(format!("{ppc_inf_name}: {}", tr("pnputil превысил таймаут 60с", "pnputil exceeded 60s timeout"))),
+                Ok((rc, out, false)) => warnings.push(format!("PPC {ppc_inf_name} rc={rc}: {}", out.trim())),
+                Err(e) => warnings.push(format!("PPC {ppc_inf_name}: {e}")),
             }
-            Ok((_, _, true)) => warnings.push(format!("{ppc_inf_name}: {}", tr("pnputil превысил таймаут 60с", "pnputil exceeded 60s timeout"))),
-            Ok((rc, out, false)) => warnings.push(format!("PPC {ppc_inf_name} rc={rc}: {}", out.trim())),
-            Err(e) => warnings.push(format!("PPC {ppc_inf_name}: {e}")),
+        }
+        if ppc_installed_any {
+            let _ = ppc_reboot;
+            installed.push("NVIDIA USB-C PPC (VirtualLink)".to_string());
         }
     }
 
@@ -511,12 +569,12 @@ where
         let phx_cnt = match physx_manifest::install_with_ops(ops, pkg_root) {
             Ok(c) => c,
             Err(e) => {
-                physx_manifest::uninstall_with_ops(ops);
+                physx_manifest::uninstall_with_manifest_hint(ops, Some(pkg_root));
                 txn.rollback(ops, &pnputil);
                 return Err(e);
             }
         };
-        txn.undo_ops.push(UndoOp::UninstallPhysx);
+        txn.undo_ops.push(UndoOp::UninstallPhysx(Some(pkg_root.to_path_buf())));
         on_crt(&format!("PHX.STAGE:{phx_cnt}_FILES"));
         installed.push(format!("NVIDIA PhysX {}", meta.physx_version));
         on_crt(&format!("PHX.REG:x86+x64+PATH[{}]", meta.physx_version));

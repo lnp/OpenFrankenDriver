@@ -355,9 +355,9 @@ pub fn read_windows_diag_info() -> (String, String, Option<u32>) {
     (format!("{build}.{ubr}"), disp, sb)
 }
 
-/// Returns `true` if at least one present PCI VEN_10DE Display GPU has an active NVIDIA driver
+/// Returns `(has_active, formatted_nvidia_version)` for present PCI VEN_10DE Display GPUs
 /// (device Class == "Display", has a bound `driver_key`, not Problem 28/52, and not Microsoft Basic Display Adapter).
-pub fn has_active_nvidia_display_driver() -> bool {
+pub fn active_nvidia_display_state() -> (bool, Option<String>) {
     for dev in enum_pci_nvidia_devices(true) {
         if !dev.is_display_gpu {
             continue;
@@ -382,10 +382,20 @@ pub fn has_active_nvidia_display_driver() -> bool {
             continue;
         }
         if inf_path.starts_with("oem") || prov.contains("nvidia") {
-            return true;
+            let ver = reg_read_string(&drv_reg, "DriverVersion", RegView::Native64)
+                .map(|raw| crate::gpu::format_nvidia_version(&raw));
+            return (true, ver);
         }
     }
-    false
+    (false, None)
+}
+
+pub fn has_active_nvidia_display_driver() -> bool {
+    active_nvidia_display_state().0
+}
+
+pub fn active_nvidia_display_version() -> Option<String> {
+    active_nvidia_display_state().1
 }
 
 /// Query CM_Get_DevNode_Status for present PCI Display VEN_10DE GPUs (excluding Audio/USB-C functions).

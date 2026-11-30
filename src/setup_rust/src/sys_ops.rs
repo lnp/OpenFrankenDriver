@@ -46,13 +46,21 @@ pub trait SystemOps {
 
     fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)>;
     fn has_active_nvidia_display_driver(&self) -> bool;
+    fn active_nvidia_display_version(&self) -> Option<String>;
     fn check_and_fix_msi_interrupt_mode(&self) -> bool;
     fn remove_phantom_nvidia_devices(&self) -> usize;
     fn remove_dangling_root_devices(&self, prefixes: &[&str]) -> usize;
     fn resolve_driver_store_location(&self, inf_path: &str) -> Option<PathBuf>;
     fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]);
 
-    fn select_display_inf(&self, display_dir: &Path, hwids: &[String], mutant_hwids: &[String]) -> PathBuf;
+    fn select_display_inf(
+        &self,
+        display_dir: &Path,
+        hwids: &[String],
+        mutant_hwids: &[String],
+        primary_inf: &str,
+        catalog_file: &str,
+    ) -> PathBuf;
     fn snapshot_oem_infs(&self, windows_inf_dir: &Path) -> BTreeSet<String>;
     fn find_nvidia_oem_infs(&self, windows_inf_dir: &Path) -> Vec<String>;
     fn find_nvidia_display_oem_infs(&self, windows_inf_dir: &Path) -> Vec<String>;
@@ -164,6 +172,9 @@ impl SystemOps for LiveWin32Ops {
     fn has_active_nvidia_display_driver(&self) -> bool {
         win32::has_active_nvidia_display_driver()
     }
+    fn active_nvidia_display_version(&self) -> Option<String> {
+        win32::active_nvidia_display_version()
+    }
     fn check_and_fix_msi_interrupt_mode(&self) -> bool {
         win32::check_and_fix_msi_interrupt_mode()
     }
@@ -180,8 +191,15 @@ impl SystemOps for LiveWin32Ops {
         win32::uninstall_msi_by_upgrade_codes(codes);
     }
 
-    fn select_display_inf(&self, display_dir: &Path, hwids: &[String], mutant_hwids: &[String]) -> PathBuf {
-        gpu::select_display_inf(display_dir, hwids, mutant_hwids)
+    fn select_display_inf(
+        &self,
+        display_dir: &Path,
+        hwids: &[String],
+        mutant_hwids: &[String],
+        primary_inf: &str,
+        catalog_file: &str,
+    ) -> PathBuf {
+        gpu::select_display_inf_with_contracts(display_dir, hwids, mutant_hwids, primary_inf, catalog_file)
     }
     fn snapshot_oem_infs(&self, windows_inf_dir: &Path) -> BTreeSet<String> {
         gpu::snapshot_oem_infs(windows_inf_dir)
@@ -325,6 +343,7 @@ pub struct VirtualOps {
     pub removed_read_through: RefCell<BTreeSet<String>>,
     pub devnodes: RefCell<Vec<(String, u32, u32)>>,
     pub active_nv_display: Cell<bool>,
+    pub active_nv_version: RefCell<Option<String>>,
     pub oem_infs: RefCell<BTreeSet<String>>,
     pub nv_oem_infs: RefCell<Vec<String>>,
     pub nv_display_oems: RefCell<Vec<String>>,
@@ -370,6 +389,7 @@ impl VirtualOps {
             removed_read_through: RefCell::new(BTreeSet::new()),
             devnodes: RefCell::new(vec![(r"PCI\VEN_10DE&DEV_249D\1".to_string(), 0x0180_200A, 0)]),
             active_nv_display: Cell::new(true),
+            active_nv_version: RefCell::new(None),
             oem_infs: RefCell::new(BTreeSet::new()),
             nv_oem_infs: RefCell::new(Vec::new()),
             nv_display_oems: RefCell::new(Vec::new()),
@@ -433,7 +453,14 @@ impl VirtualOps {
             if np.is_empty() || np.ends_with(':') {
                 break;
             }
-            self.removed_read_through.borrow_mut().remove(&np);
+            if self.removed_read_through.borrow_mut().remove(&np) && self.is_under_read_through(d) {
+                if let Ok(rd) = fs::read_dir(d) {
+                    let mut rem = self.removed_read_through.borrow_mut();
+                    for ent in rd.flatten() {
+                        rem.insert(norm_path(&ent.path()));
+                    }
+                }
+            }
             self.dirs.borrow_mut().insert(np);
             cur = d.parent();
         }
@@ -564,6 +591,15 @@ impl SystemOps for VirtualOps {
                 }
             }
         }
+        for (k, v) in self.ensured_keys.borrow().iter() {
+            if *v == vw && k.starts_with(&prefix) {
+                if let Some(sub) = k[prefix.len()..].split('\\').next() {
+                    if !sub.is_empty() {
+                        out.insert(sub.to_string());
+                    }
+                }
+            }
+        }
         out.into_iter().collect()
     }
     fn broadcast_env_change(&self) {
@@ -604,6 +640,9 @@ impl SystemOps for VirtualOps {
     fn has_active_nvidia_display_driver(&self) -> bool {
         self.active_nv_display.get()
     }
+    fn active_nvidia_display_version(&self) -> Option<String> {
+        self.active_nv_version.borrow().clone()
+    }
     fn check_and_fix_msi_interrupt_mode(&self) -> bool {
         self.trace.borrow_mut().push("MSI_CHECK_FIX".to_string());
         self.msi_interrupt_reboot.get()
@@ -623,11 +662,19 @@ impl SystemOps for VirtualOps {
         self.trace.borrow_mut().push(format!("UNINSTALL_MSI {:?}", codes));
     }
 
-    fn select_display_inf(&self, display_dir: &Path, hwids: &[String], mutant_hwids: &[String]) -> PathBuf {
+    fn select_display_inf(
+        &self,
+        display_dir: &Path,
+        hwids: &[String],
+        mutant_hwids: &[String],
+        primary_inf: &str,
+        catalog_file: &str,
+    ) -> PathBuf {
+        let fallback_name = if primary_inf.trim().is_empty() { "nv_dispi.inf" } else { primary_inf.trim() };
         if self.is_under_read_through(display_dir) {
-            gpu::select_display_inf(display_dir, hwids, mutant_hwids)
+            gpu::select_display_inf_with_contracts(display_dir, hwids, mutant_hwids, fallback_name, catalog_file)
         } else {
-            display_dir.join("nv_dispi.inf")
+            display_dir.join(fallback_name)
         }
     }
     fn snapshot_oem_infs(&self, _windows_inf_dir: &Path) -> BTreeSet<String> {
@@ -681,6 +728,9 @@ impl SystemOps for VirtualOps {
         if self.files.borrow().contains_key(&np) {
             return true;
         }
+        if self.dirs.borrow().contains(&np) {
+            return false;
+        }
         if self.removed_read_through.borrow().iter().any(|r| np == *r || np.starts_with(&format!("{r}\\"))) {
             return false;
         }
@@ -690,6 +740,9 @@ impl SystemOps for VirtualOps {
         let np = norm_path(p);
         if self.dirs.borrow().contains(&np) {
             return true;
+        }
+        if self.files.borrow().contains_key(&np) {
+            return false;
         }
         if self.removed_read_through.borrow().iter().any(|r| np == *r || np.starts_with(&format!("{r}\\"))) {
             return false;
@@ -735,10 +788,7 @@ impl SystemOps for VirtualOps {
     fn remove_dir(&self, p: &Path) -> Result<(), String> {
         self.trace.borrow_mut().push(format!("RMDIR {}", p.display()));
         let np = norm_path(p);
-        let pref = format!("{np}\\");
-        let has_children = self.files.borrow().keys().any(|k| k.starts_with(&pref))
-            || self.dirs.borrow().iter().any(|d| d.starts_with(&pref));
-        if has_children {
+        if !self.list_dir_paths(p).is_empty() {
             return Err(format!("Directory not empty: {}", p.display()));
         }
         self.dirs.borrow_mut().remove(&np);
@@ -761,29 +811,38 @@ impl SystemOps for VirtualOps {
     fn list_dir_paths(&self, p: &Path) -> Vec<PathBuf> {
         let np = norm_path(p);
         let pref = format!("{np}\\");
-        let mut out = BTreeSet::new();
+        let mut out: BTreeMap<String, PathBuf> = BTreeMap::new();
         for k in self.files.borrow().keys() {
             if let Some(rest) = k.strip_prefix(&pref) {
                 if let Some(name) = rest.split('\\').next() {
-                    out.insert(p.join(name));
+                    let cand = p.join(name);
+                    out.entry(norm_path(&cand)).or_insert(cand);
                 }
             }
         }
         for d in self.dirs.borrow().iter() {
             if let Some(rest) = d.strip_prefix(&pref) {
                 if let Some(name) = rest.split('\\').next() {
-                    out.insert(p.join(name));
+                    let cand = p.join(name);
+                    out.entry(norm_path(&cand)).or_insert(cand);
                 }
             }
         }
         if self.is_under_read_through(p) {
-            if let Ok(rd) = fs::read_dir(p) {
-                for ent in rd.flatten() {
-                    out.insert(ent.path());
+            let removed = self.removed_read_through.borrow();
+            if !removed.iter().any(|r| np == *r || np.starts_with(&format!("{r}\\"))) {
+                if let Ok(rd) = fs::read_dir(p) {
+                    for ent in rd.flatten() {
+                        let ep = ent.path();
+                        let enp = norm_path(&ep);
+                        if !removed.iter().any(|r| enp == *r || enp.starts_with(&format!("{r}\\"))) {
+                            out.entry(enp).or_insert(ep);
+                        }
+                    }
                 }
             }
         }
-        out.into_iter().collect()
+        out.into_values().collect()
     }
     fn dir_entries_mtime(&self, p: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
         self.list_dir_paths(p)
@@ -814,5 +873,45 @@ impl SystemOps for VirtualOps {
     }
     fn pid(&self) -> u32 {
         9999
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_ops_enum_subkeys_includes_ensured_and_list_dir_respects_removals() {
+        let td = std::env::temp_dir().join(format!("ofd_vops_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(td.join("sub")).unwrap();
+        fs::write(td.join("keep.txt"), b"1").unwrap();
+        fs::write(td.join("drop.txt"), b"2").unwrap();
+
+        let ops = VirtualOps::for_dry_run(&td, &PackageMeta::default());
+        ops.reg_ensure_key(r"HKLM\SOFTWARE\TestRoot\OnlyEnsured", RegView::Native64).unwrap();
+        ops.reg_set_dword(r"HKLM\SOFTWARE\TestRoot\WithVal", "X", 1, RegView::Native64).unwrap();
+        let subkeys = ops.reg_enum_subkeys(r"HKLM\SOFTWARE\TestRoot", RegView::Native64);
+        assert_eq!(subkeys, vec!["onlyensured".to_string(), "withval".to_string()]);
+
+        ops.remove_file(&td.join("drop.txt")).unwrap();
+        // Seed a mixed-case duplicate read-through file & ensure zero duplicate entries
+        ops.seed_file(&td.join("Keep.txt"), b"1");
+        let names: Vec<String> = ops
+            .list_dir_paths(&td)
+            .into_iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(names.iter().filter(|n| n.eq_ignore_ascii_case("keep.txt")).count(), 1);
+        assert!(!names.contains(&"drop.txt".to_string()));
+
+        // Deleting a real subdir then recreating it must NOT resurrect deleted on-disk children
+        fs::write(td.join("sub").join("old_file.dll"), b"OLD").unwrap();
+        ops.remove_dir_all(&td.join("sub")).unwrap();
+        assert!(!ops.path_is_file(&td.join("sub").join("old_file.dll")));
+        ops.create_dir_all(&td.join("sub")).unwrap();
+        assert!(!ops.path_is_file(&td.join("sub").join("old_file.dll")));
+
+        let _ = fs::remove_dir_all(&td);
     }
 }

@@ -149,6 +149,13 @@ pub(super) fn confirm_display_install(
                 tr("Проверьте Hardware ID вашей видеокарты или очистите систему через DDU в Безопасном режиме. Установка откачена.", "Verify your GPU Hardware ID or run DDU in Safe Mode. Setup rolled back.")
             ));
         }
+        if prob != 0 {
+            return Err(format!(
+                "{} ({inst}, Code {prob}, Status=0x{st:08X}). {}",
+                tr("Видеокарта вернула ошибку устройства сразу после установки драйвера", "GPU device reported an error immediately after driver install"),
+                tr("Установка откачена для сохранения работоспособности системы.", "Setup rolled back to preserve system stability.")
+            ));
+        }
     }
     Ok(())
 }

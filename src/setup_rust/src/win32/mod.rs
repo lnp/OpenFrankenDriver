@@ -21,16 +21,19 @@ pub use ofd_core::win_types::{from_wide, to_wide};
 use ffi::*;
 
 pub use devnode::{
-    check_and_fix_msi_interrupt_mode, check_nvidia_gpu_devnode_status, enum_pci_nvidia_devices,
-    has_active_nvidia_display_driver, read_windows_diag_info, remove_dangling_root_devices,
-    remove_phantom_nvidia_devices, resolve_driver_store_location, uninstall_msi_by_upgrade_codes,
+    active_nvidia_display_version, check_and_fix_msi_interrupt_mode,
+    check_nvidia_gpu_devnode_status, enum_pci_nvidia_devices, has_active_nvidia_display_driver,
+    read_windows_diag_info, remove_dangling_root_devices, remove_phantom_nvidia_devices,
+    resolve_driver_store_location, uninstall_msi_by_upgrade_codes,
 };
 pub use ffi::{
     CSIDL_APPDATA, CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_COMMON_PROGRAMS,
     CSIDL_DESKTOPDIRECTORY, CSIDL_LOCAL_APPDATA, CSIDL_PROGRAMS, GUID, HANDLE, HWND, RegView,
 };
+#[cfg(test)]
+pub use process::run_hidden_timeout;
 pub use process::{
-    run_hidden_timeout, run_hidden_timeout_with_ticks, schedule_dir_delete_on_reboot,
+    is_service_running, run_hidden_timeout_with_ticks, schedule_dir_delete_on_reboot,
     schedule_dir_self_cleanup, start_service, stop_service, terminate_processes_by_name,
 };
 pub use registry::{

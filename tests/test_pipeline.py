@@ -18,10 +18,18 @@ if SCRIPTS_DIR not in sys.path:
 
 import beta_builder
 import build
+import diff_driver
 import inf_utils
 import inject
+import nvcpl_pkg
+import pack_showcase_v12
+import prune
 import release
+import rust_build
+import signing
+import smoke_check
 import sync_release_docs
+import vhd_verify
 
 
 class TestInfUtils(unittest.TestCase):
@@ -443,8 +451,8 @@ class TestSyncReleaseDocs(unittest.TestCase):
             self.assertEqual(ssot["version"], "625.10")
             self.assertEqual(ssot["gpu_count"], 10)
             self.assertEqual(ssot["size_mib"], 850)
-            self.assertEqual(len(changed), 8)
-            self.assertIn(os.path.join("data", "build_profile.json"), changed)
+            self.assertEqual(len(changed), 7)
+            self.assertNotIn(os.path.join("data", "build_profile.json"), changed)
 
             with open(os.path.join(td, "docs", "SUPPORTED_DEVICES.md"), encoding="utf-8") as f:
                 sup = f.read()
@@ -757,6 +765,223 @@ class TestStage2ReleaseAndGuards(unittest.TestCase):
             with open(os.path.join(fake_unpack, "Showcase", "package_meta.json"), "r", encoding="utf-8") as f:
                 pm = json.load(f)
             self.assertGreaterEqual(pm["component_sizes_mb"]["nvpi"], 3)
+
+    def test_stage1_build_contracts_and_6digit_os_sections(self):
+        self.assertEqual(inject._os_build_from_section("nvidia_devices.ntamd64.10.0...26100.1"), 26100)
+        self.assertEqual(inject._os_build_from_section("nvidia_devices.ntamd64.10.0...28000"), 28000)
+
+        with tempfile.TemporaryDirectory() as td:
+            disp = os.path.join(td, "Display.Driver")
+            physx = os.path.join(td, "PhysX")
+            os.makedirs(disp, exist_ok=True)
+            os.makedirs(physx, exist_ok=True)
+            with open(os.path.join(disp, "DisplayDriver.nvi"), "w", encoding="utf-8") as f:
+                f.write('<nvi version="640.00"></nvi>')
+            with open(os.path.join(disp, "nv_dispi.inf"), "w", encoding="utf-8") as f:
+                f.write(
+                    "[Version]\r\nCatalogFile = nv_future.cat\r\n"
+                    "[DestinationDirs]\r\nnv_sys32_copy = 11\r\n"
+                    "[nv_sys32_copy]\r\nnv_new_runtime.dll\r\nnvfuture.pb\r\n"
+                )
+            with open(os.path.join(physx, "PhysX.nvi"), "w", encoding="utf-8") as f:
+                f.write(
+                    '<nvi><strings><string name="version" value="10.0.1"/></strings>'
+                    '<phases><standard phase="copyFiles">'
+                    '<copyFile source="f\\PhysX64.dll" target="${{InstallLocation}}\\Bin64\\PhysX64.dll"/>'
+                    '</standard></phases></nvi>'
+                )
+            prof = beta_builder.load_build_profile(REPO_ROOT)
+            meta = beta_builder.extract_package_versions(td, "640.00.exe", prof)
+            self.assertEqual(meta["display_inf"], "nv_dispi.inf")
+            self.assertEqual(meta["catalog_file"], "nv_future.cat")
+            self.assertEqual(meta["display_verify_files"], ["nv_new_runtime.dll", "nvfuture.pb"])
+
+            beta_builder.generate_physx_manifest(td, prof)
+            with open(os.path.join(physx, "physx_manifest.json"), encoding="utf-8") as mf:
+                pm = json.load(mf)
+            self.assertEqual(pm["confirm_files"], ["Bin64\\PhysX64.dll"])
+
+    def test_stage2_split_modules_engine_cache_and_v12_pack(self):
+        # 1. 2-char extensions (.pb/.so) produce both .pb_ and .p_ compressed variants
+        pb_vars = prune.compressed_variants("nvinfo.pb")
+        self.assertIn("nvinfo.pb_", pb_vars)
+        self.assertIn("nvinfo.p_", pb_vars)
+        self.assertEqual(prune.compressed_variants("nvapi64.dll"), {"nvapi64.dl_", "nvapi64.dll_"})
+
+        # 2. Honest offline signing skips TSA /tr servers
+        with mock.patch("signing.subprocess.run") as run_mock:
+            run_mock.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+            signing.sign_with_timestamp("signtool.exe", "cert.pfx", "1234", "target.exe", offline=True)
+            cmd = run_mock.call_args[0][0]
+            self.assertNotIn("/tr", cmd)
+            self.assertIn("/fd", cmd)
+
+        # 3. Rust engine content-hash caching & prebuilt override reuse without calling cargo
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = os.path.join(td, "cache")
+            h = rust_build.compute_engine_source_hash(REPO_ROOT)
+            self.assertEqual(len(h), 16)
+            cached_bin = os.path.join(cache_dir, "engine", h, "setup.exe")
+            os.makedirs(os.path.dirname(cached_bin), exist_ok=True)
+            with open(cached_bin, "wb") as f:
+                f.write(b"MZ_CACHED_SETUP")
+            with mock.patch("rust_build.subprocess.run") as run_mock:
+                picked = rust_build.resolve_rust_binary(
+                    REPO_ROOT, "open_franken_setup", "setup.exe", "setup_rust", cache_dir=cache_dir
+                )
+                run_mock.assert_not_called()
+            self.assertEqual(picked, cached_bin)
+
+            prebuilt_dir = os.path.join(td, "prebuilt")
+            os.makedirs(prebuilt_dir, exist_ok=True)
+            pb_exe = os.path.join(prebuilt_dir, "sfx_stub.exe")
+            with open(pb_exe, "wb") as f:
+                f.write(b"MZ_PREBUILT")
+            picked_pb = rust_build.resolve_rust_binary(
+                REPO_ROOT, "open_franken_sfx", "sfx_stub.exe", "sfx_rust", prebuilt_engine_dir=prebuilt_dir
+            )
+            self.assertEqual(picked_pb, pb_exe)
+
+        # 4. V12+ RLE pack exists & encodes empty/non-empty runs cleanly
+        v12_path = os.path.join(REPO_ROOT, "data", "showcase_v12.bin")
+        self.assertTrue(os.path.isfile(v12_path))
+        raw = bytearray([0] * 12 + [120, 80, 40, 200, 10, 0x3F])
+        rle = pack_showcase_v12.encode_cells_rle(bytes(raw), 3, 1)
+        self.assertEqual(rle[0], 1)  # 2 empty cells -> tag 1
+        self.assertEqual(rle[1], 128)  # 1 literal cell -> tag 128
+
+    def test_stage3_vhd_verify_and_cli_helpers(self):
+        # 1. Guest batch generator produces unattended --silent --dry-run / --live scripts
+        dry_cmd = vhd_verify.build_guest_verify_cmd("OFD.exe", mode="dry-run")
+        self.assertIn("--silent --lang=en --dry-run", dry_cmd)
+        self.assertIn("vhd_verify_report.txt", dry_cmd)
+
+        live_cmd = vhd_verify.build_guest_verify_cmd("OFD.exe", mode="live", uninstall_after=True)
+        self.assertIn("--silent --lang=en --clean", live_cmd)
+        self.assertIn("enabledelayedexpansion", live_cmd)
+        self.assertIn("UNINSTALL_EXIT=!URC!", live_cmd)
+
+        # 2. Structural SFX overlay parser ignores fake .rdata markers before pe_end and checks overlay after pe_end
+        with tempfile.TemporaryDirectory() as td:
+            fake_sfx = os.path.join(td, "fake_sfx.exe")
+            pe_hdr = bytearray(0x200)
+            pe_hdr[0:2] = b"MZ"
+            struct.pack_into("<I", pe_hdr, 0x3C, 0x80)
+            pe_hdr[0x80:0x84] = b"PE\x00\x00"
+            struct.pack_into("<H", pe_hdr, 0x80 + 6, 1)  # 1 section
+            struct.pack_into("<H", pe_hdr, 0x80 + 20, 0xF0)  # opt size
+            sec_off = 0x80 + 24 + 0xF0
+            # .rdata at file offset 0x200, size 0x100 => pe_end = 0x300
+            struct.pack_into("<8sIIII", pe_hdr, sec_off, b".rdata\x00\x00", 0x100, 0x1000, 0x100, 0x200)
+            rdata = bytearray(0x100)
+            fake_in_rdata = b";!@OFD@!1 fake in rdata ;!@OFD_END@!"
+            rdata[: len(fake_in_rdata)] = fake_in_rdata
+            real_overlay = b";!@OFD@!1\r\nversion=640.00\r\ninstall_dir=%SystemDrive%\\OFD\r\n;!@OFD_END@!\r\n7z\xbc\xaf'\x1cDUMMY"
+            with open(fake_sfx, "wb") as f:
+                f.write(pe_hdr + rdata + real_overlay)
+            info = vhd_verify.verify_sfx_overlay_structure(fake_sfx)
+            self.assertEqual(info["pe_end"], 0x300)
+            self.assertIn("version=640.00", info["meta"])
+            self.assertNotIn("fake in rdata", info["meta"])
+            self.assertGreater(info["archive_offset"], 0x300)
+
+        # 3. Admin guard + mocked diskpart rollback recreates delta cleanly
+        with mock.patch("vhd_verify.is_admin", return_value=False):
+            with self.assertRaises(PermissionError):
+                vhd_verify.rollback_vhd("win11")
+        with tempfile.TemporaryDirectory() as td:
+            clean = os.path.join(td, "Clean.vhd")
+            delta = os.path.join(td, "Delta.vhd")
+            with open(clean, "wb") as f:
+                f.write(b"VHD_PARENT")
+            with open(delta, "wb") as f:
+                f.write(b"OLD_DELTA")
+            with mock.patch("vhd_verify.is_admin", return_value=True), mock.patch("vhd_verify._run_diskpart") as dp:
+                res = vhd_verify.rollback_vhd("win11", vhd=delta, clean_vhd=clean)
+                self.assertEqual(res, delta)
+                self.assertFalse(os.path.exists(delta))
+                self.assertIn(f'create vdisk file="{delta}" parent="{clean}"', dp.call_args[0][0])
+
+    def test_stage3_5_diff_driver_infverif_nvcpl_delay_and_locale_priority(self):
+        # 1. Locale priority in _collect_zip_members: root > en-US > nested other locale
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("de-DE/nvcpluir.dll", b"DE")
+            zf.writestr("en-US/nvcpluir.dll", b"EN")
+            zf.writestr("es-ES/nvcplui.exe", b"ES")
+            zf.writestr("nvcplui.exe", b"ROOT")
+        buf.seek(0)
+        with zipfile.ZipFile(buf, "r") as zf:
+            fmap = nvcpl_pkg._collect_zip_members(zf)
+        self.assertEqual(fmap["nvcplui.exe"], b"ROOT")
+        self.assertEqual(fmap["nvcpluir.dll"], b"EN")
+
+        # 2. PE DELAY_IMPORT parser extracts delayed DLL import alongside standard imports
+        pe_buf = bytearray(0x600)
+        pe_buf[0:2] = b"MZ"
+        struct.pack_into("<I", pe_buf, 0x3C, 0x80)
+        pe_buf[0x80:0x84] = b"PE\x00\x00"
+        struct.pack_into("<H", pe_buf, 0x80 + 6, 1)  # 1 section
+        struct.pack_into("<H", pe_buf, 0x80 + 20, 0xF0)  # opt header size (PE32+ = 240)
+        opt = 0x80 + 24
+        struct.pack_into("<H", pe_buf, opt, 0x20B)  # PE32+
+        struct.pack_into("<Q", pe_buf, opt + 24, 0x140000000)
+        struct.pack_into("<I", pe_buf, opt + 108, 16)
+        struct.pack_into("<II", pe_buf, opt + 112 + 13 * 8, 0x1000, 64)  # DELAY_IMPORT @ RVA 0x1000
+        sec = opt + 0xF0
+        struct.pack_into("<8sIIII", pe_buf, sec, b".rdata\x00\x00", 0x400, 0x1000, 0x400, 0x200)
+        # Write 1 ImgDelayDescr (rvaBased=1, dllNameRVA=0x1040) at file offset 0x200
+        struct.pack_into("<8I", pe_buf, 0x200, 1, 0x1040, 0, 0, 0, 0, 0, 0)
+        pe_buf[0x240:0x240 + 13] = b"CustomDly.dll"
+        self.assertIn("customdly.dll", nvcpl_pkg.read_pe_imports(bytes(pe_buf)))
+
+        # 3. Smoke check detects dangling AddReg / RegisterDlls / AddService references
+        with tempfile.TemporaryDirectory() as td:
+            inf_p = os.path.join(td, "bad.inf")
+            with open(inf_p, "w", encoding="utf-8") as f:
+                f.write("[Version]\nSignature=$WINDOWS NT$\n[Sec]\nAddReg=MissingRegSec\n")
+            with self.assertRaises(RuntimeError) as ctx:
+                smoke_check._verify_inf_source_files_exist(td, inf_p)
+            self.assertIn("AddReg=missingregsec", str(ctx.exception))
+
+            inf_svc = os.path.join(td, "bad_svc.inf")
+            with open(inf_svc, "w", encoding="utf-8") as f:
+                f.write("[Version]\nSignature=$WINDOWS NT$\n[Sec.Services]\nAddService=nvsvc,2,MissingSvcSec\n")
+            with self.assertRaises(RuntimeError) as ctx2:
+                smoke_check._verify_inf_source_files_exist(td, inf_svc)
+            self.assertIn("AddService -> [missingsvcsec]", str(ctx2.exception))
+
+            with open(os.path.join(td, "good.inf"), "w", encoding="utf-8") as f:
+                f.write("[Version]\nSignature=$WINDOWS NT$\n")
+            with mock.patch("smoke_check.subprocess.run") as rmock:
+                rmock.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+                checked = smoke_check.run_infverif_check(td, "C:\\WDK\\infverif.exe")
+                self.assertEqual(checked, 3)
+
+        # 4. diff_driver structural snapshot & fail-closed breaking diff
+        with tempfile.TemporaryDirectory() as td:
+            disp = os.path.join(td, "Display.Driver")
+            physx = os.path.join(td, "PhysX")
+            os.makedirs(disp, exist_ok=True)
+            os.makedirs(physx, exist_ok=True)
+            with open(os.path.join(disp, "DisplayDriver.nvi"), "w", encoding="utf-8") as f:
+                f.write('<nvi><strings><string name="version" value="621.40"/></strings><phases><custom phase="install"/></phases></nvi>')
+            with open(os.path.join(disp, "nv_dispi.inf"), "w", encoding="utf-8") as f:
+                f.write("[Manufacturer]\n%NVIDIA% = NVIDIA_Devices,NTamd64.10.0...17134\n[DestinationDirs]\nDefaultDestDir=11\n")
+            with open(os.path.join(physx, "PhysX.nvi"), "w", encoding="utf-8") as f:
+                f.write('<nvi><phases><standard phase="copyFiles"><copyFile source="a\\b.dll" target="${{InstallLocation}}\\b.dll"/></standard></phases></nvi>')
+
+            prof = beta_builder.load_build_profile(REPO_ROOT)
+            snap1 = diff_driver.capture_driver_snapshot(td, prof)
+            self.assertEqual(snap1["driver_version"], "621.40")
+            self.assertEqual(snap1["physx"]["confirm_targets"], ["b.dll"])
+            self.assertEqual(diff_driver.diff_driver_snapshots(snap1, snap1)["breaking"], [])
+
+            with open(os.path.join(disp, "DisplayDriver.nvi"), "w", encoding="utf-8") as f:
+                f.write('<nvi><strings><string name="version" value="640.00"/></strings><phases><custom phase="install"/><custom phase="newTelemetrySpy"/></phases></nvi>')
+            snap2 = diff_driver.capture_driver_snapshot(td, prof)
+            rep = diff_driver.diff_driver_snapshots(snap1, snap2)
+            self.assertTrue(any("newTelemetrySpy" in b for b in rep["breaking"]))
 
 
 if __name__ == "__main__":

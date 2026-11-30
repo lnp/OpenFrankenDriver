@@ -7,6 +7,7 @@ mod gdi;
 mod mascot_physics;
 mod mascot_render;
 mod screens;
+mod showcase_v12;
 mod sidebar;
 mod state;
 #[cfg(test)]
@@ -15,6 +16,7 @@ mod win_ffi;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ofd_core::gdi_shared::clamp_dpi_for_canvas;
@@ -54,12 +56,6 @@ pub fn run_gui(
             return 1;
         }
 
-        let mut slide_imgs = Vec::with_capacity(slides.len());
-        for s in &slides {
-            let p = pkg_root.join("Showcase").join(&s.slide_file);
-            slide_imgs.push(load_image_from_disk_no_lock(&p));
-        }
-
         let worker = Arc::new(Mutex::new(WorkerProgress {
             percent: 0,
             status: String::new(),
@@ -82,9 +78,27 @@ pub fn run_gui(
             sys,
             opts: initial_opts,
             slides,
-            slide_imgs,
             slide_idx: 0,
             slide_visual_pos: 0.0,
+            card_from_idx: 0,
+            card_to_idx: 0,
+            card_morph_t: 1.0,
+            card_morph_fwd: true,
+            showcase_rc: RECT::default(),
+            swipe_active: false,
+            swipe_start_x: 0.0,
+            swipe_start_y: 0.0,
+            swipe_dx: 0.0,
+            swipe_dy: 0.0,
+            swipe_max_dist: 0.0,
+            swipe_switched: false,
+            card_x: 0.0,
+            card_y: 0.0,
+            card_vx: 0.0,
+            card_vy: 0.0,
+            last_jelly_ms: init_ms,
+            last_paint_ms: init_ms,
+            showcase_dib: showcase_v12::ShowcaseDibCache::default(),
             dots_track_rc: RECT::default(),
             dots_first_cx: 0.0,
             dots_step_x: 0.0,
@@ -103,6 +117,7 @@ pub fn run_gui(
             uninstall_reboot: false,
             uninstall_succeeded: false,
             worker,
+            window_alive: Arc::new(AtomicBool::new(true)),
             should_reboot_on_exit: false,
             started_in_uninstall: start_uninstall,
             crt_tab: 0,
@@ -377,6 +392,47 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 st.set_slide_scrub(hwnd, x, false);
                 st.dots_hover_idx = Some(st.dot_index_for_x(x));
                 InvalidateRect(hwnd, std::ptr::null(), 0);
+                let now_ms = win32::tick_count();
+                if now_ms.saturating_sub(st.last_paint_ms) >= 14 {
+                    UpdateWindow(hwnd);
+                }
+                return 0;
+            }
+            if st.swipe_active {
+                let scale_f = (st.dpi as f64) / 96.0;
+                st.swipe_dx = (x as f64 - st.swipe_start_x) / scale_f;
+                st.swipe_dy = (y as f64 - st.swipe_start_y) / scale_f;
+                let dist = st.swipe_dx.hypot(st.swipe_dy);
+                if dist > st.swipe_max_dist {
+                    st.swipe_max_dist = dist;
+                }
+                if !st.swipe_switched && !st.slides.is_empty() {
+                    let edge_pad = st.s(20);
+                    let n = st.slides.len();
+                    if (x <= st.showcase_rc.left + edge_pad && st.swipe_dx < -8.0) || st.swipe_dx <= -95.0 {
+                        let next = (st.slide_idx + 1) % n;
+                        st.switch_slide_dir(hwnd, next, true);
+                        st.swipe_switched = true;
+                        st.swipe_dx = 0.0;
+                        st.swipe_dy = 0.0;
+                    } else if (x >= st.showcase_rc.right - edge_pad && st.swipe_dx > 8.0) || st.swipe_dx >= 95.0 {
+                        let prev = if st.slide_idx == 0 { n - 1 } else { st.slide_idx - 1 };
+                        st.switch_slide_dir(hwnd, prev, false);
+                        st.swipe_switched = true;
+                        st.swipe_dx = 0.0;
+                        st.swipe_dy = 0.0;
+                    }
+                }
+                let now_ms = win32::tick_count();
+                if now_ms > st.last_jelly_ms {
+                    let dt = (now_ms - st.last_jelly_ms) as f64 * 0.001;
+                    st.last_jelly_ms = now_ms;
+                    st.tick_showcase_jelly(dt);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                if now_ms.saturating_sub(st.last_paint_ms) >= 14 {
+                    UpdateWindow(hwnd);
+                }
                 return 0;
             }
             let hit = hit_test(&st.hits, x, y);
@@ -404,6 +460,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
             }
+            if hit == HitId::ShowcaseArea && st.screen == Screen::Installing && !st.slides.is_empty() {
+                st.swipe_active = true;
+                st.swipe_start_x = x as f64;
+                st.swipe_start_y = y as f64;
+                st.swipe_dx = 0.0;
+                st.swipe_dy = 0.0;
+                st.swipe_max_dist = 0.0;
+                st.swipe_switched = false;
+                st.last_jelly_ms = win32::tick_count();
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                return 0;
+            }
             if hit == HitId::None {
                 let cx = st.cat.x;
                 let cy = st.cat.y + st.cat.jump_y - (st.s(18) as f64);
@@ -424,11 +493,34 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 SetTimer(hwnd, TIMER_SLIDE, 9000, std::ptr::null());
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
+            if st.swipe_active {
+                if !st.swipe_switched && !st.slides.is_empty() {
+                    let n = st.slides.len();
+                    if st.swipe_max_dist < 6.0 || st.swipe_dx <= -55.0 {
+                        let next = (st.slide_idx + 1) % n;
+                        st.switch_slide_dir(hwnd, next, true);
+                    } else if st.swipe_dx >= 55.0 {
+                        let prev = if st.slide_idx == 0 { n - 1 } else { st.slide_idx - 1 };
+                        st.switch_slide_dir(hwnd, prev, false);
+                    }
+                }
+                st.card_vx *= 0.25;
+                st.card_vy *= 0.25;
+                st.swipe_active = false;
+                st.swipe_dx = 0.0;
+                st.swipe_dy = 0.0;
+                ReleaseCapture();
+                sync_hover_from_cursor(hwnd, st);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
             0
         }
         WM_CAPTURECHANGED => {
-            if st.dots_dragging {
+            if st.dots_dragging || st.swipe_active {
                 st.dots_dragging = false;
+                st.swipe_active = false;
+                st.swipe_dx = 0.0;
+                st.swipe_dy = 0.0;
                 sync_hover_from_cursor(hwnd, st);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
@@ -436,13 +528,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
         }
         WM_KEYDOWN => {
             if st.screen == Screen::Installing && !st.slides.is_empty() {
+                let n = st.slides.len();
                 if wparam == VK_LEFT {
-                    st.slide_idx = if st.slide_idx == 0 { st.slides.len() - 1 } else { st.slide_idx - 1 };
-                    SetTimer(hwnd, TIMER_SLIDE, 9000, std::ptr::null());
+                    let prev = if st.slide_idx == 0 { n - 1 } else { st.slide_idx - 1 };
+                    st.switch_slide_dir(hwnd, prev, false);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 } else if wparam == VK_RIGHT {
-                    st.slide_idx = (st.slide_idx + 1) % st.slides.len();
-                    SetTimer(hwnd, TIMER_SLIDE, 9000, std::ptr::null());
+                    let next = (st.slide_idx + 1) % n;
+                    st.switch_slide_dir(hwnd, next, true);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
             } else if wparam == VK_ESCAPE && matches!(st.screen, Screen::Components | Screen::Done | Screen::UninstallConfirm | Screen::UninstallDone) {
@@ -454,7 +547,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
         }
         WM_TIMER => {
             if wparam == TIMER_SLIDE && st.screen == Screen::Installing && !st.slides.is_empty() {
-                st.slide_idx = (st.slide_idx + 1) % st.slides.len();
+                let next = (st.slide_idx + 1) % st.slides.len();
+                st.switch_slide_dir(hwnd, next, true);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             } else if wparam == TIMER_POLL {
                 poll_worker(hwnd, st);
@@ -465,6 +559,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
             } else if wparam == TIMER_ANIM {
                 st.advance_crt_typewriter();
                 st.tick_slide_pill();
+                let now_ms = win32::tick_count();
+                let dt = if st.last_jelly_ms == 0 || now_ms <= st.last_jelly_ms {
+                    0.033
+                } else {
+                    (now_ms - st.last_jelly_ms) as f64 * 0.001
+                };
+                st.last_jelly_ms = now_ms;
+                st.tick_showcase_jelly(dt);
                 tick_cat_and_matrix(hwnd, st);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
@@ -488,6 +590,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
             1
         }
         WM_DESTROY => {
+            st.window_alive.store(false, Ordering::Release);
             KillTimer(hwnd, TIMER_SLIDE);
             KillTimer(hwnd, TIMER_POLL);
             KillTimer(hwnd, TIMER_CRT);
@@ -569,7 +672,7 @@ unsafe fn handle_click(hwnd: HWND, st: &mut AppState, hit: HitId) {
         HitId::BtnUninstallConfirm => {
             start_uninstall_worker(hwnd, st);
         }
-        HitId::DotTrack => {}
+        HitId::DotTrack | HitId::ShowcaseArea => {}
         HitId::BtnDonePrimary => {
             let need_reboot = st
                 .install_report
@@ -628,10 +731,13 @@ unsafe fn start_install_worker(hwnd: HWND, st: &mut AppState) {
     let sys = st.sys.clone();
     let opts = st.opts.clone();
     let worker = Arc::clone(&st.worker);
+    let alive = Arc::clone(&st.window_alive);
 
     std::thread::spawn(move || {
         let w_cb = Arc::clone(&worker);
         let w_crt = Arc::clone(&worker);
+        let alive_cb = Arc::clone(&alive);
+        let alive_crt = Arc::clone(&alive);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             installer::run_install(
                 &pkg_root,
@@ -644,14 +750,18 @@ unsafe fn start_install_worker(hwnd: HWND, st: &mut AppState) {
                         g.percent = pct;
                         g.status = text.to_string();
                     }
-                    PostMessageW(hwnd_val as HWND, WM_APP_WORKER, 0, 0);
+                    if alive_cb.load(Ordering::Acquire) {
+                        PostMessageW(hwnd_val as HWND, WM_APP_WORKER, 0, 0);
+                    }
                 },
                 move |crt_msg| {
                     {
                         let mut g = w_crt.lock().unwrap_or_else(|e| e.into_inner());
                         g.crt_lines.push(crt_msg.to_string());
                     }
-                    PostMessageW(hwnd_val as HWND, WM_APP_WORKER, 0, 0);
+                    if alive_crt.load(Ordering::Acquire) {
+                        PostMessageW(hwnd_val as HWND, WM_APP_WORKER, 0, 0);
+                    }
                 },
             )
         }))
@@ -660,7 +770,9 @@ unsafe fn start_install_worker(hwnd: HWND, st: &mut AppState) {
             let mut g = worker.lock().unwrap_or_else(|e| e.into_inner());
             g.install_res = Some(res);
         }
-        PostMessageW(hwnd_val as HWND, WM_APP_WORKER, 0, 0);
+        if alive.load(Ordering::Acquire) {
+            PostMessageW(hwnd_val as HWND, WM_APP_WORKER, 0, 0);
+        }
     });
 
     SetTimer(hwnd, TIMER_SLIDE, 9000, std::ptr::null());
@@ -697,9 +809,11 @@ unsafe fn start_uninstall_worker(hwnd: HWND, st: &mut AppState) {
 
     let hwnd_val = hwnd as usize;
     let worker = Arc::clone(&st.worker);
+    let alive = Arc::clone(&st.window_alive);
 
     std::thread::spawn(move || {
         let w_cb = Arc::clone(&worker);
+        let alive_cb = Arc::clone(&alive);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             uninstaller::run_uninstall(move |pct, text| {
                 let elapsed_s = win32::tick_count().saturating_sub(start_ms) / 1000;
@@ -709,7 +823,9 @@ unsafe fn start_uninstall_worker(hwnd: HWND, st: &mut AppState) {
                     g.status = text.to_string();
                     g.crt_lines.push(format!("{:02}:{:02} {}", elapsed_s / 60, elapsed_s % 60, text));
                 }
-                PostMessageW(hwnd_val as HWND, WM_APP_WORKER, 0, 0);
+                if alive_cb.load(Ordering::Acquire) {
+                    PostMessageW(hwnd_val as HWND, WM_APP_WORKER, 0, 0);
+                }
             })
         }))
         .unwrap_or_else(|_| Err(tr("Внутренний сбой (panic) потока удаления.", "Internal panic inside uninstall worker.").to_string()));
@@ -717,7 +833,9 @@ unsafe fn start_uninstall_worker(hwnd: HWND, st: &mut AppState) {
             let mut g = worker.lock().unwrap_or_else(|e| e.into_inner());
             g.uninstall_res = Some(res);
         }
-        PostMessageW(hwnd_val as HWND, WM_APP_WORKER, 0, 0);
+        if alive.load(Ordering::Acquire) {
+            PostMessageW(hwnd_val as HWND, WM_APP_WORKER, 0, 0);
+        }
     });
 
     SetTimer(hwnd, TIMER_POLL, 150, std::ptr::null());
@@ -745,9 +863,13 @@ unsafe fn poll_worker(hwnd: HWND, st: &mut AppState) {
     if let Some(res) = inst_done {
         KillTimer(hwnd, TIMER_SLIDE);
         KillTimer(hwnd, TIMER_POLL);
-        if st.dots_dragging {
+        if st.dots_dragging || st.swipe_active {
             st.dots_dragging = false;
             st.dots_hover_idx = None;
+            st.swipe_active = false;
+            st.swipe_dx = 0.0;
+            st.swipe_dy = 0.0;
+            st.swipe_switched = false;
             ReleaseCapture();
         }
         let done_ms = win32::tick_count();
@@ -815,6 +937,7 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC, st: &mut AppState) {
     draw_square_border(mem, cr, COL_OUTER_BORDER);
 
     BitBlt(hdc_screen, 0, 0, cw, ch, mem, 0, 0, 0x00CC_0020 /* SRCCOPY */);
+    st.last_paint_ms = win32::tick_count();
     SelectObject(mem, old_bmp);
     DeleteObject(bmp as HGDIOBJ);
     DeleteDC(mem);
@@ -890,7 +1013,7 @@ unsafe fn paint_header(hdc: HDC, st: &mut AppState, sb_w: i32, cw: i32) {
     draw_github_icon(hdc, st, gh_rc, gh_hovered, gh_bg);
     st.hits.push(HitRect { id: HitId::BtnGitHub, rect: gh_rc });
 
-    let copy_lbl = tr("Скоп. лог", "Copy log");
+    let copy_lbl = "Copy log";
     let copied_lbl = tr("✓ Скопирован!", "✓ Copied!");
     let copy_w = (text_width(hdc, f_btn, copy_lbl) + st.s(42))
         .max(text_width(hdc, f_btn, copied_lbl) + st.s(20))

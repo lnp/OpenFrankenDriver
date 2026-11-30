@@ -36,6 +36,7 @@ pub struct UiShared {
     pub cancel: AtomicBool,
     pub done: AtomicBool,
     pub succeeded: AtomicBool,
+    pub window_alive: AtomicBool,
 }
 
 impl UiShared {
@@ -49,6 +50,7 @@ impl UiShared {
             cancel: AtomicBool::new(false),
             done: AtomicBool::new(false),
             succeeded: AtomicBool::new(false),
+            window_alive: AtomicBool::new(true),
         })
     }
 }

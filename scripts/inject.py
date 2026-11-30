@@ -9,14 +9,11 @@ import inf_utils
 def _load_dangling_copy_infs(base_dir):
     profile_path = os.path.join(base_dir, "data", "build_profile.json")
     if os.path.isfile(profile_path):
-        try:
-            with open(profile_path, "r", encoding="utf-8") as f:
-                prof = json.load(f)
-            vals = prof.get("prune", {}).get("dangling_copy_infs", [])
-            if vals:
-                return {v.strip().strip('"').lower() for v in vals}
-        except Exception:
-            pass
+        with open(profile_path, "r", encoding="utf-8") as f:
+            prof = json.load(f)
+        vals = prof.get("prune", {}).get("dangling_copy_infs", [])
+        if vals:
+            return {v.strip().strip('"').lower() for v in vals}
     return {"nvpcf.inf", "nvppc.inf"}
 
 
@@ -100,7 +97,7 @@ def _find_donor_section(hwid_to_section, tpl_spec):
 
 
 def _os_build_from_section(sec_lower):
-    m = re.search(r"\.\.\.(\d+)$", sec_lower)
+    m = re.search(r"\.\.\.(\d+)(?:\.\d+)*$", sec_lower)
     return int(m.group(1)) if m else 0
 
 

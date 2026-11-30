@@ -49,7 +49,7 @@ pub fn find_pe_end(head: &[u8]) -> Result<usize, String> {
     Ok(max_raw)
 }
 
-pub fn parse_version_from_exe_name(exe_path: &Path) -> String {
+pub fn parse_version_from_exe_name(exe_path: &Path) -> Option<String> {
     if let Some(stem) = exe_path.file_stem().and_then(|s| s.to_str()) {
         let bytes = stem.as_bytes();
         for w in bytes.windows(6) {
@@ -61,12 +61,12 @@ pub fn parse_version_from_exe_name(exe_path: &Path) -> String {
                 && w[5].is_ascii_digit()
             {
                 if let Ok(s) = std::str::from_utf8(w) {
-                    return s.to_string();
+                    return Some(s.to_string());
                 }
             }
         }
     }
-    "621.40".to_string()
+    None
 }
 
 pub fn decode_7z_magic() -> [u8; 6] {
@@ -141,7 +141,7 @@ pub fn inspect_sfx_exe(exe_path: &Path) -> Result<SfxMeta, String> {
     let archive_len = declared_len;
 
     // Optional SFX config block between PE end and 7z signature: `;!@OFD@!1\n...\n;!@OFD_END@!`
-    let mut version = parse_version_from_exe_name(exe_path);
+    let mut overlay_ver: Option<String> = None;
     let sys_drv = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
     let mut explicit_dir: Option<PathBuf> = None;
 
@@ -156,7 +156,7 @@ pub fn inspect_sfx_exe(exe_path: &Path) -> Result<SfxMeta, String> {
             let line = line.trim();
             if let Some(v) = line.strip_prefix("version=") {
                 if !v.trim().is_empty() {
-                    version = v.trim().to_string();
+                    overlay_ver = Some(v.trim().to_string());
                 }
             } else if let Some(d) = line.strip_prefix("install_dir=") {
                 let expanded = expand_system_drive(d.trim());
@@ -166,6 +166,15 @@ pub fn inspect_sfx_exe(exe_path: &Path) -> Result<SfxMeta, String> {
             }
         }
     }
+    let version = overlay_ver
+        .or_else(|| parse_version_from_exe_name(exe_path))
+        .ok_or_else(|| {
+            tr(
+                "В оверлее SFX и имени файла не найдена версия драйвера.",
+                "Driver version missing in both SFX overlay metadata and executable filename.",
+            )
+            .to_string()
+        })?;
     let install_dir = explicit_dir
         .unwrap_or_else(|| PathBuf::from(format!(r"{sys_drv}\NVIDIA\OpenFrankenDriver\{version}")));
 

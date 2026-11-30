@@ -16,8 +16,9 @@ use super::ui::{render_sfx_03e, AppState, CreateCompatibleDC, DeleteDC, DeleteOb
 fn parses_version_from_exe_filename_and_decodes_magic() {
     assert_eq!(
         parse_version_from_exe_name(Path::new(r"C:\drivers\OpenFrankenDriver_v2_Beta_621.40.exe")),
-        "621.40"
+        Some("621.40".to_string())
     );
+    assert_eq!(parse_version_from_exe_name(Path::new(r"C:\drivers\unknown_installer.exe")), None);
     let m = decode_7z_magic();
     assert_eq!(&m, &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]);
 }
@@ -66,6 +67,32 @@ fn finds_overlay_meta_and_bounded_7z_with_trailing_signature() {
     assert_eq!(meta.archive_offset, 512 + cfg.len() as u64);
     assert_eq!(meta.archive_len, 64);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inspect_sfx_exe_rejects_missing_version_metadata() {
+    let dir = std::env::temp_dir().join("ofd_sfx_nover_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut pe = vec![0u8; 512];
+    pe[0] = b'M';
+    pe[1] = b'Z';
+    pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+    pe[0x94..0x96].copy_from_slice(&0x70u16.to_le_bytes());
+    let sec = 0x80 + 24 + 0x70;
+    pe[sec + 16..sec + 20].copy_from_slice(&256u32.to_le_bytes());
+    pe[sec + 20..sec + 24].copy_from_slice(&256u32.to_le_bytes());
+
+    let mut hdr = vec![0u8; 32];
+    hdr[..6].copy_from_slice(&decode_7z_magic());
+    let exe = dir.join("unmarked_installer.exe");
+    let mut blob = pe;
+    blob.extend_from_slice(&hdr);
+    fs::write(&exe, blob).unwrap();
+    assert!(inspect_sfx_exe(&exe).is_err());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -154,6 +181,7 @@ fn render_sfx_03e_screenshot() {
         cancel: AtomicBool::new(false),
         done: AtomicBool::new(false),
         succeeded: AtomicBool::new(false),
+        window_alive: AtomicBool::new(true),
     });
     let mut st = AppState {
         install_dir_str: r"C:\NVIDIA\OpenFrankenDriver\621.40".to_string(),

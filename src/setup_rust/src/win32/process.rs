@@ -400,6 +400,36 @@ pub fn start_service(name: &str, timeout_ms: u64) -> bool {
     }
 }
 
+/// Read-only check whether a Windows service is currently in SERVICE_RUNNING state.
+pub fn is_service_running(name: &str) -> bool {
+    let w_svc = to_wide(name);
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return false;
+        }
+        let svc = OpenServiceW(scm, w_svc.as_ptr(), SERVICE_QUERY_STATUS);
+        let mut running = false;
+        if !svc.is_null() {
+            let mut sp: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+            let mut needed = 0u32;
+            if QueryServiceStatusEx(
+                svc,
+                SC_STATUS_PROCESS_INFO,
+                &mut sp as *mut SERVICE_STATUS_PROCESS as *mut u8,
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut needed,
+            ) != 0
+            {
+                running = sp.dw_current_state == SERVICE_RUNNING;
+            }
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+        running
+    }
+}
+
 pub fn terminate_processes_by_name(exe_name: &str) {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);

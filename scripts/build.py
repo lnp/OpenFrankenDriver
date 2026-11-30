@@ -15,6 +15,7 @@ import subprocess
 import sys
 
 import beta_builder
+import diff_driver
 import inf_utils
 import inject as inf_inject
 import sync_release_docs
@@ -45,6 +46,24 @@ def find_tool(name, fallback_paths=None, sdk_x64=False):
         if os.path.exists(p):
             return p
     return None
+
+
+def find_infverif(explicit_path=None, makecat_path=None):
+    """Auto-locate WDK infverif.exe near makecat.exe or under Windows Kits 10/11 Tools/bin."""
+    if explicit_path:
+        return explicit_path
+    cands = []
+    if makecat_path:
+        mc_dir = os.path.dirname(os.path.abspath(makecat_path))
+        cands.append(os.path.join(mc_dir, "infverif.exe"))
+        parent = os.path.dirname(mc_dir)
+        cands.append(os.path.join(parent, "x64", "infverif.exe"))
+    kits_root = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Windows Kits", "10")
+    for sub in ("Tools", "bin"):
+        found = glob.glob(os.path.join(kits_root, sub, "*", "x64", "infverif.exe"))
+        found.sort(key=_sdk_version_key, reverse=True)
+        cands.extend(found)
+    return find_tool("infverif.exe", cands, sdk_x64=True)
 
 
 def resolve_signing_certs(args, repo_dir):
@@ -159,7 +178,7 @@ def _decompressed_name_for(fname, sdf_map=None):
     return None
 
 
-def generate_security_catalog(unpack_dir, makecat, signtool, pfx_path, pfx_pass):
+def generate_security_catalog(unpack_dir, makecat, signtool, pfx_path, pfx_pass, offline=False):
     """Expand compressed payloads temporarily, build nv_disp.cat, and sign with RFC3161."""
     driver_dir = os.path.join(unpack_dir, "Display.Driver")
     cdf_path = os.path.join(driver_dir, "nv_disp.cdf")
@@ -209,8 +228,8 @@ def generate_security_catalog(unpack_dir, makecat, signtool, pfx_path, pfx_pass)
             if os.path.exists(tmp_f):
                 os.remove(tmp_f)
 
-    print("[*] Signing nv_disp.cat with RFC3161 timestamp...")
-    beta_builder.sign_with_timestamp(signtool, pfx_path, pfx_pass, cat_path, TIMESTAMP_URL)
+    print("[*] Signing nv_disp.cat...")
+    beta_builder.sign_with_timestamp(signtool, pfx_path, pfx_pass, cat_path, TIMESTAMP_URL, offline=offline)
 
 
 def integrate_custom_subpackages(unpack_dir, cer_path, profile):
@@ -243,10 +262,18 @@ def main():
     parser.add_argument("--seven-zip", help="Path to 7z.exe")
     parser.add_argument("--signtool", help="Path to signtool.exe")
     parser.add_argument("--makecat", help="Path to makecat.exe")
+    parser.add_argument("--infverif", help="Optional path to WDK infverif.exe (auto-detected near makecat.exe if present)")
+    parser.add_argument("--baseline", help="Baseline NVIDIA snapshot JSON for --audit-only structural diff (fail-closed)")
+    parser.add_argument("--write-snapshot", help="Write structural NVIDIA snapshot JSON during --audit-only")
     parser.add_argument(
         "--ignore-phase-guard",
         action="store_true",
-        help="Continue build even if new unknown NVI phases are detected",
+        help="Continue build even if new unknown NVI phases or Container plugins are detected",
+    )
+    parser.add_argument(
+        "--allow-fallback-sections",
+        action="store_true",
+        help="Allow static fallback_sections in inject.py when all donor HWIDs are missing",
     )
     parser.add_argument(
         "--keep-wsl",
@@ -254,14 +281,28 @@ def main():
         help="Keep ~610 MiB of WSL2 Linux GPU libraries (*.so, nvidia-smi ELF); stripped by default",
     )
     parser.add_argument(
+        "--keep-oem-infs",
+        action="store_true",
+        help="Keep laptop OEM INFs in Display.Driver (~52.7 MiB); stripped by default",
+    )
+    parser.add_argument(
         "--desktop-only",
         action="store_true",
-        help="Remove 42 laptop OEM INFs (~52.7 MiB), keeping only universal nv_dispi.inf",
+        help="Legacy alias: laptop OEM INFs are now stripped by default (use --keep-oem-infs to retain them)",
     )
     parser.add_argument(
         "--sync-docs",
         action="store_true",
         help="Synchronize README*.md, docs/SUPPORTED_DEVICES.md, and assets/*.svg from SSOT data after build",
+    )
+    parser.add_argument(
+        "--prebuilt-engine",
+        help="Directory containing prebuilt signed/unsigned setup.exe & sfx_stub.exe (skips Cargo compilation)",
+    )
+    parser.add_argument(
+        "--rebuild-engine",
+        action="store_true",
+        help="Force Cargo recompilation instead of reusing build_cache/engine/<hash>/",
     )
     parser.add_argument(
         "--keep-work",
@@ -275,10 +316,22 @@ def main():
     cache_dir = beta_builder.resolve_cache_dir(repo_dir, args.cache_dir)
 
     if args.audit_only:
+        def _finish_audit(target_dir, orig_label):
+            beta_builder.run_driver_audit(target_dir, repo_dir, orig_label, profile)
+            if args.baseline or args.write_snapshot:
+                _, diff_rep = diff_driver.run_baseline_diff(
+                    target_dir,
+                    profile,
+                    baseline_path=args.baseline,
+                    write_snapshot_path=args.write_snapshot,
+                )
+                if diff_rep and diff_rep["breaking"]:
+                    sys.exit("[-] Audit failed due to breaking structural diff against baseline.")
+
         if args.unpacked_dir:
             if not os.path.isdir(args.unpacked_dir):
                 sys.exit(f"[-] Error: --unpacked-dir does not exist or is not a directory: {args.unpacked_dir}")
-            beta_builder.run_driver_audit(args.unpacked_dir, repo_dir, args.nvidia_exe or args.unpacked_dir, profile)
+            _finish_audit(args.unpacked_dir, args.nvidia_exe or args.unpacked_dir)
             return
         seven_zip = args.seven_zip or find_tool("7z.exe", [r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"])
         if not seven_zip or not args.nvidia_exe or not os.path.isfile(args.nvidia_exe):
@@ -290,18 +343,13 @@ def main():
         os.makedirs(audit_dir, exist_ok=True)
         try:
             subprocess.run([seven_zip, "x", args.nvidia_exe, f"-o{audit_dir}", "-y"], check=True)
-            beta_builder.run_driver_audit(audit_dir, repo_dir, args.nvidia_exe, profile)
+            _finish_audit(audit_dir, args.nvidia_exe)
         finally:
             if not args.keep_work:
                 shutil.rmtree(audit_dir, ignore_errors=True)
                 if os.path.isdir(work_dir) and not os.listdir(work_dir):
                     os.rmdir(work_dir)
         return
-
-    try:
-        from PIL import Image  # noqa: F401
-    except ImportError:
-        sys.exit("[-] Error: Pillow (PIL) is required to prepare Showcase artwork. Run: pip install Pillow")
 
     seven_zip = args.seven_zip or find_tool("7z.exe", [r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"])
     if not seven_zip:
@@ -314,6 +362,7 @@ def main():
     makecat = args.makecat or find_tool("makecat.exe", sdk_x64=True)
     if not makecat:
         sys.exit("[-] Error: makecat.exe not found. Install Windows SDK or pass --makecat.")
+    infverif = find_infverif(args.infverif, makecat_path=makecat)
 
     orig_exe = args.nvidia_exe
     if not orig_exe:
@@ -354,7 +403,7 @@ def main():
 
         print("\n[2/8] Patching nv_dispi.inf with Mutant GPUs database & running Phase Guard...")
         target_inf = os.path.join(unpack_dir, "Display.Driver", "nv_dispi.inf")
-        inf_rep = inf_inject.inject(target_inf, allow_fallback_sections=args.ignore_phase_guard)
+        inf_rep = inf_inject.inject(target_inf, allow_fallback_sections=args.allow_fallback_sections)
 
         unknown_phases = beta_builder.check_nvi_phases_guard(unpack_dir, profile)
         if unknown_phases and not args.ignore_phase_guard:
@@ -379,25 +428,46 @@ def main():
             nvcpl_files=nvcpl_files,
             mutant_hwids=inf_rep["mutant_hwids"],
         )
-        beta_builder.prune_display_driver(unpack_dir, profile, strip_wsl=(not args.keep_wsl), strip_oem_infs=args.desktop_only)
+        strip_oem_infs = True if args.desktop_only else (not args.keep_oem_infs)
+        beta_builder.prune_display_driver(unpack_dir, profile, strip_wsl=(not args.keep_wsl), strip_oem_infs=strip_oem_infs)
 
         print("\n[4/8] Generating and signing security catalog (nv_disp.cat, v2/SHA256)...")
-        generate_security_catalog(unpack_dir, makecat, signtool, pfx_path, args.pfx_pass)
+        generate_security_catalog(unpack_dir, makecat, signtool, pfx_path, args.pfx_pass, offline=args.offline)
 
         ver_str = pkg_meta.get("driver_version", "").strip()
         if not ver_str:
             ver_match = re.search(r"(\d{3}\.\d{2})", os.path.basename(orig_exe))
-            ver_str = ver_match.group(1) if ver_match else "621.xx"
+            if not ver_match:
+                raise RuntimeError(f"Unable to determine NVIDIA driver version from DisplayDriver.nvi or filename: {orig_exe}")
+            ver_str = ver_match.group(1)
 
-        print("\n[5/8] Building Rust setup.exe, preparing Showcase & trimming payload...")
-        beta_builder.build_and_install_rust_setup(repo_dir, unpack_dir, signtool, pfx_path, args.pfx_pass, TIMESTAMP_URL, offline=args.offline)
+        print("\n[5/8] Resolving Rust setup.exe, preparing metadata & trimming payload...")
+        beta_builder.build_and_install_rust_setup(
+            repo_dir,
+            unpack_dir,
+            signtool,
+            pfx_path,
+            args.pfx_pass,
+            TIMESTAMP_URL,
+            offline=args.offline,
+            cache_dir=cache_dir,
+            prebuilt_engine_dir=args.prebuilt_engine,
+            rebuild_engine=args.rebuild_engine,
+        )
         beta_builder.apply_beta_trim(unpack_dir, profile)
         beta_builder.prepare_beta_nvpi(unpack_dir, profile, cache_dir, offline=args.offline)
         beta_builder.prepare_beta_showcase_and_meta(unpack_dir, repo_dir, pkg_meta, cache_dir, offline=args.offline)
-        beta_builder.run_beta_smoke_check(unpack_dir, signtool, profile)
+        beta_builder.run_beta_smoke_check(unpack_dir, signtool, profile, infverif=infverif)
 
         print("\n[7/8] Building native Rust SFX & monolithic self-extracting archive (-mx=4, d24)...")
-        clean_stub = beta_builder.build_rust_sfx_stub(repo_dir, ver_str, offline=args.offline)
+        clean_stub = beta_builder.build_rust_sfx_stub(
+            repo_dir,
+            ver_str,
+            offline=args.offline,
+            cache_dir=cache_dir,
+            prebuilt_engine_dir=args.prebuilt_engine,
+            rebuild_engine=args.rebuild_engine,
+        )
         out_filename = f"OpenFrankenDriver_v2_Beta_{ver_str}.exe"
         if os.path.exists(archive_7z):
             os.remove(archive_7z)
@@ -415,7 +485,7 @@ def main():
                     f_out.write(chunk)
 
         print("\n[8/8] Signing and verifying final monolithic installer...")
-        beta_builder.sign_with_timestamp(signtool, pfx_path, args.pfx_pass, temp_exe, TIMESTAMP_URL)
+        beta_builder.sign_with_timestamp(signtool, pfx_path, args.pfx_pass, temp_exe, TIMESTAMP_URL, offline=args.offline)
         subprocess.run([signtool, "verify", "/pa", temp_exe], check=True)
 
         os.makedirs(os.path.dirname(os.path.abspath(out_exe)), exist_ok=True)

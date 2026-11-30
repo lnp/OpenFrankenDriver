@@ -1,24 +1,22 @@
 """v2 native Rust build helpers for OpenFrankenDriver.
 
-Provides profile loading, Phase Guard (.nvi audit), MSVCRT/PhysX manifest extraction,
-offline-capable cover & NVPI caching, INF pruning/verification, Rust compilation/signing,
-and OFD SFX stub assembly.
+Coordinates build_profile loading, cache resolution, package version/contract extraction,
+offline-capable NVPI bundling, Showcase/package_meta.json generation, and re-exports split
+submodules (`audit_guards`, `nvcpl_pkg`, `prune`, `physx_pkg`, `signing`, `rust_build`, `smoke_check`).
 """
 
-import glob
 import hashlib
 import json
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-import audit_guards
+import audit_guards  # noqa: F401
 from audit_guards import (  # noqa: F401
     check_container_plugins_guard,
     check_nvi_phases_guard,
@@ -27,12 +25,34 @@ from audit_guards import (  # noqa: F401
     run_driver_audit,
 )
 import inf_utils
-import nvcpl_pkg
+import nvcpl_pkg  # noqa: F401
 from nvcpl_pkg import (  # noqa: F401
     extract_nvcpl_files,
     read_pe_imports,
     select_nvcpl_appx,
     verify_nvcpl_pe_imports,
+)
+import physx_pkg
+from physx_pkg import generate_physx_manifest  # noqa: F401
+import prune
+from prune import (  # noqa: F401
+    _discover_dangling_copy_infs,
+    apply_beta_trim,
+    prune_display_driver,
+)
+import rust_build
+from rust_build import (  # noqa: F401
+    build_and_install_rust_setup,
+    build_rust_sfx_stub,
+    compute_engine_source_hash,
+    resolve_rust_binary,
+)
+import signing
+from signing import sign_with_timestamp  # noqa: F401
+import smoke_check
+from smoke_check import (  # noqa: F401
+    _find_source_or_compressed,
+    _verify_inf_source_files_exist,
 )
 
 
@@ -72,44 +92,6 @@ def _file_sha256(path):
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest().lower()
-
-
-def download_cover_file(url, dst_path, crop_rect=None):
-    """Download an image asset from URL with retries, optionally crop/resize, and save clean RGB JPEG."""
-    import io
-    from PIL import Image
-
-    last_exc = None
-    for attempt in range(4):
-        if attempt > 0:
-            time.sleep(1.5 * attempt)
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = resp.read()
-            with Image.open(io.BytesIO(data)) as im:
-                im = im.convert("RGB")
-                if crop_rect and len(crop_rect) == 4:
-                    w, h = im.size
-                    box = (
-                        int(round(crop_rect[0] * w)),
-                        int(round(crop_rect[1] * h)),
-                        int(round(crop_rect[2] * w)),
-                        int(round(crop_rect[3] * h)),
-                    )
-                    im = im.crop(box)
-                if im.width > 1440 or im.height > 1080:
-                    im.thumbnail((1440, 1080), Image.Resampling.LANCZOS)
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=92)
-                out_bytes = buf.getvalue()
-            if out_bytes[:3] == b"\xff\xd8\xff":
-                with open(dst_path, "wb") as f:
-                    f.write(out_bytes)
-                return len(out_bytes)
-        except Exception as exc:
-            last_exc = exc
-    raise RuntimeError(f"Failed to download {url} after 4 attempts: {last_exc}")
 
 
 def _read_nvi_string(nvi_path, str_name, default):
@@ -163,26 +145,109 @@ def _discover_component_infs(unpack_dir):
         hda_infs = ["nvhda.inf"]
 
     ppc_dir = os.path.join(unpack_dir, "PPC")
-    ppc_inf = "nvppc.inf"
+    ppc_infs = []
     if os.path.isdir(ppc_dir):
-        cands = sorted(
+        ppc_infs = sorted(
             (fn for fn in os.listdir(ppc_dir) if fn.lower().endswith(".inf")),
             key=lambda fn: (0 if fn.lower() == "nvppc.inf" else 1, fn.lower()),
         )
-        if cands:
-            ppc_inf = cands[0]
-    return hda_infs, ppc_inf
+    if not ppc_infs:
+        ppc_infs = ["nvppc.inf"]
+    return hda_infs, ppc_infs
+
+
+def _discover_display_inf_contracts(unpack_dir, profile):
+    """Derive actual Display INF filename, CatalogFile, and System32 (DirId 11) verification files."""
+    disp_dir = os.path.join(unpack_dir, "Display.Driver")
+    display_inf = "nv_dispi.inf"
+    catalog_file = "nv_disp.cat"
+    preferred_verify = list(profile.get("display_verify_files", ["nvinfo.pb", "nvapi64.dll"]))
+
+    if not os.path.isdir(disp_dir):
+        return display_inf, catalog_file, preferred_verify
+
+    infs = sorted(
+        (fn for fn in os.listdir(disp_dir) if fn.lower().endswith(".inf")),
+        key=lambda fn: (0 if fn.lower() == "nv_dispi.inf" else 1, fn.lower()),
+    )
+    if infs:
+        display_inf = infs[0]
+    inf_path = os.path.join(disp_dir, display_inf)
+    if not os.path.isfile(inf_path):
+        return display_inf, catalog_file, preferred_verify
+
+    lines, _ = inf_utils.read_inf_lines_auto(inf_path)
+    secs = inf_utils.parse_inf_sections(lines)
+
+    for row in secs.get("version", []):
+        if "=" not in row:
+            continue
+        k, v = row.split("=", 1)
+        if k.strip().lower().startswith("catalogfile"):
+            cat = v.strip().strip('"')
+            if cat:
+                catalog_file = cat
+                break
+
+    if "display_verify_files" in profile and len(profile["display_verify_files"]) == 0:
+        return display_inf, catalog_file, []
+
+    dir11_secs = set()
+    default_dir_is_11 = False
+    for row in secs.get("destinationdirs", []):
+        if "=" not in row:
+            continue
+        k, v = row.split("=", 1)
+        kl = k.strip().lower()
+        dirid = v.split(",", 1)[0].strip()
+        if kl == "defaultdestdir":
+            default_dir_is_11 = (dirid == "11")
+        elif dirid == "11":
+            dir11_secs.add(kl)
+
+    if default_dir_is_11:
+        for sec_lines in secs.values():
+            for row in sec_lines:
+                if "=" in row:
+                    k, v = row.split("=", 1)
+                    if k.strip().lower() == "copyfiles":
+                        for tok in v.split(","):
+                            t = tok.strip().strip('"').lower()
+                            if t and not t.startswith("@"):
+                                dir11_secs.add(t)
+
+    dir11_files = []
+    seen = set()
+    for sec_name in sorted(dir11_secs):
+        for row in secs.get(sec_name, []):
+            fn = row.split(",", 1)[0].strip().strip('"')
+            if fn and fn.lower() not in seen:
+                seen.add(fn.lower())
+                dir11_files.append(fn)
+
+    if not dir11_files:
+        return display_inf, catalog_file, preferred_verify
+
+    matched = [pf for pf in preferred_verify if pf.lower() in seen]
+    if matched:
+        return display_inf, catalog_file, matched
+
+    auto_picked = [fn for fn in dir11_files if fn.lower().endswith((".dll", ".pb"))][:2]
+    return display_inf, catalog_file, (auto_picked or dir11_files[:2])
 
 
 def extract_package_versions(unpack_dir, orig_exe, profile, nvcpl_files=None, mutant_hwids=None):
     """Extract Display, PhysX, HDAudio, VC++, and profile contracts for Showcase/package_meta.json."""
     ver_match = re.search(r"(\d{3}\.\d{2})", os.path.basename(orig_exe or ""))
-    drv_fallback = ver_match.group(1) if ver_match else "000.00"
+    drv_fallback = ver_match.group(1) if ver_match else ""
     disp_ver = _read_nvi_string(os.path.join(unpack_dir, "Display.Driver", "DisplayDriver.nvi"), "version", drv_fallback)
+    if not disp_ver:
+        raise RuntimeError("Unable to extract NVIDIA driver_version from DisplayDriver.nvi or installer filename")
     physx_ver = _read_nvi_string(os.path.join(unpack_dir, "PhysX", "PhysX.nvi"), "version", "9.26.0904")
     hda_ver = _read_nvi_string(os.path.join(unpack_dir, "HDAudio", "HDAudio.nvi"), "version", "1.4.6.6")
     vcpp_ver, vcpp_min_build, vcpp_x64_exe, vcpp_x86_exe = parse_msvcrt_metadata(unpack_dir, profile)
-    hda_infs, ppc_inf = _discover_component_infs(unpack_dir)
+    hda_infs, ppc_infs = _discover_component_infs(unpack_dir)
+    display_inf, catalog_file, display_verify_files = _discover_display_inf_contracts(unpack_dir, profile)
 
     nvpi = profile.get("nvpi", {})
     nvcpl_cfg = profile.get("nvcpl", {})
@@ -195,6 +260,8 @@ def extract_package_versions(unpack_dir, orig_exe, profile, nvcpl_files=None, mu
         "vcpp_min_build": vcpp_min_build,
         "vcpp_x64_exe": vcpp_x64_exe,
         "vcpp_x86_exe": vcpp_x86_exe,
+        "display_inf": display_inf,
+        "catalog_file": catalog_file,
         "nvcpl_files": list(nvcpl_files or nvcpl_cfg.get("files", [])),
         "nvcpl_required_files": list(nvcpl_cfg.get("required_files", ["nvcplui.exe", "nvcpluir.dll"])),
         "nvcpl_store_pfn": nvcpl_cfg.get("store_pfn", "NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj"),
@@ -210,7 +277,8 @@ def extract_package_versions(unpack_dir, orig_exe, profile, nvcpl_files=None, mu
             )
         ),
         "hdaudio_infs": hda_infs,
-        "ppc_inf": ppc_inf,
+        "ppc_inf": ppc_infs[0],
+        "ppc_infs": ppc_infs,
         "official_arp_prefix": profile.get("official_arp_prefix", "{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}_"),
         "official_arp_conflict_suffixes": list(
             profile.get(
@@ -227,181 +295,11 @@ def extract_package_versions(unpack_dir, orig_exe, profile, nvcpl_files=None, mu
         ),
         "nvpi_files": list(nvpi.get("files", [])),
         "disable_load_services": list(profile.get("disable_load_services", [])),
-        "display_verify_files": list(profile.get("display_verify_files", ["nvinfo.pb", "nvapi64.dll"])),
+        "display_verify_files": display_verify_files,
         "ppc_device_ids": list(profile.get("ppc_device_ids", [])),
         "component_sizes_mb": measure_component_sizes_mb(unpack_dir, profile),
         "mutant_hwids": sorted({h.strip() for h in (mutant_hwids or []) if h.strip()}),
     }
-
-
-def generate_physx_manifest(unpack_dir, profile):
-    """Convert PhysX/PhysX.nvi into PhysX/physx_manifest.json for the Rust installer."""
-    physx_dir = os.path.join(unpack_dir, "PhysX")
-    nvi_path = os.path.join(physx_dir, "PhysX.nvi")
-    if not os.path.isfile(nvi_path):
-        raise RuntimeError(f"Missing {nvi_path}")
-
-    root = ET.parse(nvi_path).getroot()
-    vars_map = {}
-    for s in root.findall(".//strings/string"):
-        if "name" in s.attrib and "value" in s.attrib:
-            vars_map[s.attrib["name"]] = s.attrib["value"]
-
-    version = vars_map.get("version", "9.26.0904")
-
-    def expand(val):
-        out = val
-        for _ in range(3):
-            out = out.replace("${{AgeiaSoftwareKey}}", "HKLM\\SOFTWARE\\AGEIA Technologies")
-            out = out.replace("${{NvidiaSoftwareKey}}", "HKLM\\SOFTWARE\\NVIDIA Corporation")
-            out = out.replace("${{NvidiaProgramFilesX86}}\\PhysX", "${InstallLocation}")
-            out = out.replace("${{NvidiaProgramFilesX86}}/PhysX", "${InstallLocation}")
-            out = out.replace("${{NvidiaProgramFilesX86}}", "${InstallLocation}")
-            out = out.replace("${{InstallLocation}}", "${InstallLocation}")
-            for k, v in vars_map.items():
-                out = out.replace(f"${{{{{k}}}}}", v)
-        if "${{" in out or "}}" in out:
-            raise RuntimeError(f"Unexpanded NVI macro in PhysX manifest: {out}")
-        return out
-
-    copy_files = []
-    registries = []
-    path_parts = []
-    nvi_upgrade_codes = []
-
-    for prop in root.findall(".//properties/string"):
-        pname = prop.attrib.get("name", "").lower()
-        pval = prop.attrib.get("value", "").strip()
-        if "upgradecode" in pname and pval.startswith("{"):
-            nvi_upgrade_codes.append(pval)
-
-    phases = root.find("phases")
-    if phases is not None:
-        for st in phases.findall("standard"):
-            phase_name = st.attrib.get("phase", "")
-            if phase_name == "copyFiles":
-                for cf in st.findall("copyFile"):
-                    src = expand(cf.attrib.get("source", ""))
-                    tgt = expand(cf.attrib.get("target", ""))
-                    if tgt.startswith("${InstallLocation}\\") or tgt.startswith("${InstallLocation}/"):
-                        tgt = tgt[len("${InstallLocation}") + 1:]
-                    elif tgt == "${InstallLocation}":
-                        tgt = os.path.basename(src)
-                    if "${" in tgt:
-                        raise RuntimeError(f"Unresolved PhysX copyFile target placeholder: {tgt}")
-                    copy_files.append({"source": src, "target": tgt})
-            elif phase_name in ("addRegistries", "addRegistries64"):
-                view = "x64" if phase_name == "addRegistries64" else "x86"
-                for reg in st.findall("addRegistry"):
-                    registries.append({
-                        "view": view,
-                        "key": expand(reg.attrib.get("keyName", "")),
-                        "value_name": expand(reg.attrib.get("valueName", "")),
-                        "type": reg.attrib.get("type", ""),
-                        "value": expand(reg.attrib.get("value", "")),
-                        "split": reg.attrib.get("split", "|"),
-                    })
-            elif phase_name == "AddEnvSettings":
-                for ap in st.findall("addPath"):
-                    expanded_path = expand(ap.attrib.get("target", "")).strip()
-                    if expanded_path and expanded_path not in path_parts:
-                        path_parts.append(expanded_path)
-    path_add = ";".join(path_parts)
-
-    upgrade_codes = nvi_upgrade_codes or list(profile.get("physx_default_upgrade_codes", []))
-    manifest = {
-        "version": version,
-        "upgrade_codes": upgrade_codes,
-        "copy_files": copy_files,
-        "registries": registries,
-        "path_add": path_add,
-    }
-
-    out_path = os.path.join(physx_dir, "physx_manifest.json")
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
-    print(f"[+] Generated PhysX/physx_manifest.json ({len(copy_files)} files, {len(registries)} registry entries).")
-
-
-def sign_with_timestamp(signtool, pfx_path, pfx_pass, target_path, timestamp_url="http://timestamp.digicert.com"):
-    """Sign a PE/CAT artifact with RFC3161 timestamp, retrying across fallback TSA servers."""
-    tsa_candidates = []
-    for url in [timestamp_url, "http://timestamp.sectigo.com", "http://rfc3161timestamp.globalsign.com/advanced"]:
-        if url and url not in tsa_candidates:
-            tsa_candidates.append(url)
-    last_res = None
-    for round_idx in range(2):
-        for tsa in tsa_candidates:
-            if round_idx > 0 or tsa != tsa_candidates[0]:
-                time.sleep(1.5)
-            res = subprocess.run(
-                [signtool, "sign", "/f", pfx_path, "/p", pfx_pass, "/fd", "SHA256", "/tr", tsa, "/td", "SHA256", target_path],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0:
-                if res.stdout:
-                    print(res.stdout.strip())
-                return
-            last_res = res
-            print(f"[!] Timestamp attempt failed ({tsa}): {res.stderr.strip() or res.stdout.strip()}")
-    raise subprocess.CalledProcessError(
-        last_res.returncode if last_res else 1,
-        [signtool, "sign", target_path],
-        output=last_res.stdout if last_res else "",
-        stderr=last_res.stderr if last_res else "",
-    )
-
-
-def _build_rust_binary(repo_dir, package, exe_name, crate_subdir, offline=False):
-    """Compile a Rust binary from the workspace (or standalone crate fallback) with static CRT."""
-    ws_root = os.path.join(repo_dir, "src")
-    ws_manifest = os.path.join(ws_root, "Cargo.toml")
-    crate_dir = os.path.join(ws_root, crate_subdir)
-    crate_manifest = os.path.join(crate_dir, "Cargo.toml")
-
-    if os.path.isfile(ws_manifest):
-        cwd = ws_root
-        cmd = ["cargo", "build", "--release", "-p", package]
-        candidates = [
-            os.path.join(ws_root, "target", "release", exe_name),
-            os.path.join(crate_dir, "target", "release", exe_name),
-        ]
-    elif os.path.isfile(crate_manifest):
-        cwd = crate_dir
-        cmd = ["cargo", "build", "--release"]
-        candidates = [os.path.join(crate_dir, "target", "release", exe_name)]
-    else:
-        raise RuntimeError(f"Rust Cargo.toml missing: {crate_manifest}")
-
-    if offline:
-        cmd.append("--offline")
-
-    print(f"[*] Building {package} ({' '.join(cmd)}, static CRT)...")
-    env = os.environ.copy()
-    cur_rustflags = env.get("RUSTFLAGS", "").strip()
-    if cur_rustflags and "+crt-static" not in cur_rustflags:
-        env["RUSTFLAGS"] = f"{cur_rustflags} -C target-feature=+crt-static"
-    custom_target = env.get("CARGO_TARGET_DIR")
-    if custom_target:
-        resolved_target = custom_target if os.path.isabs(custom_target) else os.path.join(cwd, custom_target)
-        candidates.insert(0, os.path.join(resolved_target, "release", exe_name))
-
-    subprocess.run(cmd, cwd=cwd, env=env, check=True)
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    raise RuntimeError(f"Compiled {exe_name} not found in any expected target dir: {candidates}")
-
-
-def build_and_install_rust_setup(repo_dir, unpack_dir, signtool, pfx_path, pfx_pass, timestamp_url, offline=False):
-    """Compile open_franken_setup in release mode, sign setup.exe, and place it into unpack_dir."""
-    built_exe = _build_rust_binary(repo_dir, "open_franken_setup", "setup.exe", "setup_rust", offline=offline)
-    dst_exe = os.path.join(unpack_dir, "setup.exe")
-    shutil.copy2(built_exe, dst_exe)
-
-    print("[*] Signing native setup.exe with RFC3161 timestamp...")
-    sign_with_timestamp(signtool, pfx_path, pfx_pass, dst_exe, timestamp_url)
 
 
 def _dir_size_mb(path):
@@ -413,36 +311,6 @@ def _dir_size_mb(path):
             except OSError:
                 pass
     return max(500, round(total / (1024 * 1024)))
-
-
-def apply_beta_trim(unpack_dir, profile):
-    """Remove NVI2, NVIDIA App, Telemetry, and all NVI/Ext installer remnants per build profile."""
-    prune_cfg = profile.get("prune", {})
-    keep_top_dirs = {x.lower() for x in prune_cfg.get("keep_top_dirs", [])}
-    keep_top_files = {x.lower() for x in prune_cfg.get("keep_top_files", ["setup.exe"])}
-
-    removed = 0
-    for entry in os.listdir(unpack_dir):
-        full = os.path.join(unpack_dir, entry)
-        if os.path.isdir(full):
-            if entry.lower() not in keep_top_dirs:
-                shutil.rmtree(full)
-                removed += 1
-        else:
-            if entry.lower() not in keep_top_files:
-                os.remove(full)
-                removed += 1
-
-    for relp in prune_cfg.get("extra_cleanup_relpaths", []):
-        p = os.path.join(unpack_dir, relp.replace("/", os.sep))
-        if os.path.isfile(p):
-            os.remove(p)
-
-    # Also strip any future MSVCRuntime_*.nvi regardless of year suffix
-    for nvi in glob.glob(os.path.join(unpack_dir, "MSVCRT", "*.nvi")):
-        os.remove(nvi)
-
-    print(f"[+] Payload trim complete ({removed} bloat root items + NVI2/Ext files stripped).")
 
 
 def prepare_beta_nvpi(unpack_dir, profile, cache_dir, offline=False):
@@ -491,62 +359,10 @@ def prepare_beta_nvpi(unpack_dir, profile, cache_dir, offline=False):
     print(f"[+] Bundled NVIDIA Profile Inspector v{nvpi_ver} (SHA256 verified) -> NVProfileInspector/")
 
 
-def prepare_beta_showcase_and_meta(unpack_dir, repo_dir, meta, cache_dir, offline=False):
-    """Write Showcase/showcase.json, reuse/download validated Beta covers, and write Showcase/package_meta.json."""
-    from PIL import Image
-
-    src_json = os.path.join(repo_dir, "data", "games_showcase.json")
+def prepare_beta_showcase_and_meta(unpack_dir, repo_dir, meta, cache_dir=None, offline=False):
+    """Write Showcase/package_meta.json without Pillow or external cover downloads (V12+ UI is baked into setup.exe)."""
     showcase_dir = os.path.join(unpack_dir, "Showcase")
     os.makedirs(showcase_dir, exist_ok=True)
-    sc_cache = os.path.join(cache_dir, "showcase")
-    os.makedirs(sc_cache, exist_ok=True)
-
-    with open(src_json, "r", encoding="utf-8") as f:
-        all_games = json.load(f)
-
-    beta_games = [g for g in all_games if g.get("beta")]
-    if not beta_games:
-        beta_games = all_games[:4]
-
-    for item in beta_games:
-        url = item.get("cover_url", "")
-        fname = item.get("slide_file", "")
-        expected_sha = item.get("sha256", "").strip().lower()
-        if url and fname:
-            dst = os.path.join(showcase_dir, fname)
-            crop = item.get("crop_rect")
-            key_src = f"{url}|{json.dumps(crop, sort_keys=True)}".encode("utf-8")
-            cache_name = f"{hashlib.sha256(key_src).hexdigest()[:16]}_{fname}"
-            cached_path = os.path.join(sc_cache, cache_name)
-            cached_ok = False
-            if os.path.isfile(cached_path) and os.path.getsize(cached_path) > 1024:
-                try:
-                    with Image.open(cached_path) as im:
-                        im.verify()
-                    if not expected_sha or _file_sha256(cached_path) == expected_sha:
-                        cached_ok = True
-                except Exception:
-                    try:
-                        os.remove(cached_path)
-                    except OSError:
-                        pass
-            if cached_ok:
-                shutil.copy2(cached_path, dst)
-                print(f"[+] Cached Beta cover: Showcase/{fname} ({os.path.getsize(dst)} bytes)")
-            else:
-                if offline:
-                    raise RuntimeError(f"Offline mode enabled and showcase cover missing from cache: {cached_path} ({fname})")
-                size = download_cover_file(url, dst, crop)
-                if size is not None:
-                    if expected_sha and _file_sha256(dst) != expected_sha:
-                        raise RuntimeError(f"Cover SHA256 mismatch for {fname}")
-                    tmp_cache = f"{cached_path}.{os.getpid()}.tmp"
-                    shutil.copy2(dst, tmp_cache)
-                    os.replace(tmp_cache, cached_path)
-                    print(f"[+] Downloaded Beta cover: Showcase/{fname} ({size} bytes)")
-
-    with open(os.path.join(showcase_dir, "showcase.json"), "w", encoding="utf-8") as f:
-        json.dump(beta_games, f, ensure_ascii=False, indent=2)
 
     meta_out = dict(meta)
     meta_out["estimated_mb"] = _dir_size_mb(unpack_dir)
@@ -555,426 +371,9 @@ def prepare_beta_showcase_and_meta(unpack_dir, repo_dir, meta, cache_dir, offlin
         meta_out["component_sizes_mb"] = measure_component_sizes_mb(unpack_dir, profile)
     with open(os.path.join(showcase_dir, "package_meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta_out, f, indent=2)
-    print(f"[+] Showcase ready ({len(beta_games)} slides, estimated size ~{meta_out['estimated_mb']} MiB).")
+    print(f"[+] Showcase package_meta.json ready (baked V12+ UI, estimated size ~{meta_out['estimated_mb']} MiB).")
 
 
-def build_rust_sfx_stub(repo_dir, ver_str, offline=False):
-    """Compile open_franken_sfx (native Rust SFX) in release mode and append OFD metadata."""
-    built_exe = _build_rust_binary(repo_dir, "open_franken_sfx", "sfx_stub.exe", "sfx_rust", offline=offline)
-
-    with open(built_exe, "rb") as f:
-        clean_pe = f.read()
-
-    cfg = (
-        ";!@OFD@!1\r\n"
-        f"version={ver_str}\r\n"
-        f"install_dir=%SystemDrive%\\NVIDIA\\OpenFrankenDriver\\{ver_str}\r\n"
-        ";!@OFD_END@!\r\n"
-    ).encode("utf-8")
-    print(f"[+] Pure Rust SFX stub ready: PE={len(clean_pe)} bytes, Config={len(cfg)} bytes")
-    return clean_pe + cfg
-
-
-def _discover_dangling_copy_infs(driver_dir, parsed_sections_by_inf, explicit_dangling):
-    """Find both configured dangling CopyINF targets and any CopyINF absent from Display.Driver."""
-    infs_present = {fn.lower() for fn in os.listdir(driver_dir) if fn.lower().endswith(".inf")}
-    dangling = set(explicit_dangling)
-    for sections in parsed_sections_by_inf.values():
-        for sec_lines in sections.values():
-            for row in sec_lines:
-                if "=" not in row:
-                    continue
-                k, v = row.split("=", 1)
-                if k.strip().strip('"').lower() == "copyinf":
-                    for tok in v.split(","):
-                        t = tok.strip().strip('"').lower()
-                        if t and t not in infs_present:
-                            dangling.add(t)
-    return dangling
-
-
-def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=False):
-    """Strip dead NVI2 remnants, telemetry, dangling CopyINF, and optional WSL2 libs inside Display.Driver."""
-    driver_dir = os.path.join(unpack_dir, "Display.Driver")
-    if not os.path.isdir(driver_dir):
-        return
-
-    prune_cfg = profile.get("prune", {})
-    remove_basenames = {x.lower() for x in prune_cfg.get("remove_basenames", [])}
-
-    def _is_wsl_so_token(tok):
-        t = tok.strip().strip('"').lower()
-        return t.endswith(".so") or ".so." in t
-
-    if strip_wsl:
-        remove_basenames.update(x.lower() for x in prune_cfg.get("wsl_elf_basenames", ["nvidia-smi", "nvidia-ngx-updater"]))
-        for root, _, files in os.walk(driver_dir):
-            for fn in files:
-                low = fn.lower()
-                if _is_wsl_so_token(low):
-                    remove_basenames.add(low)
-
-    removed_oems = 0
-    if strip_oem_infs:
-        for fn in list(os.listdir(driver_dir)):
-            if fn.lower().endswith(".inf") and fn.lower() != "nv_dispi.inf":
-                os.remove(os.path.join(driver_dir, fn))
-                removed_oems += 1
-
-    parsed_map = {}
-    inf_cache = {}
-    for fn in os.listdir(driver_dir):
-        if fn.lower().endswith(".inf"):
-            p = os.path.join(driver_dir, fn)
-            lines, inf_enc = inf_utils.read_inf_lines_auto(p)
-            inf_cache[fn] = (p, lines, inf_enc)
-            parsed_map[fn] = inf_utils.parse_inf_sections(lines)
-
-    dangling_copy_infs = _discover_dangling_copy_infs(
-        driver_dir,
-        parsed_map,
-        {x.lower() for x in prune_cfg.get("dangling_copy_infs", ["nvpcf.inf", "nvppc.inf"])},
-    )
-
-    for fn, (inf_path, lines, inf_enc) in inf_cache.items():
-        eol = inf_utils.detect_eol(lines)
-        all_secs = parsed_map[fn]
-        copy_sections = set()
-        for sec_lines in all_secs.values():
-            for row in sec_lines:
-                if "=" in row:
-                    k, v = row.split("=", 1)
-                    if k.strip().strip('"').lower() == "copyfiles":
-                        for tok in v.split(","):
-                            t = tok.strip().strip('"').lower()
-                            if t and not t.startswith("@"):
-                                copy_sections.add(t)
-
-        new_lines = []
-        cur_sec_low = ""
-        in_sdf = False
-        in_inc_sub = False
-        in_copy = False
-        scrubbed_lines = 0
-        skip_continuation = False
-
-        idx = 0
-        while idx < len(lines):
-            line = lines[idx]
-            s = inf_utils.strip_inf_comment(line)
-            if skip_continuation:
-                scrubbed_lines += 1
-                skip_continuation = s.endswith("\\")
-                idx += 1
-                continue
-
-            if s.startswith("[") and s.endswith("]"):
-                cur_sec_low = s[1:-1].strip().lower()
-                in_sdf = cur_sec_low.startswith("sourcedisksfiles")
-                in_inc_sub = cur_sec_low.startswith("includedsubpackages")
-                in_copy = cur_sec_low in copy_sections
-                new_lines.append(line)
-                idx += 1
-                continue
-            if not s:
-                new_lines.append(line)
-                idx += 1
-                continue
-
-            low = s.lower()
-            drop = False
-            replaced_line = None
-            next_idx = idx + 1
-            lhs_pre = s.split("=", 1)[0].strip().strip('"').lower() if "=" in s else ""
-            if strip_wsl and lhs_pre == "usermodedrivernamewsl":
-                drop = True
-            elif "=" in s:
-                lhs, rhs = s.split("=", 1)
-                lhs_l = lhs.strip().strip('"').lower()
-                rhs_l = rhs.strip().strip('"').lower()
-                if lhs_l == "copyinf":
-                    full_rhs, next_idx = inf_utils.collect_logical_rhs(lines, idx, rhs)
-                    changed, kept = inf_utils.filter_copyinf_tokens(full_rhs, dangling_copy_infs)
-                    if not kept:
-                        drop = True
-                    elif changed or next_idx > idx + 1:
-                        replaced_line = f"CopyINF = {', '.join(kept)}{eol}"
-                elif lhs_l == "copyfiles":
-                    full_rhs, next_idx = inf_utils.collect_logical_rhs(lines, idx, rhs)
-                    raw_toks = [t.strip() for t in full_rhs.split(",") if t.strip()]
-                    kept = []
-                    changed = False
-                    for t in raw_toks:
-                        if t.startswith("@"):
-                            fn_tok = t[1:].strip().strip('"').lower()
-                            if fn_tok in remove_basenames or (strip_wsl and _is_wsl_so_token(fn_tok)):
-                                changed = True
-                                continue
-                        kept.append(t)
-                    if changed:
-                        if not kept:
-                            drop = True
-                        else:
-                            replaced_line = f"CopyFiles = {', '.join(kept)}{eol}"
-                    elif next_idx > idx + 1:
-                        new_lines.extend(lines[idx:next_idx])
-                        idx = next_idx
-                        continue
-                elif in_sdf and (lhs_l in remove_basenames or (strip_wsl and _is_wsl_so_token(lhs_l))):
-                    drop = True
-                elif in_inc_sub and (rhs_l in remove_basenames or (strip_wsl and _is_wsl_so_token(rhs_l))):
-                    drop = True
-            elif in_copy:
-                parts = [p.strip().strip('"').lower() for p in s.split(",")[:2]]
-                if any(p in remove_basenames or (strip_wsl and _is_wsl_so_token(p)) for p in parts if p):
-                    drop = True
-
-            if drop:
-                scrubbed_lines += 1
-                skip_continuation = next_idx == idx + 1 and s.endswith("\\")
-                idx = next_idx
-                continue
-            if replaced_line is not None:
-                scrubbed_lines += 1
-                new_lines.append(replaced_line)
-                idx = next_idx
-                continue
-            new_lines.append(line)
-            idx = next_idx
-
-        if scrubbed_lines > 0:
-            inf_utils.write_inf_lines_auto(inf_path, new_lines, inf_enc)
-
-    remove_compressed = {
-        os.path.splitext(r)[0] + os.path.splitext(r)[1][:-1] + "_"
-        for r in remove_basenames
-        if len(os.path.splitext(r)[1]) >= 3
-    }
-    reclaimed = 0
-    removed_files = 0
-    for root, _, files in os.walk(driver_dir):
-        for fn in files:
-            low = fn.lower()
-            if (
-                low in remove_basenames
-                or low in remove_compressed
-                or (strip_wsl and _is_wsl_so_token(low))
-            ):
-                p = os.path.join(root, fn)
-                try:
-                    reclaimed += os.path.getsize(p)
-                    os.remove(p)
-                    removed_files += 1
-                except OSError:
-                    pass
-
-    print(
-        f"[+] Pruned Display.Driver: removed {removed_files} files "
-        f"({reclaimed / (1024 * 1024):.1f} MiB), {removed_oems} OEM INFs"
-        + (" [telemetry + WSL2 stripped]" if strip_wsl else " [telemetry stripped, WSL2 kept]")
-    )
-
-
-def _find_source_or_compressed(full_path):
-    """Check whether `full_path` or its Windows cabinet compressed counterpart (.??_) exists."""
-    if os.path.isfile(full_path):
-        return True
-    root_no_ext, ext = os.path.splitext(full_path)
-    if len(ext) >= 3:
-        comp_path = root_no_ext + ext[:-1] + "_"
-        if os.path.isfile(comp_path):
-            return True
-    parent = os.path.dirname(full_path) or "."
-    base_stem = os.path.basename(root_no_ext).lower()
-    if os.path.isdir(parent):
-        for fn in os.listdir(parent):
-            fn_l = fn.lower()
-            if fn_l.endswith("_") and os.path.splitext(fn_l)[0] == base_stem:
-                return True
-    return False
-
-
-def _verify_inf_source_files_exist(base_dir, inf_path):
-    """Verify every SourceDisksFiles, CopyFiles, and CopyINF target inside an INF resolves cleanly."""
-    lines, _ = inf_utils.read_inf_lines_auto(inf_path)
-    inf_label = os.path.basename(inf_path)
-    sections = inf_utils.parse_inf_sections(lines)
-
-    sdf_names = set()
-    copy_sections = set()
-    copy_at_files = set()
-    copy_inf_targets = []
-
-    for rows in sections.values():
-        for s in rows:
-            if "=" in s:
-                k, v = s.split("=", 1)
-                kl = k.strip().lower()
-                if kl == "copyfiles":
-                    for sec in v.split(","):
-                        sec_clean = sec.strip()
-                        if sec_clean.startswith("@"):
-                            at_fn = sec_clean[1:].strip().strip('"').lower()
-                            if at_fn:
-                                copy_at_files.add(at_fn)
-                        elif sec_clean:
-                            copy_sections.add(sec_clean.lower())
-                elif kl == "copyinf":
-                    for target in v.split(","):
-                        t = target.strip().strip('"')
-                        if t:
-                            copy_inf_targets.append(t)
-
-    missing = []
-    for sec_name, sec_rows in sections.items():
-        if not sec_name.startswith("sourcedisksfiles"):
-            continue
-        for s in sec_rows:
-            if "=" not in s:
-                continue
-            fname, rhs = [p.strip() for p in s.split("=", 1)]
-            fname = fname.strip('"')
-            sdf_names.add(fname.lower())
-            subdir = ""
-            if "," in rhs:
-                parts = rhs.split(",")
-                if len(parts) > 1:
-                    subdir = parts[1].strip().strip('"\\')
-            rel = os.path.join(subdir, fname) if subdir else fname
-            full = os.path.join(base_dir, rel)
-            if not _find_source_or_compressed(full):
-                missing.append(rel)
-
-    if missing:
-        raise RuntimeError(f"Smoke check failed: {inf_label} references missing SourceDisksFiles: {missing[:10]}")
-
-    dangling_copy = []
-    for at_fn in sorted(copy_at_files):
-        if at_fn not in sdf_names:
-            dangling_copy.append(f"CopyFiles=@{at_fn}")
-    for csec in sorted(copy_sections):
-        if csec not in sections:
-            dangling_copy.append(f"CopyFiles={csec} (missing section)")
-            continue
-        for row in sections[csec]:
-            parts = [p.strip().strip('"') for p in row.split(",")]
-            src_name = (parts[1] if len(parts) > 1 and parts[1] else parts[0]).lower()
-            if src_name and src_name not in sdf_names:
-                dangling_copy.append(f"[{csec}] -> {row}")
-
-    if dangling_copy:
-        raise RuntimeError(f"Smoke check failed: {inf_label} dangling CopyFiles refs: {dangling_copy[:10]}")
-
-    missing_copy_inf = [t for t in copy_inf_targets if not os.path.isfile(os.path.join(base_dir, t))]
-    if missing_copy_inf:
-        raise RuntimeError(f"Smoke check failed: {inf_label} references missing CopyINF targets: {missing_copy_inf[:10]}")
-
-
-def run_beta_smoke_check(unpack_dir, signtool, profile):
-    """Validate Beta payload: INFs, signed nv_disp.cat, signed setup.exe, PhysX JSON, Showcase, and bloat removal."""
-    print("\n[6/8] Running pre-pack Beta Smoke Check...")
-
-    inf_path = os.path.join(unpack_dir, "Display.Driver", "nv_dispi.inf")
-    cdf_path = os.path.join(unpack_dir, "Display.Driver", "nv_disp.cdf")
-    if os.path.exists(cdf_path):
-        raise RuntimeError("Beta smoke check failed: temporary Display.Driver/nv_disp.cdf was not removed!")
-
-    inf_lines_main, _ = inf_utils.read_inf_lines_auto(inf_path)
-    inf_text = "".join(inf_lines_main)
-    if "RM1457588" not in inf_text or "OpenFrankenDriver" not in inf_text:
-        raise RuntimeError("Beta smoke check failed: RM1457588 / OpenFrankenDriver entries missing from nv_dispi.inf!")
-
-    drv_dir = os.path.join(unpack_dir, "Display.Driver")
-    checked_infs = 0
-    bad_cats = []
-    for fn in sorted(os.listdir(drv_dir)):
-        if not fn.lower().endswith(".inf"):
-            continue
-        p = os.path.join(drv_dir, fn)
-        _verify_inf_source_files_exist(drv_dir, p)
-        checked_infs += 1
-        inf_lines, _ = inf_utils.read_inf_lines_auto(p)
-        inf_secs = inf_utils.parse_inf_sections(inf_lines)
-        for clean_l in inf_secs.get("version", []):
-            if "=" in clean_l:
-                k, v = [pt.strip() for pt in clean_l.split("=", 1)]
-                v_clean = v.strip('"')
-                if k.lower().startswith("catalogfile") and v_clean:
-                    if not os.path.isfile(os.path.join(drv_dir, v_clean)):
-                        bad_cats.append((fn, v_clean))
-    if bad_cats:
-        raise RuntimeError(f"Beta smoke check failed: INF references missing CatalogFile: {bad_cats[:5]}")
-
-    for entry in sorted(os.listdir(unpack_dir)):
-        if entry.lower() == "display.driver":
-            continue
-        sub_dir = os.path.join(unpack_dir, entry)
-        if not os.path.isdir(sub_dir):
-            continue
-        for root, _, files in os.walk(sub_dir):
-            for fn in sorted(files):
-                if fn.lower().endswith(".inf"):
-                    _verify_inf_source_files_exist(root, os.path.join(root, fn))
-                    checked_infs += 1
-
-    print(f"[+] Smoke check verified SourceDisksFiles/CopyFiles/CopyINF across {checked_infs} INFs")
-
-    cat_path = os.path.join(unpack_dir, "Display.Driver", "nv_disp.cat")
-    res_cat = subprocess.run([signtool, "verify", "/pa", cat_path], capture_output=True, text=True)
-    if res_cat.returncode != 0:
-        raise RuntimeError(f"Beta smoke check failed: nv_disp.cat invalid!\n{res_cat.stderr}")
-
-    setup_path = os.path.join(unpack_dir, "setup.exe")
-    res_exe = subprocess.run([signtool, "verify", "/pa", setup_path], capture_output=True, text=True)
-    if res_exe.returncode != 0:
-        raise RuntimeError(f"Beta smoke check failed: setup.exe signature invalid!\n{res_exe.stderr}")
-
-    hda_infs, ppc_inf = _discover_component_infs(unpack_dir)
-    req_list = [
-        os.path.join(unpack_dir, "FrankenDriver", "FrankenDriver.cer"),
-        os.path.join(unpack_dir, "PhysX", "physx_manifest.json"),
-        os.path.join(unpack_dir, "Showcase", "showcase.json"),
-        os.path.join(unpack_dir, "Showcase", "package_meta.json"),
-    ]
-    for h_inf in hda_infs:
-        req_list.append(os.path.join(unpack_dir, "HDAudio", h_inf))
-    if os.path.isdir(os.path.join(unpack_dir, "PPC")):
-        req_list.append(os.path.join(unpack_dir, "PPC", ppc_inf))
-    nvcpl_dir = os.path.join(unpack_dir, "Display.NVCPL")
-    nvcpl_bytes = {}
-    for nf in profile.get("nvcpl", {}).get("files", ["nvcplui.exe"]):
-        p_nf = os.path.join(nvcpl_dir, nf)
-        req_list.append(p_nf)
-        if os.path.isfile(p_nf):
-            with open(p_nf, "rb") as f_nf:
-                nvcpl_bytes[nf] = f_nf.read()
-    missing_imp = verify_nvcpl_pe_imports(nvcpl_bytes)
-    if missing_imp:
-        raise RuntimeError(f"Beta smoke check failed: NVCPL PE missing imports: {missing_imp}")
-    for npf in profile.get("nvpi", {}).get("files", []):
-        req_list.append(os.path.join(unpack_dir, "NVProfileInspector", npf))
-
-    for req in req_list:
-        if not os.path.isfile(req):
-            raise RuntimeError(f"Beta smoke check failed: missing {req}")
-
-    with open(os.path.join(unpack_dir, "PhysX", "physx_manifest.json"), "r", encoding="utf-8") as f:
-        pm = json.load(f)
-    views = {r["view"] for r in pm.get("registries", [])}
-    if not (views & {"x86", "x64"}):
-        raise RuntimeError(f"Beta smoke check failed: physx_manifest.json missing x86/x64 views ({views})")
-
-    with open(os.path.join(unpack_dir, "Showcase", "showcase.json"), "r", encoding="utf-8") as f:
-        slides = json.load(f)
-    if len(slides) < 4:
-        raise RuntimeError(f"Beta smoke check failed: expected >= 4 Beta slides, got {len(slides)}")
-    for s in slides:
-        img = os.path.join(unpack_dir, "Showcase", s["slide_file"])
-        if not os.path.isfile(img):
-            raise RuntimeError(f"Beta smoke check failed: missing cover {img}")
-
-    for forbidden in profile.get("prune", {}).get("forbidden_smoke_paths", []):
-        if os.path.exists(os.path.join(unpack_dir, forbidden.replace("/", os.sep))):
-            raise RuntimeError(f"Beta smoke check failed: forbidden bloat item still present: {forbidden}")
-
-    print(f"[+] Beta Smoke Check passed! Verified INF integrity, v2 nv_disp.cat, signed setup.exe, PhysX JSON, {len(slides)}-game Showcase, and zero telemetry.")
+def run_beta_smoke_check(unpack_dir, signtool, profile, infverif=None):
+    """Validate Beta payload via split smoke_check module."""
+    return smoke_check.run_beta_smoke_check(unpack_dir, signtool, profile, _discover_component_infs, infverif=infverif)

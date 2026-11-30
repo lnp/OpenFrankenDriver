@@ -32,7 +32,16 @@ pub(super) fn remove_store_nvcpl_if_present(
     let ps = sys32.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
     if ops.path_is_file(&ps) && !pkg_prefix.is_empty() {
         let ps_cmd = format!(
-            "$pkgs = @(Get-AppxPackage -AllUsers -Name '*{pkg_prefix}*'); if ($pkgs.Count -gt 0) {{ $pkgs | Remove-AppxPackage -AllUsers; Write-Output 'REMOVED' }}"
+            "$removed = $false; \
+             try {{ \
+               $pkgs = @(Get-AppxPackage -AllUsers -Name '*{pkg_prefix}*' -ErrorAction Stop); \
+               if ($pkgs.Count -gt 0) {{ $pkgs | Remove-AppxPackage -AllUsers -ErrorAction Stop; $removed = $true }} \
+             }} catch {{}}; \
+             try {{ \
+               $prov = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object {{ $_.DisplayName -like '*{pkg_prefix}*' -or $_.PackageName -like '*{pkg_prefix}*' }}); \
+               if ($prov.Count -gt 0) {{ $prov | Remove-AppxProvisionedPackage -Online -ErrorAction Stop | Out-Null; $removed = $true }} \
+             }} catch {{}}; \
+             if ($removed) {{ Write-Output 'REMOVED' }}"
         );
         match ops.run_hidden_timeout(
             &ps,

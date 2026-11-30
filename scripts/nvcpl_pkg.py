@@ -47,8 +47,21 @@ def read_pe_imports(data):
     if num_rva < 2:
         return []
     imp_rva, _ = struct.unpack_from("<II", data, dd_off + 8)
-    if imp_rva == 0:
+    delay_rva, _ = (
+        struct.unpack_from("<II", data, dd_off + 13 * 8)
+        if num_rva > 13 and dd_off + 14 * 8 <= min(len(data), opt_off + opt_sz)
+        else (0, 0)
+    )
+    if imp_rva == 0 and delay_rva == 0:
         return []
+
+    image_base = (
+        struct.unpack_from("<Q", data, opt_off + 24)[0]
+        if magic == 0x20B and opt_off + 32 <= opt_off + opt_sz
+        else struct.unpack_from("<I", data, opt_off + 28)[0]
+        if opt_off + 32 <= opt_off + opt_sz
+        else 0
+    )
 
     sec_off = opt_off + opt_sz
     secs = []
@@ -67,19 +80,42 @@ def read_pe_imports(data):
                     return ra + delta
         return None
 
-    desc_off = rva_to_off(imp_rva)
     dlls = []
-    while desc_off is not None and desc_off + 20 <= len(data):
-        oft, _, _, name_rva, first_thunk = struct.unpack_from("<IIIII", data, desc_off)
-        if name_rva == 0 and first_thunk == 0:
-            break
-        if name_rva != 0:
-            no = rva_to_off(name_rva)
-            if no is not None:
-                end = data.find(b"\x00", no)
-                if end > no:
-                    dlls.append(data[no:end].decode("ascii", errors="replace").lower())
-        desc_off += 20
+    seen = set()
+
+    def _add_dll_name(name_rva):
+        if name_rva == 0:
+            return
+        no = rva_to_off(name_rva)
+        if no is not None:
+            end = data.find(b"\x00", no)
+            if end > no:
+                dn = data[no:end].decode("ascii", errors="replace").lower()
+                if dn and dn not in seen:
+                    seen.add(dn)
+                    dlls.append(dn)
+
+    if imp_rva != 0:
+        desc_off = rva_to_off(imp_rva)
+        while desc_off is not None and desc_off + 20 <= len(data):
+            oft, _, _, name_rva, first_thunk = struct.unpack_from("<IIIII", data, desc_off)
+            if name_rva == 0 and first_thunk == 0:
+                break
+            _add_dll_name(name_rva)
+            desc_off += 20
+
+    # IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT (index 13, 32-byte ImgDelayDescr entries)
+    if delay_rva != 0:
+        d_off = rva_to_off(delay_rva)
+        while d_off is not None and d_off + 32 <= len(data):
+            gr_attrs, name_val, _, _, _, _, _, _ = struct.unpack_from("<8I", data, d_off)
+            if gr_attrs == 0 and name_val == 0:
+                break
+            if name_val != 0:
+                rva = name_val if (gr_attrs & 1) else max(0, name_val - (image_base & 0xFFFFFFFF))
+                _add_dll_name(rva)
+            d_off += 32
+
     return dlls
 
 
@@ -111,10 +147,21 @@ def _arch_rank(name):
 def _collect_zip_members(zf):
     files_map = {}
     members = [m for m in zf.infolist() if not m.is_dir()]
-    # Prefer root-level entries over nested locale folders (shallow path wins)
-    members.sort(key=lambda m: (m.filename.count("/"), m.filename.lower()))
+    # Locale priority: package root > en-US > other nested folders
+    def _sort_key(m):
+        norm = m.filename.replace("\\", "/")
+        low = norm.lower()
+        if "/" not in norm:
+            prio = 0
+        elif "/en-us/" in f"/{low}":
+            prio = 1
+        else:
+            prio = 2
+        return (prio, norm.count("/"), low)
+
+    members.sort(key=_sort_key)
     for m in members:
-        key = os.path.basename(m.filename).lower()
+        key = m.filename.replace("\\", "/").rsplit("/", 1)[-1].lower()
         files_map.setdefault(key, zf.read(m))
     return files_map
 
