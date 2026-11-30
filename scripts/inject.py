@@ -115,6 +115,16 @@ def _os_build_from_section(sec_lower):
     return int(m.group(1)) if m else 0
 
 
+def _read_inf_lines_auto(path):
+    """Read INF file preserving detected encoding (UTF-16LE BOM/heuristic or latin1)."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith(b"\xff\xfe") or (len(raw) >= 8 and raw[1] == 0 and raw[3] == 0):
+        txt = raw.decode("utf-16-le", errors="replace").lstrip("\ufeff")
+        return txt.splitlines(keepends=True), "utf-16-le"
+    return raw.decode("latin1", errors="replace").splitlines(keepends=True), "latin1"
+
+
 def inject(src_inf, dst_inf=None, db_path=None):
     """Patch nv_dispi.inf dynamically across all NVIDIA_Devices NTamd64 OS tables + RM1457588 bypass."""
     if dst_inf is None:
@@ -135,8 +145,7 @@ def inject(src_inf, dst_inf=None, db_path=None):
     templates = db.get("section_templates", {})
     strings = db.get("strings", [])
 
-    with open(src_inf, "r", encoding="latin1") as f:
-        lines = f.readlines()
+    lines, inf_encoding = _read_inf_lines_auto(src_inf)
 
     all_sections = _parse_inf_sections(lines)
     # Match [NVIDIA_Devices.NTamd64.10.0...17134], [...26200], and any future Windows builds [...28xxx]
@@ -223,8 +232,12 @@ def inject(src_inf, dst_inf=None, db_path=None):
         new_lines.append(st + "\n" if not st.endswith("\n") else st)
     new_lines.append("\n")
 
-    with open(dst_inf, "w", encoding="latin1") as f:
-        f.writelines(new_lines)
+    with open(dst_inf, "wb") as f:
+        text_out = "".join(new_lines)
+        if inf_encoding == "utf-16-le":
+            f.write(b"\xff\xfe" + text_out.encode("utf-16-le"))
+        else:
+            f.write(text_out.encode("latin1"))
 
     print(f"[+] INF Patch Complete: {dst_inf}")
     for sec_name, cnt in injected_tables.items():

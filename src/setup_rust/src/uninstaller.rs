@@ -66,18 +66,7 @@ where
     // Restore Windows Update driver policy ONLY if OpenFrankenDriver applied it
     let arp_key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenFrankenDriver";
     if win32::reg_read_dword(arp_key, "BlockWuApplied", RegView::Native64) == Some(1) {
-        win32::reg_delete_value(
-            r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
-            "ExcludeWUDriversInQualityUpdate",
-            RegView::Native64,
-        );
-        let _ = win32::reg_set_dword(
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching",
-            "SearchOrderConfig",
-            1,
-            RegView::Native64,
-        );
-        win32::log_line("Restored Windows Update driver policy on uninstall.");
+        crate::installer::restore_wu_driver_policy();
     }
     win32::reg_delete_tree(arp_key, RegView::Native64);
 

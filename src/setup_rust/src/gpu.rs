@@ -153,13 +153,30 @@ pub fn select_display_inf(display_dir: &Path, hwids: &[String]) -> PathBuf {
             .collect();
         oems.sort();
         for oem in oems {
-            if inf_contains_any_hwid(&oem, hwids) {
+            if inf_uses_nv_disp_catalog(&oem) && inf_contains_any_hwid(&oem, hwids) {
                 win32::log_line(&format!("Matched OEM INF instead of nv_dispi.inf: {}", oem.display()));
                 return oem;
             }
         }
     }
     primary
+}
+
+fn inf_uses_nv_disp_catalog(inf_path: &Path) -> bool {
+    let Ok(bytes) = fs::read(inf_path) else {
+        return false;
+    };
+    let slice = &bytes[..bytes.len().min(64 * 1024)];
+    let txt = decode_inf_text(slice).to_ascii_lowercase();
+    for line in txt.lines() {
+        let clean = line.split(';').next().unwrap_or("").trim();
+        if let Some((k, v)) = clean.split_once('=') {
+            if k.trim().starts_with("catalogfile") {
+                return v.trim() == "nv_disp.cat";
+            }
+        }
+    }
+    false
 }
 
 fn decode_inf_text(bytes: &[u8]) -> String {
@@ -200,10 +217,32 @@ fn inf_contains_any_hwid(inf_path: &Path, hwids: &[String]) -> bool {
             candidates.push(up);
         }
     }
-    candidates.sort_by_key(|b| std::cmp::Reverse(b.len()));
-    for cand in candidates {
-        if text.contains(&cand) {
-            return true;
+    if candidates.is_empty() {
+        return false;
+    }
+    for raw_line in text.lines() {
+        let line = raw_line.split(';').next().unwrap_or("").trim();
+        if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
+            continue;
+        }
+        let Some((_, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if !rhs.contains("VEN_10DE") {
+            continue;
+        }
+        for tok in rhs.split(',').skip(1) {
+            let clean_tok = tok.trim();
+            if !clean_tok.starts_with("PCI\\VEN_10DE&DEV_") {
+                continue;
+            }
+            if candidates.iter().any(|cand| {
+                clean_tok == cand
+                    || clean_tok.starts_with(&format!("{cand}&"))
+                    || cand.starts_with(&format!("{clean_tok}&"))
+            }) {
+                return true;
+            }
         }
     }
     false
@@ -366,10 +405,34 @@ mod tests {
         let real_disp = dir.join("oem92.inf");
         fs::write(
             &real_disp,
-            "[Version]\r\nClass = Display\r\nClassGUID = {4D36E968-E325-11CE-BFC1-08002BE10318}\r\n[Models]\r\nPCI\\VEN_10DE&DEV_249D\r\n",
+            "[Version]\r\nClass = Display\r\nClassGUID = {4D36E968-E325-11CE-BFC1-08002BE10318}\r\nCatalogFile = NV_DISP.CAT\r\n[Models]\r\n%DEV% = Section001, PCI\\VEN_10DE&DEV_249D\r\n",
         ).unwrap();
         assert!(is_nvidia_inf(&real_disp, false));
         assert!(is_nvidia_inf(&real_disp, true));
+
+        let commented = dir.join("fake_comment.inf");
+        fs::write(
+            &commented,
+            "[Version]\r\nCatalogFile = other.cat\r\n; %GPU% = Section001, PCI\\VEN_10DE&DEV_2204\r\n",
+        ).unwrap();
+        assert!(!inf_contains_any_hwid(&commented, &["PCI\\VEN_10DE&DEV_2204".to_string()]));
+        assert!(!inf_uses_nv_disp_catalog(&commented));
+
+        let valid_model = dir.join("valid_model.inf");
+        fs::write(
+            &valid_model,
+            "[Version]\r\nCatalogFile = NV_DISP.CAT\r\n[NVIDIA_Devices]\r\n%DEV% = Section001, PCI\\VEN_10DE&DEV_2204&SUBSYS_123410DE\r\n",
+        ).unwrap();
+        assert!(inf_uses_nv_disp_catalog(&valid_model));
+        assert!(inf_contains_any_hwid(&valid_model, &["PCI\\VEN_10DE&DEV_2204&REV_A1".to_string()]));
+        assert!(inf_contains_any_hwid(
+            &real_disp,
+            &["PCI\\VEN_10DE&DEV_249D&SUBSYS_123410DE&REV_A1".to_string()]
+        ));
+        assert!(!inf_contains_any_hwid(
+            &valid_model,
+            &["PCI\\VEN_10DE&DEV_2204&SUBSYS_999910DE".to_string()]
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

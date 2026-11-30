@@ -449,6 +449,25 @@ def build_rust_sfx_stub(repo_dir, ver_str):
     return clean_pe + cfg
 
 
+def _read_inf_lines_auto(inf_path):
+    """Read an INF file decoding UTF-16LE (BOM or null-byte heuristic) or latin1 cleanly."""
+    with open(inf_path, "rb") as f:
+        raw = f.read()
+    if raw.startswith(b"\xff\xfe") or (len(raw) >= 8 and raw[1] == 0 and raw[3] == 0):
+        txt = raw.decode("utf-16-le", errors="replace").lstrip("\ufeff")
+        return txt.splitlines(keepends=True), "utf-16-le"
+    return raw.decode("latin1", errors="replace").splitlines(keepends=True), "latin1"
+
+
+def _write_inf_lines_auto(inf_path, lines, encoding):
+    text_out = "".join(lines)
+    with open(inf_path, "wb") as f:
+        if encoding == "utf-16-le":
+            f.write(b"\xff\xfe" + text_out.encode("utf-16-le"))
+        else:
+            f.write(text_out.encode("latin1"))
+
+
 def prune_display_driver(unpack_dir, strip_wsl=True, strip_oem_infs=False):
     """Strip dead NVI2 remnants, telemetry, and optional WSL2 Linux libs inside Display.Driver cleanly."""
     driver_dir = os.path.join(unpack_dir, "Display.Driver")
@@ -491,8 +510,7 @@ def prune_display_driver(unpack_dir, strip_wsl=True, strip_oem_infs=False):
         if not fn.lower().endswith(".inf"):
             continue
         inf_path = os.path.join(driver_dir, fn)
-        with open(inf_path, "r", encoding="latin1", errors="replace") as f:
-            lines = f.readlines()
+        lines, inf_enc = _read_inf_lines_auto(inf_path)
 
         new_lines = []
         in_sdf = False
@@ -529,8 +547,7 @@ def prune_display_driver(unpack_dir, strip_wsl=True, strip_oem_infs=False):
             new_lines.append(line)
 
         if scrubbed_lines > 0:
-            with open(inf_path, "w", encoding="latin1") as f:
-                f.writelines(new_lines)
+            _write_inf_lines_auto(inf_path, new_lines, inf_enc)
 
     reclaimed = 0
     removed_files = 0
@@ -555,8 +572,7 @@ def prune_display_driver(unpack_dir, strip_wsl=True, strip_oem_infs=False):
 
 def _verify_inf_source_files_exist(driver_dir, inf_path):
     """Verify every file in [SourceDisksFiles] exists AND no CopyFiles item references a pruned source."""
-    with open(inf_path, "r", encoding="latin1", errors="replace") as f:
-        lines = f.readlines()
+    lines, _ = _read_inf_lines_auto(inf_path)
 
     comp_exts = {".dll": ".dl_", ".exe": ".ex_", ".sys": ".sy_"}
     sdf_names = set()
@@ -633,6 +649,24 @@ def run_beta_smoke_check(unpack_dir, signtool):
         raise RuntimeError("Beta smoke check failed: RM1457588 / OpenFrankenDriver entries missing from nv_dispi.inf!")
 
     _verify_inf_source_files_exist(os.path.join(unpack_dir, "Display.Driver"), inf_path)
+
+    # Verify every Display.Driver/*.inf declares an existing CatalogFile (e.g. nv_disp.cat)
+    drv_dir = os.path.join(unpack_dir, "Display.Driver")
+    bad_cats = []
+    for fn in sorted(os.listdir(drv_dir)):
+        if not fn.lower().endswith(".inf"):
+            continue
+        inf_lines, _ = _read_inf_lines_auto(os.path.join(drv_dir, fn))
+        for raw_l in inf_lines[:100]:
+            clean_l = raw_l.split(";", 1)[0].strip()
+            if "=" in clean_l:
+                k, v = [p.strip() for p in clean_l.split("=", 1)]
+                if k.lower().startswith("catalogfile") and v:
+                    if not os.path.isfile(os.path.join(drv_dir, v)):
+                        bad_cats.append((fn, v))
+                    break
+    if bad_cats:
+        raise RuntimeError(f"Beta smoke check failed: INF references missing CatalogFile: {bad_cats[:5]}")
 
     cat_path = os.path.join(unpack_dir, "Display.Driver", "NV_DISP.CAT")
     res_cat = subprocess.run([signtool, "verify", "/pa", cat_path], capture_output=True, text=True)

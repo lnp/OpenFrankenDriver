@@ -232,6 +232,12 @@ extern "system" {
     fn Process32NextW(hSnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> i32;
     fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> HANDLE;
     fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> i32;
+    fn CreateJobObjectW(lpJobAttributes: *const c_void, lpName: *const u16) -> HANDLE;
+    fn SetInformationJobObject(
+        hJob: HANDLE, JobObjectInformationClass: i32, lpJobObjectInformation: *const c_void, cbJobObjectInformationLength: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> i32;
+    fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) -> i32;
     fn CloseHandle(hObject: HANDLE) -> i32;
 
     fn MsiSetInternalUI(dwUILevel: u32, phWnd: *mut HWND) -> u32;
@@ -680,10 +686,59 @@ where
         return Err(format!("{} {}", crate::i18n::tr("Не удалось запустить", "Failed to launch"), exe.display()));
     }
 
+    // Bind bounded commands to a Job Object so any child process tree is killed cleanly on timeout.
+    let h_job: HANDLE = if timeout_ms > 0 {
+        #[repr(C)]
+        struct JobBasicLimit {
+            per_proc: i64,
+            per_job: i64,
+            limit_flags: u32,
+            min_ws: usize,
+            max_ws: usize,
+            active_limit: u32,
+            affinity: usize,
+            prio: u32,
+            sched: u32,
+        }
+        #[repr(C)]
+        struct IoCounters {
+            _vals: [u64; 6],
+        }
+        #[repr(C)]
+        struct JobExtLimit {
+            basic: JobBasicLimit,
+            io: IoCounters,
+            proc_mem: usize,
+            job_mem: usize,
+            peak_proc_mem: usize,
+            peak_job_mem: usize,
+        }
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if !job.is_null() {
+                let mut info: JobExtLimit = std::mem::zeroed();
+                info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JobExtLimit>() as u32,
+                );
+                let _ = AssignProcessToJobObject(job, pi.h_process);
+            }
+            job
+        }
+    } else {
+        std::ptr::null_mut()
+    };
+
     let start = tick_count();
     let mut timed_out = false;
     loop {
-        let w = unsafe { WaitForSingleObject(pi.h_process, 1000) };
+        let w = unsafe { WaitForSingleObject(pi.h_process, 500) };
         let elapsed = tick_count().saturating_sub(start);
         if w == WAIT_OBJECT_0 {
             break;
@@ -697,6 +752,9 @@ where
                 pi.dw_process_id
             ));
             unsafe {
+                if !h_job.is_null() {
+                    TerminateJobObject(h_job, 0x102);
+                }
                 TerminateProcess(pi.h_process, 0x102);
                 WaitForSingleObject(pi.h_process, 500);
             }
@@ -710,6 +768,9 @@ where
         GetExitCodeProcess(pi.h_process, &mut raw_code);
         CloseHandle(pi.h_thread);
         CloseHandle(pi.h_process);
+        if !h_job.is_null() {
+            CloseHandle(h_job);
+        }
     }
 
     let raw_bytes = fs::read(&tmp_out).unwrap_or_default();
@@ -1529,5 +1590,16 @@ mod tests {
         let still_there = target.exists() || parent.exists();
         let _ = fs::remove_dir_all(&parent);
         assert!(!still_there, "expected target and empty parent to be deleted cleanly");
+    }
+
+    #[test]
+    fn timeout_kills_child_process_tree_via_job_object() {
+        let cmd = system_directory().join("cmd.exe");
+        let t0 = std::time::Instant::now();
+        let res = run_hidden_timeout(&cmd, &["/d", "/c", "ping -n 30 127.0.0.1 >nul"], 450)
+            .expect("spawn cmd.exe");
+        let elapsed = t0.elapsed();
+        assert!(res.2, "expected timed_out=true");
+        assert!(elapsed.as_secs_f32() < 4.0, "timeout cleanup took too long: {:?}", elapsed);
     }
 }

@@ -113,19 +113,20 @@ def generate_security_catalog(unpack_dir, makecat, signtool, pfx_path, pfx_pass)
             raw_files.append((fname, rel))
 
     name_counts = Counter(fname.lower() for fname, _ in raw_files)
-    with open(cdf_path, "w", encoding="ascii") as f_cdf:
-        f_cdf.write("[CatalogHeader]\nName=nv_disp.cat\nResultDir=.\nCatalogVersion=2\nHashAlgorithms=SHA256\n\n[CatalogFiles]\n")
-        for fname, relpath in sorted(raw_files, key=lambda x: x[1]):
-            tag = relpath.replace("\\", "_") if name_counts[fname.lower()] > 1 else fname
-            f_cdf.write(f"<HASH>{tag}={relpath}\n")
+    try:
+        with open(cdf_path, "w", encoding="ascii") as f_cdf:
+            f_cdf.write("[CatalogHeader]\nName=nv_disp.cat\nResultDir=.\nCatalogVersion=2\nHashAlgorithms=SHA256\n\n[CatalogFiles]\n")
+            for fname, relpath in sorted(raw_files, key=lambda x: x[1]):
+                tag = relpath.replace("\\", "_") if name_counts[fname.lower()] > 1 else fname
+                f_cdf.write(f"<HASH>{tag}={relpath}\n")
 
-    subprocess.run([makecat, "-v", "nv_disp.cdf"], cwd=driver_dir, check=True)
-    if os.path.exists(cdf_path):
-        os.remove(cdf_path)
-
-    for tmp_f in temp_expanded_files:
-        if os.path.exists(tmp_f):
-            os.remove(tmp_f)
+        subprocess.run([makecat, "-v", "nv_disp.cdf"], cwd=driver_dir, check=True)
+    finally:
+        if os.path.exists(cdf_path):
+            os.remove(cdf_path)
+        for tmp_f in temp_expanded_files:
+            if os.path.exists(tmp_f):
+                os.remove(tmp_f)
 
     print("[*] Signing nv_disp.cat with RFC3161 timestamp...")
     beta_builder.sign_with_timestamp(signtool, pfx_path, pfx_pass, cat_path, TIMESTAMP_URL)

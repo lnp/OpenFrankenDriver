@@ -79,22 +79,9 @@ where
         on_crt(&format!("ENUM:{h}"));
     }
 
-    // Step 1: Stop active tray/CPL processes in ALL modes; prepare clean-install folders/reg safely BEFORE touching DriverStore
+    // Step 1: Stop active tray/CPL/container processes & services (non-destructive until package stage succeeds!)
     on_progress(5, tr("[1/10] Подготовка системы и очистка кэшей...", "[1/10] Preparing system & purging caches..."));
-    win32::terminate_processes_by_name("nvcplui.exe");
-    win32::terminate_processes_by_name("NvGpuUtilization.exe");
-    win32::terminate_processes_by_name("nvidiaProfileInspector.exe");
-    if opts.clean_install {
-        on_crt("CLEAN.MODE=ON");
-        cleanup_existing_driver_pre_stage(&mut on_crt);
-    } else {
-        on_crt("STOP:NVCPL+GPUUtil");
-        on_crt("SVC.STOP:NVDisplay.ContainerLS");
-        win32::stop_service("NVDisplay.ContainerLocalSystem", 12_000);
-        win32::stop_service("nvsvc", 5_000);
-        let _ = cleanup_conflicting_official_arp();
-        on_crt("ARP.CLEAN:CONFLICTS");
-    }
+    stop_processes_and_services_pre_stage(opts.clean_install, &mut on_crt);
     cleanup_legacy_and_caches(opts.clean_install);
     on_crt("CACHE.PURGE:NV+GL+DRS");
 
@@ -146,9 +133,14 @@ where
         let _ = win32::reg_set_dword(svc_sub, "DisableLoad", 1, RegView::Native64);
     }
     on_crt("REG:PLUGINS.DisableLoad=1");
+    let arp_key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenFrankenDriver";
+    let was_wu_blocked = win32::reg_read_dword(arp_key, "BlockWuApplied", RegView::Native64) == Some(1);
     if opts.block_wu {
         apply_wu_driver_block(&mut warnings);
         on_crt("POLICY:WU_DRV_BLOCK=1");
+    } else if was_wu_blocked {
+        restore_wu_driver_policy();
+        on_crt("POLICY:WU_DRV_BLOCK=0");
     }
     if opts.install_nvcpl {
         let _ = apply_nvcpl_policy_flags();
@@ -178,9 +170,16 @@ where
     let pnputil = sys32.join("pnputil.exe");
     let inf_arg = target_inf.to_string_lossy().into_owned();
 
-    // Stage into DriverStore FIRST so signature / catalog / file integrity is verified before touching old OEMs
+    // Stage into DriverStore FIRST so signature / catalog / file integrity is verified before touching old OEMs or registry
     on_crt("PNP.STAGE:/add-driver");
-    let (stage_rc, stage_out) = win32::run_hidden(&pnputil, &["/add-driver", &inf_arg])?;
+    let (stage_rc, stage_out, stage_timed_out) = win32::run_hidden_timeout(&pnputil, &["/add-driver", &inf_arg], 120_000)?;
+    if stage_timed_out {
+        on_crt("PNP.STAGE_ERR[TIMEOUT]");
+        return Err(tr(
+            "pnputil превысил таймаут (120с) при проверке пакета драйвера.",
+            "pnputil exceeded the 120s timeout while staging the driver package.",
+        ).to_string());
+    }
     match stage_rc {
         0 | 259 => {}
         3010 => reboot_required = true,
@@ -195,19 +194,24 @@ where
         }
     }
     let after_stage_infs = gpu::snapshot_oem_infs(&windows_inf_dir);
-    let mut keep_staged_infs: Vec<String> = after_stage_infs.difference(&before_infs).cloned().collect();
+    let newly_staged_only: Vec<String> = after_stage_infs.difference(&before_infs).cloned().collect();
+    let mut keep_staged_infs = newly_staged_only.clone();
     for published in gpu::extract_oem_infs_from_output(&stage_out) {
         if !keep_staged_infs.iter().any(|x| x.eq_ignore_ascii_case(&published)) {
             keep_staged_infs.push(published);
         }
     }
 
-    // Clean mode purges Display+Audio+PPC; normal upgrade purges older Display OEM INFs so WHQL never outranks us later
+    // Now that the new package is verified & staged cleanly, execute Clean/Upgrade purge safely!
     if purge_old_nvidia_oems(&windows_inf_dir, &pnputil, &keep_staged_infs, !opts.clean_install, &mut on_crt) {
         reboot_required = true;
     }
     if opts.clean_install {
+        cleanup_existing_driver_after_stage(&mut on_crt);
         let _ = win32::remove_phantom_nvidia_devices();
+    } else {
+        let _ = cleanup_conflicting_official_arp();
+        on_crt("ARP.CLEAN:CONFLICTS");
     }
 
     on_crt("PNP.ADD:/install");
@@ -220,7 +224,7 @@ where
     let (pnp_rc, pnp_out, pnp_timed_out) = win32::run_hidden_timeout_with_ticks(
         &pnputil,
         &["/add-driver", &inf_arg, "/install"],
-        0,
+        600_000,
         |elapsed_ms| {
             if elapsed_ms >= next_tick_ms {
                 let secs = elapsed_ms / 1000;
@@ -235,12 +239,22 @@ where
             }
         },
     )?;
-    let _ = pnp_timed_out;
+    if pnp_timed_out {
+        on_crt("PNP.ERR[TIMEOUT]");
+        let fail_infs: Vec<String> = gpu::snapshot_oem_infs(&windows_inf_dir).difference(&before_infs).cloned().collect();
+        rollback_new_oems(&pnputil, &fail_infs);
+        return Err(tr(
+            "pnputil /install превысил защитный таймаут (600с). Установка отменена.",
+            "pnputil /install exceeded the 600s safety timeout. Setup was rolled back.",
+        ).to_string());
+    }
     match pnp_rc {
         0 | 259 => {}
         3010 => reboot_required = true,
         other => {
             on_crt(&format!("PNP.ERR[{other}]"));
+            let fail_infs: Vec<String> = gpu::snapshot_oem_infs(&windows_inf_dir).difference(&before_infs).cloned().collect();
+            rollback_new_oems(&pnputil, &fail_infs);
             return Err(format!(
                 "{} {other} ({}):\n{}",
                 tr("pnputil вернул ошибку", "pnputil failed with code"),
@@ -275,7 +289,7 @@ where
     let removed_root = win32::remove_dangling_root_devices(&["ROOT\\NVMODULETRACKER", "ROOT\\NVVHCI"]);
     on_crt(&format!("DEV.PRUNE:ROOT={removed_root}"));
 
-    if let Err(e) = confirm_display_install(&sys32, !sys.hwids.is_empty(), reboot_required) {
+    if let Err(e) = confirm_display_install(&sys32, !sys.hwids.is_empty(), reboot_required, sb) {
         on_crt("VERIFY:FAIL");
         rollback_new_oems(&pnputil, &newly_added_infs);
         return Err(e);
@@ -434,31 +448,42 @@ fn cleanup_official_arp_entries(clean_all: bool) -> usize {
     count
 }
 
-fn cleanup_existing_driver_pre_stage<G: FnMut(&str)>(on_crt: &mut G) {
-    win32::log_line("Clean Install (pre-stage): stopping official NVIDIA processes/services and purging folders/reg...");
-    for proc_name in [
-        "nvcplui.exe",
-        "NvGpuUtilization.exe",
-        "nvidiaProfileInspector.exe",
-        "NVIDIA App.exe",
-        "NVIDIA Overlay.exe",
-        "nvcontainer.exe",
-        "nvsphelper64.exe",
-        "PresentMon_x64.exe",
-    ] {
-        win32::terminate_processes_by_name(proc_name);
+fn stop_processes_and_services_pre_stage<G: FnMut(&str)>(clean_install: bool, on_crt: &mut G) {
+    win32::terminate_processes_by_name("nvcplui.exe");
+    win32::terminate_processes_by_name("NvGpuUtilization.exe");
+    win32::terminate_processes_by_name("nvidiaProfileInspector.exe");
+    if clean_install {
+        on_crt("CLEAN.MODE=ON");
+        win32::log_line("Clean Install (pre-stage): stopping official NVIDIA processes and services...");
+        for proc_name in [
+            "NVIDIA App.exe",
+            "NVIDIA Overlay.exe",
+            "nvcontainer.exe",
+            "nvsphelper64.exe",
+            "PresentMon_x64.exe",
+        ] {
+            win32::terminate_processes_by_name(proc_name);
+        }
+        for svc in [
+            "NVDisplay.ContainerLocalSystem",
+            "NvContainerLocalSystem",
+            "NvContainerNetworkService",
+            "NvTelemetryContainer",
+            "FvSvc",
+            "nvsvc",
+        ] {
+            win32::stop_service(svc, 8_000);
+        }
+    } else {
+        on_crt("STOP:NVCPL+GPUUtil");
+        on_crt("SVC.STOP:NVDisplay.ContainerLS");
+        win32::stop_service("NVDisplay.ContainerLocalSystem", 12_000);
+        win32::stop_service("nvsvc", 5_000);
     }
-    for svc in [
-        "NVDisplay.ContainerLocalSystem",
-        "NvContainerLocalSystem",
-        "NvContainerNetworkService",
-        "NvTelemetryContainer",
-        "FvSvc",
-        "nvsvc",
-    ] {
-        win32::stop_service(svc, 8_000);
-    }
+}
 
+fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(on_crt: &mut G) {
+    win32::log_line("Clean Install (post-stage): purging old PhysX, NVCPL, shortcuts, ARP, and NVIDIA registry...");
     on_crt("Clean: removing old PhysX/NVCPL");
     physx_manifest::uninstall();
 
@@ -530,6 +555,22 @@ fn purge_old_nvidia_oems<G: FnMut(&str)>(
         }
     }
     needs_reboot
+}
+
+/// Remove OpenFrankenDriver's Windows Update driver block policies if previously set.
+pub fn restore_wu_driver_policy() {
+    win32::reg_delete_value(
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+        "ExcludeWUDriversInQualityUpdate",
+        RegView::Native64,
+    );
+    let _ = win32::reg_set_dword(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching",
+        "SearchOrderConfig",
+        1,
+        RegView::Native64,
+    );
+    win32::log_line("Restored Windows Update driver policy (ExcludeWUDriversInQualityUpdate cleared, SearchOrderConfig=1).");
 }
 
 fn apply_wu_driver_block(warnings: &mut Vec<String>) {
@@ -758,7 +799,7 @@ fn find_latest_nv_driverstore() -> Option<PathBuf> {
     cands.into_iter().next().map(|(_, p)| p)
 }
 
-fn confirm_display_install(sys32: &Path, gpu_present: bool, reboot_pending: bool) -> Result<(), String> {
+fn confirm_display_install(sys32: &Path, gpu_present: bool, reboot_pending: bool, secure_boot: Option<u32>) -> Result<(), String> {
     if !gpu_present {
         win32::log_line("Confirm-install: no NVIDIA PCI GPU detected; staged INF without active hardware binding.");
         return Ok(());
@@ -776,8 +817,16 @@ fn confirm_display_install(sys32: &Path, gpu_present: bool, reboot_pending: bool
         for (inst, st, prob) in win32::check_nvidia_gpu_devnode_status() {
             win32::log_line(&format!("Confirm-install devnode: {inst} -> Status=0x{st:08X}, Problem={prob}"));
             if prob == 52 {
+                let sb_note = if secure_boot == Some(1) {
+                    tr(
+                        " В BIOS/UEFI активен Secure Boot — он может блокировать самоподписанный каталог NV_DISP.CAT.",
+                        " UEFI Secure Boot is enabled — it can block self-signed NV_DISP.CAT.",
+                    )
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "{} ({inst}). {}",
+                    "{} ({inst}).{sb_note} {}",
                     tr("Подпись драйвера отклонена Windows (Code 52)", "Windows rejected the driver signature (Code 52)"),
                     tr("Проверьте установку FrankenDriver.cer в Root/TrustedPublisher. Установка откачена.", "Verify FrankenDriver.cer in Root/TrustedPublisher. Setup rolled back.")
                 ));
@@ -969,10 +1018,14 @@ fn install_vcpp_runtimes(pkg_root: &Path, sys: &SystemSummary, warnings: &mut Ve
         if !exe.is_file() {
             continue;
         }
-        match win32::run_hidden(&exe, &["/q", "/norestart"]) {
-            Ok((0 | 1638, _)) => {}
-            Ok((3010, _)) => reboot = true,
-            Ok((rc, out)) => warnings.push(format!("{exe_name} rc={rc}: {}", out.trim())),
+        match win32::run_hidden_timeout(&exe, &["/q", "/norestart"], 180_000) {
+            Ok((0 | 1638, _, false)) => {}
+            Ok((3010, _, false)) => reboot = true,
+            Ok((_, _, true)) => warnings.push(format!(
+                "{exe_name} {}",
+                tr("превысил таймаут 180с", "exceeded 180s timeout")
+            )),
+            Ok((rc, out, false)) => warnings.push(format!("{exe_name} rc={rc}: {}", out.trim())),
             Err(e) => warnings.push(format!("{exe_name}: {e}")),
         }
     }

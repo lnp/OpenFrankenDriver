@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 
+use crate::i18n;
 use crate::json_mini;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,17 +17,32 @@ pub struct SlideItem {
     pub pinned: bool,
 }
 
-/// Parse showcase JSON array into SlideItem records.
+/// Parse showcase JSON array into SlideItem records (preferring `*_en` strings when UI language is English).
 pub fn parse_slides(json_text: &str) -> Result<Vec<SlideItem>, String> {
+    parse_slides_for_lang(json_text, i18n::is_ru())
+}
+
+fn pick_loc_field<'a>(obj: &'a json_mini::JsonValue, base_key: &str, en_key: &str, is_ru: bool) -> &'a str {
+    if !is_ru {
+        if let Some(en) = obj.get_str(en_key) {
+            if !en.is_empty() {
+                return en;
+            }
+        }
+    }
+    obj.get_str(base_key).unwrap_or("")
+}
+
+pub fn parse_slides_for_lang(json_text: &str, is_ru: bool) -> Result<Vec<SlideItem>, String> {
     let root = json_mini::parse(json_text)?;
     let arr = root.as_arr().ok_or("showcase.json root is not an array")?;
     let mut items = Vec::with_capacity(arr.len());
     for obj in arr {
         items.push(SlideItem {
             id: obj.get_str("id").unwrap_or("").to_string(),
-            title: obj.get_str("title").unwrap_or("").to_string(),
-            quote: obj.get_str("quote").unwrap_or("").to_string(),
-            author: obj.get_str("author").unwrap_or("").to_string(),
+            title: pick_loc_field(obj, "title", "title_en", is_ru).to_string(),
+            quote: pick_loc_field(obj, "quote", "quote_en", is_ru).to_string(),
+            author: pick_loc_field(obj, "author", "author_en", is_ru).to_string(),
             slide_file: obj.get_str("slide_file").unwrap_or("").to_string(),
             kind: obj.get_str("kind").unwrap_or("classic").to_string(),
             pinned: obj.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -120,5 +136,15 @@ mod tests {
             assert_eq!(deck[0].kind, "classic");
             assert!(deck[1..].iter().any(|s| s.id == "poe2"));
         }
+    }
+
+    #[test]
+    fn localized_slides_use_english_fields_when_not_ru() {
+        let json = r#"[{"id":"homm3","title":"Герои","quote":"Цитата","quote_en":"Astrologers proclaim","kind":"classic"}]"#;
+        let ru = parse_slides_for_lang(json, true).unwrap();
+        let en = parse_slides_for_lang(json, false).unwrap();
+        assert_eq!(ru[0].quote, "Цитата");
+        assert_eq!(en[0].quote, "Astrologers proclaim");
+        assert_eq!(en[0].title, "Герои");
     }
 }
