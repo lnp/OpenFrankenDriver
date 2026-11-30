@@ -98,17 +98,22 @@ python scripts\build.py --nvidia-exe "путь\к\официальному_др�
 
 ---
 
-## 5. Проверка модулей и релизного `.exe` перед публикацией
+## 5. Релизный пайплайн одной командой и ручная проверка перед публикацией
 
-Перед отправкой изменений и публикацией нового релиза обязательно проверьте весь Rust-воркспейс (`ofd_core` + `open_franken_setup` + `open_franken_sfx`), Python-тесты и скрипты, подпись и реальную распаковку собранного инсталлятора:
+Самый надёжный способ собрать, пересинхронизировать документацию и проверить будущий релиз (включая обновления до новых веток драйвера NVIDIA) — запустить [`scripts/release.py`](../scripts/release.py):
 
 ```cmd
-cargo test --manifest-path src\Cargo.toml --workspace
-python -m unittest discover -s tests -v
-python -m py_compile scripts\build.py scripts\beta_builder.py scripts\inject.py scripts\inf_utils.py scripts\sync_release_docs.py
-python scripts\sync_release_docs.py --check
-signtool verify /pa OpenFrankenDriver_v2_Beta_<ver>.exe
-cargo test --manifest-path src\Cargo.toml -p open_franken_sfx tests::verify_real_monolithic_exe_extracts -- --ignored
+python scripts\release.py --nvidia-exe C:\drivers\621.40-desktop-win10-win11-64bit-international-dch-whql.exe --output C:\drivers\OpenFrankenDriver_v2_Beta_621.40.exe
 ```
 
-> При переходе на новую крупную ветку драйвера NVIDIA проверьте вывод `--audit-only` и **NVI Phase Guard** (не пропуская новые фазы `--ignore-phase-guard` без разбора) и при необходимости обновите [`data/build_profile.json`](../data/build_profile.json) и шаблоны `templates` (`donor`, `fallbacks`, `fallback_sections`) в [`data/devices.json`](../data/devices.json).
+(Для оффлайн-сборки из локального `build_cache/` добавьте `--offline`.)
+
+Скрипт последовательно выполняет и верифицирует:
+1. `cargo test --manifest-path src\Cargo.toml --workspace`
+2. `py_compile` для всех модулей в `scripts\` и `python -m unittest discover -s tests -v`
+3. Полную сборку через `scripts\build.py --sync-docs` (включая **NVI Phase Guard**, **Container Plugin Guard**, проверку импортов PE для `Display.NVCPL`, пересчёт `component_sizes_mb` и публикацию декларативных контрактов в `Showcase\package_meta.json`)
+4. `python scripts\sync_release_docs.py --check --exe <out_exe>`
+5. `signtool verify /pa <out_exe>` и распаковку реального монолита (`verify_real_monolithic_exe_extracts -- --ignored`)
+6. Запись итогового манифеста `<output>.release.json` (версия, `size_bytes`, `sha256`, версии компонентов, счётчик GPU).
+
+> При переходе на новую крупную ветку драйвера NVIDIA сначала прогоните `python scripts\build.py --audit-only --nvidia-exe <новый.exe>`, проверьте вывод **NVI Phase Guard**, **Container Plugin Guard** и новых верхних каталогов (`--ignore-phase-guard` используйте только осознанно), после чего при необходимости обновите [`data/build_profile.json`](../data/build_profile.json) и шаблоны `templates` (`donor`, `fallbacks`, `fallback_sections`) в [`data/devices.json`](../data/devices.json).

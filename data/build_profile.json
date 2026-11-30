@@ -1,7 +1,7 @@
 {
   "last_release": {
     "version": "621.40",
-    "size_bytes": 841532040
+    "size_bytes": 841535320
   },
   "nvpi": {
     "version": "3.0.2.1",
@@ -16,7 +16,9 @@
   "nvcpl": {
     "appx_globs": [
       "Display.Driver/NVCPL/*.appx",
-      "Display.Driver/NVCPL/*.msix"
+      "Display.Driver/NVCPL/*.msix",
+      "Display.Driver/NVCPL/*.msixbundle",
+      "Display.Driver/NVCPL/*.appxbundle"
     ],
     "files": [
       "nvcplui.exe",
@@ -25,8 +27,27 @@
       "NvGpuUtilization.exe",
       "EULA.txt"
     ],
+    "required_files": [
+      "nvcplui.exe",
+      "nvcpluir.dll"
+    ],
+    "reg_startup_flags": [
+      "RemoveControlPanelClient",
+      "RemoveControlPanelClientr",
+      "ShowStoreNvcplNotification",
+      "ShowStoreNvcplUpgradeNotification"
+    ],
     "store_pfn": "NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj"
   },
+  "official_arp_prefix": "{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}_",
+  "official_arp_conflict_suffixes": [
+    "Display.Driver",
+    "HDAudio.Driver",
+    "Display.PhysX",
+    "Display.ControlPanel",
+    "Display.Optimus",
+    "Display.Update"
+  ],
   "vcpp_defaults": {
     "version": "14.42",
     "min_build": 34438,
@@ -117,6 +138,25 @@
       "Display.Driver/Display.NvContainer/plugins/LocalSystem/_nvtopps.dll",
       "Display.Driver/Display.NvContainer/plugins/LocalSystem/_DisplayDriverRAS.dll",
       "Display.Driver/Display.NvContainer/plugins/Session/nvprofileupdaterplugin.dll"
+    ],
+    "known_top_dirs": [
+      "Display.Driver",
+      "FrameViewSDK",
+      "HDAudio",
+      "MSVCRT",
+      "NVI2",
+      "NVPCF",
+      "NvApp",
+      "NvApp.MessageBus",
+      "NvBackend",
+      "NvContainer",
+      "NvCpl",
+      "NvDLISR",
+      "NvTelemetry",
+      "NvVAD",
+      "PPC",
+      "PhysX",
+      "ShadowPlay"
     ],
     "known_container_plugins": [
       "_nvtopps.dll",
@@ -255,6 +295,15 @@
       "addRegistries64",
       "copyFiles",
       "uninstallOldMSI"
+    ],
+    "MSVCRT": [
+      "installMSVCRuntime_X64",
+      "installMSVCRuntime_X64_repair",
+      "installMSVCRuntime_X86",
+      "installMSVCRuntime_X86_repair"
+    ],
+    "PPC": [
+      "installUSBCDriver"
     ]
   }
 }

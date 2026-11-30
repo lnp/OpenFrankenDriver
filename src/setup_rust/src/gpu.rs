@@ -40,6 +40,13 @@ pub struct PackageMeta {
     pub vcpp_x64_exe: String,
     pub vcpp_x86_exe: String,
     pub nvcpl_files: Vec<String>,
+    pub nvcpl_required_files: Vec<String>,
+    pub nvcpl_store_pfn: String,
+    pub nvcpl_reg_startup_flags: Vec<String>,
+    pub hdaudio_infs: Vec<String>,
+    pub ppc_inf: String,
+    pub official_arp_prefix: String,
+    pub official_arp_conflict_suffixes: Vec<String>,
     pub nvpi_files: Vec<String>,
     pub disable_load_services: Vec<String>,
     pub display_verify_files: Vec<String>,
@@ -52,7 +59,7 @@ fn default_str_vec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
 
-fn parse_str_array(v: &json_mini::JsonValue, key: &str, fallback: &[&str]) -> Vec<String> {
+fn parse_str_array_with_default(v: &json_mini::JsonValue, key: &str, fallback: &[String]) -> Vec<String> {
     if let Some(arr) = v.get(key).and_then(|x| x.as_arr()) {
         return arr
             .iter()
@@ -61,7 +68,7 @@ fn parse_str_array(v: &json_mini::JsonValue, key: &str, fallback: &[&str]) -> Ve
             .map(String::from)
             .collect();
     }
-    default_str_vec(fallback)
+    fallback.to_vec()
 }
 
 impl Default for PackageMeta {
@@ -82,6 +89,25 @@ impl Default for PackageMeta {
                 "NvGpuUtilization.exe",
                 "nvImage.dll",
                 "EULA.txt",
+            ]),
+            nvcpl_required_files: default_str_vec(&["nvcplui.exe", "nvcpluir.dll"]),
+            nvcpl_store_pfn: "NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj".to_string(),
+            nvcpl_reg_startup_flags: default_str_vec(&[
+                "RemoveControlPanelClient",
+                "RemoveControlPanelClientr",
+                "ShowStoreNvcplNotification",
+                "ShowStoreNvcplUpgradeNotification",
+            ]),
+            hdaudio_infs: default_str_vec(&["nvhda.inf"]),
+            ppc_inf: "nvppc.inf".to_string(),
+            official_arp_prefix: "{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}_".to_string(),
+            official_arp_conflict_suffixes: default_str_vec(&[
+                "Display.Driver",
+                "HDAudio.Driver",
+                "Display.PhysX",
+                "Display.ControlPanel",
+                "Display.Optimus",
+                "Display.Update",
             ]),
             nvpi_files: default_str_vec(&[
                 "nvidiaProfileInspector.exe",
@@ -129,7 +155,7 @@ pub fn try_load_package_meta(pkg_root: &Path) -> Result<PackageMeta, String> {
         sizes.vcpp = sz.get("vcpp").and_then(|n| n.as_i64()).unwrap_or(sizes.vcpp as i64).max(0) as u64;
         sizes.nvpi = sz.get("nvpi").and_then(|n| n.as_i64()).unwrap_or(sizes.nvpi as i64).max(0) as u64;
     }
-    let mutant_hwids = parse_str_array(&v, "mutant_hwids", &[]);
+    let mutant_hwids = parse_str_array_with_default(&v, "mutant_hwids", &[]);
     Ok(PackageMeta {
         driver_version: v.get_str("driver_version").unwrap_or(&def.driver_version).to_string(),
         physx_version: v.get_str("physx_version").unwrap_or(&def.physx_version).to_string(),
@@ -140,28 +166,22 @@ pub fn try_load_package_meta(pkg_root: &Path) -> Result<PackageMeta, String> {
         vcpp_min_build: v.get("vcpp_min_build").and_then(|n| n.as_i64()).unwrap_or(def.vcpp_min_build as i64).max(1) as u32,
         vcpp_x64_exe: v.get_str("vcpp_x64_exe").unwrap_or(&def.vcpp_x64_exe).to_string(),
         vcpp_x86_exe: v.get_str("vcpp_x86_exe").unwrap_or(&def.vcpp_x86_exe).to_string(),
-        nvcpl_files: parse_str_array(
+        nvcpl_files: parse_str_array_with_default(&v, "nvcpl_files", &def.nvcpl_files),
+        nvcpl_required_files: parse_str_array_with_default(&v, "nvcpl_required_files", &def.nvcpl_required_files),
+        nvcpl_store_pfn: v.get_str("nvcpl_store_pfn").unwrap_or(&def.nvcpl_store_pfn).to_string(),
+        nvcpl_reg_startup_flags: parse_str_array_with_default(&v, "nvcpl_reg_startup_flags", &def.nvcpl_reg_startup_flags),
+        hdaudio_infs: parse_str_array_with_default(&v, "hdaudio_infs", &def.hdaudio_infs),
+        ppc_inf: v.get_str("ppc_inf").unwrap_or(&def.ppc_inf).to_string(),
+        official_arp_prefix: v.get_str("official_arp_prefix").unwrap_or(&def.official_arp_prefix).to_string(),
+        official_arp_conflict_suffixes: parse_str_array_with_default(
             &v,
-            "nvcpl_files",
-            &["nvcplui.exe", "nvcpluir.dll", "NvGpuUtilization.exe", "nvImage.dll", "EULA.txt"],
+            "official_arp_conflict_suffixes",
+            &def.official_arp_conflict_suffixes,
         ),
-        nvpi_files: parse_str_array(
-            &v,
-            "nvpi_files",
-            &["nvidiaProfileInspector.exe", "nvidiaProfileInspector.exe.config", "Reference.xml"],
-        ),
-        disable_load_services: parse_str_array(
-            &v,
-            "disable_load_services",
-            &[
-                r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_nvtopps",
-                r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\NvTopps",
-                r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_DisplayDriverRAS",
-                r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\Session\NvProfileUpdaterPlugin",
-            ],
-        ),
-        display_verify_files: parse_str_array(&v, "display_verify_files", &["nvinfo.pb", "nvapi64.dll"]),
-        ppc_device_ids: parse_str_array(&v, "ppc_device_ids", &["DEV_1AD7", "DEV_1AD9", "DEV_1ADB", "DEV_1AED"]),
+        nvpi_files: parse_str_array_with_default(&v, "nvpi_files", &def.nvpi_files),
+        disable_load_services: parse_str_array_with_default(&v, "disable_load_services", &def.disable_load_services),
+        display_verify_files: parse_str_array_with_default(&v, "display_verify_files", &def.display_verify_files),
+        ppc_device_ids: parse_str_array_with_default(&v, "ppc_device_ids", &def.ppc_device_ids),
         component_sizes_mb: sizes,
         mutant_hwids,
     })
@@ -711,6 +731,30 @@ mod tests {
         let sib_loaded = try_load_package_meta(&sibling_dir).expect("sibling package_meta.json should load");
         assert_eq!(sib_loaded.driver_version, "625.11");
         assert_eq!(sib_loaded.mutant_hwids, vec![r"PCI\VEN_10DE&DEV_249D"]);
+
+        let contract_dir = dir.join("contract_pkg");
+        fs::create_dir_all(&contract_dir).unwrap();
+        fs::write(
+            contract_dir.join("package_meta.json"),
+            r#"{
+              "driver_version": "635.20",
+              "nvcpl_required_files": ["nvcplui.exe", "nvcpl_new.dll"],
+              "nvcpl_store_pfn": "NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj",
+              "nvcpl_reg_startup_flags": ["CustomFlagA", "CustomFlagB"],
+              "hdaudio_infs": ["nvhda.inf", "nvhda_ext.inf"],
+              "ppc_inf": "nvppc_v2.inf",
+              "official_arp_prefix": "{B2FE1952-CUSTOM-",
+              "official_arp_conflict_suffixes": ["Display.Driver", "Display.Custom"]
+            }"#,
+        ).unwrap();
+        let contract = try_load_package_meta(&contract_dir).expect("contract package_meta.json should load");
+        assert_eq!(contract.nvcpl_required_files, vec!["nvcplui.exe", "nvcpl_new.dll"]);
+        assert_eq!(contract.nvcpl_store_pfn, "NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj");
+        assert_eq!(contract.nvcpl_reg_startup_flags, vec!["CustomFlagA", "CustomFlagB"]);
+        assert_eq!(contract.hdaudio_infs, vec!["nvhda.inf", "nvhda_ext.inf"]);
+        assert_eq!(contract.ppc_inf, "nvppc_v2.inf");
+        assert_eq!(contract.official_arp_prefix, "{B2FE1952-CUSTOM-");
+        assert_eq!(contract.official_arp_conflict_suffixes, vec!["Display.Driver", "Display.Custom"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

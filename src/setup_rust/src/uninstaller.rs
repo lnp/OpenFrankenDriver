@@ -21,6 +21,8 @@ where
     let windows_inf_dir = ops.windows_inf_dir();
 
     ops.log_line("=== Starting OpenFrankenDriver Uninstall ===");
+    let pkg_dir = ops.program_files_64().join("OpenFrankenDriver");
+    let pkg_meta = crate::gpu::load_package_meta(&pkg_dir);
 
     // 1. Stop processes & container service
     on_progress(15, tr("[1/5] Остановка служб и Панели управления NVIDIA...", "[1/5] Stopping services and NVIDIA Control Panel..."));
@@ -32,7 +34,7 @@ where
 
     // 2. Remove Win32 Control Panel Client + shortcuts + registry
     on_progress(30, tr("[2/5] Удаление классической Панели управления NVIDIA...", "[2/5] Removing classic NVIDIA Control Panel..."));
-    remove_win32_nvcpl_with_ops(ops);
+    remove_win32_nvcpl_with_ops(ops, &pkg_meta.nvcpl_reg_startup_flags);
 
     // 3. Remove PhysX (files, x86/x64 registry, PATH)
     on_progress(50, tr("[3/5] Удаление NVIDIA PhysX...", "[3/5] Removing NVIDIA PhysX..."));
@@ -76,8 +78,6 @@ where
     // 5. Clear NGXCore, plugin flags, caches, and ARP entry
     on_progress(92, tr("[5/5] Очистка реестра, кэшей шейдеров и записи удаления...", "[5/5] Cleaning registry, shader caches, and ARP entry..."));
     ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
-    let pkg_dir = ops.program_files_64().join("OpenFrankenDriver");
-    let pkg_meta = crate::gpu::load_package_meta(&pkg_dir);
     for plugin_key in &pkg_meta.disable_load_services {
         ops.reg_delete_tree(plugin_key, RegView::Native64);
     }
@@ -115,7 +115,7 @@ where
     Ok(reboot_required)
 }
 
-fn remove_win32_nvcpl_with_ops(ops: &dyn SystemOps) {
+fn remove_win32_nvcpl_with_ops(ops: &dyn SystemOps, startup_flags: &[String]) {
     for csidl in [win32::CSIDL_COMMON_DESKTOPDIRECTORY, win32::CSIDL_DESKTOPDIRECTORY] {
         if let Some(d) = ops.sh_folder_path(csidl) {
             ops.remove_matching_shortcuts(&d);
@@ -156,12 +156,7 @@ fn remove_win32_nvcpl_with_ops(ops: &dyn SystemOps) {
         "EnableNvcplUIOnDCH",
         RegView::Native64,
     );
-    for flag in [
-        "RemoveControlPanelClient",
-        "RemoveControlPanelClientr",
-        "ShowStoreNvcplNotification",
-        "ShowStoreNvcplUpgradeNotification",
-    ] {
+    for flag in startup_flags {
         ops.reg_delete_tree(
             &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\{flag}"),
             RegView::Native64,

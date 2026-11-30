@@ -13,7 +13,6 @@ import re
 import shutil
 import subprocess
 import sys
-import zipfile
 
 import beta_builder
 import inf_utils
@@ -218,24 +217,8 @@ def integrate_custom_subpackages(unpack_dir, cer_path, profile):
     os.makedirs(franken_pkg_dir, exist_ok=True)
     shutil.copy2(cer_path, os.path.join(franken_pkg_dir, "FrankenDriver.cer"))
 
-    nvcpl_cfg = profile.get("nvcpl", {})
     nvcpl_pkg_dir = os.path.join(unpack_dir, "Display.NVCPL")
-    os.makedirs(nvcpl_pkg_dir, exist_ok=True)
-
-    appx_path, _ = beta_builder.select_nvcpl_appx(unpack_dir, profile)
-    if not appx_path:
-        raise RuntimeError("No Control Panel .appx/.msix found under Display.Driver/NVCPL/!")
-
-    cpl_files = list(nvcpl_cfg.get("files", ["nvcplui.exe", "nvcpluir.dll", "nvImage.dll", "NvGpuUtilization.exe", "EULA.txt"]))
-    with zipfile.ZipFile(appx_path, "r") as zf:
-        by_low = {os.path.basename(info.filename).lower(): info for info in zf.infolist() if not info.is_dir()}
-        for name in cpl_files:
-            info = by_low.get(name.lower())
-            if info is None:
-                raise RuntimeError(f"Missing {name} inside {appx_path}")
-            dst = os.path.join(nvcpl_pkg_dir, name)
-            with zf.open(info, "r") as src_f, open(dst, "wb") as dst_f:
-                shutil.copyfileobj(src_f, dst_f)
+    cpl_files = beta_builder.extract_nvcpl_files(unpack_dir, nvcpl_pkg_dir, profile)
 
     store_nvcpl_dir = os.path.join(unpack_dir, "Display.Driver", "NVCPL")
     if os.path.isdir(store_nvcpl_dir):
@@ -376,6 +359,12 @@ def main():
             raise RuntimeError(
                 f"Phase Guard stopped build due to unknown NVI phase(s): {unknown_phases}. "
                 "Inspect the new phases and update data/build_profile.json or pass --ignore-phase-guard."
+            )
+        unknown_plugins = beta_builder.check_container_plugins_guard(unpack_dir, profile, verbose=True)
+        if unknown_plugins and not args.ignore_phase_guard:
+            raise RuntimeError(
+                f"Container Plugin Guard stopped build due to unknown plugin(s): {unknown_plugins}. "
+                "Classify them in data/build_profile.json or pass --ignore-phase-guard."
             )
         beta_builder.generate_physx_manifest(unpack_dir, profile)
 

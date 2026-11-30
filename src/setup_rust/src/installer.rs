@@ -203,7 +203,7 @@ where
     }
     on_crt("REG:PLUGINS.DisableLoad=1");
     if opts.install_nvcpl {
-        let _ = apply_nvcpl_policy_flags_with_ops(ops);
+        let _ = apply_nvcpl_policy_flags_with_ops(ops, &meta.nvcpl_reg_startup_flags);
         txn.undo_ops.push(UndoOp::DeleteRegValue(
             r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\NVTweak".to_string(),
             "EnableNvcplUIOnDCH".to_string(),
@@ -280,10 +280,10 @@ where
         reboot_required = true;
     }
     if opts.clean_install {
-        cleanup_existing_driver_after_stage(ops, &mut on_crt);
+        cleanup_existing_driver_after_stage(ops, meta, &mut on_crt);
         let _ = ops.remove_phantom_nvidia_devices();
     } else {
-        let _ = cleanup_conflicting_official_arp(ops);
+        let _ = cleanup_conflicting_official_arp(ops, meta);
         on_crt("ARP.CLEAN:CONFLICTS");
     }
 
@@ -394,9 +394,10 @@ where
     on_crt(&format!("DEV.PRUNE:ROOT={removed_root}"));
 
     // Optional USB Type-C Policy Controller for Turing RTX 20xx VirtualLink GPUs
-    let ppc_inf = pkg_root.join("PPC").join("nvppc.inf");
+    let ppc_inf_name = if meta.ppc_inf.is_empty() { "nvppc.inf" } else { meta.ppc_inf.as_str() };
+    let ppc_inf = pkg_root.join("PPC").join(ppc_inf_name);
     if sys.has_ppc_hw && ops.path_is_file(&ppc_inf) {
-        on_crt("PPC.PNP:nvppc.inf");
+        on_crt(&format!("PPC.PNP:{ppc_inf_name}"));
         let before_ppc = ops.snapshot_oem_infs(&windows_inf_dir);
         let ppc_str = ppc_inf.to_string_lossy().into_owned();
         match ops.run_hidden_timeout(&pnputil, &["/add-driver", &ppc_str, "/install"], 60_000) {
@@ -415,20 +416,30 @@ where
                 installed.push("NVIDIA USB-C PPC (VirtualLink)".to_string());
                 on_crt("PPC.OK[REBOOT]");
             }
-            Ok((_, _, true)) => warnings.push("PPC nvppc.inf: timeout 60s".to_string()),
-            Ok((rc, out, false)) => warnings.push(format!("PPC nvppc.inf rc={rc}: {}", out.trim())),
-            Err(e) => warnings.push(format!("PPC nvppc.inf: {e}")),
+            Ok((_, _, true)) => warnings.push(format!("PPC {ppc_inf_name}: timeout 60s")),
+            Ok((rc, out, false)) => warnings.push(format!("PPC {ppc_inf_name} rc={rc}: {}", out.trim())),
+            Err(e) => warnings.push(format!("PPC {ppc_inf_name}: {e}")),
         }
     }
 
-    // Step 7: HDAudio driver (if selected and folder exists)
+    // Step 7: HDAudio driver + extension INFs (if selected and folder exists)
     if opts.install_hdaudio {
         on_progress(64, tr("[7/10] Установка аудиодрайвера NVIDIA HD Audio...", "[7/10] Installing NVIDIA HD Audio driver..."));
-        let hda_inf = pkg_root.join("HDAudio").join("nvhda.inf");
-        if ops.path_is_file(&hda_inf) {
-            let ph = ops.remove_phantom_nvidia_devices();
-            on_crt(&format!("HDA.PHANTOM={ph}"));
-            on_crt("HDA.PNP:nvhda.inf");
+        let default_hda = ["nvhda.inf".to_string()];
+        let hda_infs = if meta.hdaudio_infs.is_empty() { &default_hda[..] } else { meta.hdaudio_infs.as_slice() };
+        let mut hda_installed_any = false;
+        let mut hda_phantom_done = false;
+        for hda_name in hda_infs {
+            let hda_inf = pkg_root.join("HDAudio").join(hda_name);
+            if !ops.path_is_file(&hda_inf) {
+                continue;
+            }
+            if !hda_phantom_done {
+                let ph = ops.remove_phantom_nvidia_devices();
+                on_crt(&format!("HDA.PHANTOM={ph}"));
+                hda_phantom_done = true;
+            }
+            on_crt(&format!("HDA.PNP:{hda_name}"));
             let before_hda = ops.snapshot_oem_infs(&windows_inf_dir);
             let hda_str = hda_inf.to_string_lossy().into_owned();
             match ops.run_hidden_timeout(&pnputil, &["/add-driver", &hda_str, "/install"], 60_000) {
@@ -436,7 +447,7 @@ where
                     for oem in ops.snapshot_oem_infs(&windows_inf_dir).difference(&before_hda) {
                         if !txn.new_oems.contains(oem) { txn.new_oems.push(oem.clone()); }
                     }
-                    installed.push(format!("NVIDIA HD Audio {}", meta.hdaudio_version));
+                    hda_installed_any = true;
                     on_crt(&format!("HDA.OK[{}]", meta.hdaudio_version));
                 }
                 Ok((3010, _, false)) => {
@@ -444,19 +455,22 @@ where
                         if !txn.new_oems.contains(oem) { txn.new_oems.push(oem.clone()); }
                     }
                     reboot_required = true;
-                    installed.push(format!("NVIDIA HD Audio {}", meta.hdaudio_version));
+                    hda_installed_any = true;
                     on_crt("HDA.OK[REBOOT]");
                 }
                 Ok((_, _, true)) => {
-                    warnings.push(tr("HDAudio pnputil превысил таймаут 60с", "HDAudio pnputil exceeded 60s timeout").to_string());
+                    warnings.push(format!("{hda_name}: {}", tr("pnputil превысил таймаут 60с", "pnputil exceeded 60s timeout")));
                     on_crt("HDA.TIMEOUT[60s]");
                 }
                 Ok((rc, out, false)) => {
-                    warnings.push(format!("HDAudio pnputil rc={rc}: {}", out.trim()));
+                    warnings.push(format!("HDAudio {hda_name} pnputil rc={rc}: {}", out.trim()));
                     on_crt(&format!("HDA.WARN[{rc}]"));
                 }
-                Err(e) => warnings.push(format!("HDAudio: {e}")),
+                Err(e) => warnings.push(format!("HDAudio {hda_name}: {e}")),
             }
+        }
+        if hda_installed_any {
+            installed.push(format!("NVIDIA HD Audio {}", meta.hdaudio_version));
         }
     }
 
@@ -527,15 +541,22 @@ where
     if opts.install_nvcpl && ops.path_is_dir(&pkg_root.join("Display.NVCPL")) {
         on_progress(94, tr("[10/10] Установка классической Панели управления NVIDIA...", "[10/10] Installing classic NVIDIA Control Panel..."));
         let nvcpl_src = pkg_root.join("Display.NVCPL");
-        if !ops.path_is_file(&nvcpl_src.join("nvcplui.exe")) || !ops.path_is_file(&nvcpl_src.join("nvcpluir.dll")) {
+        let missing_req: Vec<&str> = meta
+            .nvcpl_required_files
+            .iter()
+            .map(String::as_str)
+            .filter(|f| !ops.path_is_file(&nvcpl_src.join(f)))
+            .collect();
+        if !missing_req.is_empty() {
             txn.rollback(ops, &pnputil);
-            return Err(tr(
-                "В пакете Display.NVCPL отсутствуют обязательные файлы nvcplui.exe/nvcpluir.dll",
-                "Required files nvcplui.exe/nvcpluir.dll are missing in Display.NVCPL",
-            ).to_string());
+            return Err(format!(
+                "{}: {}",
+                tr("В пакете Display.NVCPL отсутствуют обязательные файлы", "Required files missing in Display.NVCPL"),
+                missing_req.join(", ")
+            ));
         }
         on_crt("APPX.SCAN:NVIDIAControlPanel");
-        let appx_msg = remove_store_nvcpl_if_present(ops, &sys32);
+        let appx_msg = remove_store_nvcpl_if_present(ops, &sys32, &meta.nvcpl_store_pfn);
         on_crt(appx_msg);
         txn.undo_ops.push(UndoOp::RemoveDirAll(
             ops.program_files_64().join("NVIDIA Corporation").join("Control Panel Client"),
@@ -589,28 +610,28 @@ where
     })
 }
 
-fn cleanup_conflicting_official_arp(ops: &dyn SystemOps) -> usize {
-    cleanup_official_arp_entries(ops, false)
+fn cleanup_conflicting_official_arp(ops: &dyn SystemOps, meta: &PackageMeta) -> usize {
+    cleanup_official_arp_entries(ops, meta, false)
 }
 
-fn cleanup_official_arp_entries(ops: &dyn SystemOps, clean_all: bool) -> usize {
+fn cleanup_official_arp_entries(ops: &dyn SystemOps, meta: &PackageMeta, clean_all: bool) -> usize {
     let uninst_root = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
-    let official_prefix = "{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}_";
-    let conflict_suffixes = [
-        "Display.Driver",
-        "HDAudio.Driver",
-        "Display.PhysX",
-        "Display.ControlPanel",
-        "Display.Optimus",
-        "Display.Update",
-    ];
+    let official_prefix = meta.official_arp_prefix.to_ascii_uppercase();
+    if official_prefix.is_empty() {
+        return 0;
+    }
     let mut count = 0usize;
     for sub in ops.reg_enum_subkeys(uninst_root, RegView::Native64) {
-        if !sub.to_ascii_uppercase().starts_with(official_prefix) {
+        if !sub.to_ascii_uppercase().starts_with(&official_prefix) {
             continue;
         }
         let suffix = &sub[official_prefix.len()..];
-        if clean_all || conflict_suffixes.iter().any(|s| suffix.eq_ignore_ascii_case(s)) {
+        if clean_all
+            || meta
+                .official_arp_conflict_suffixes
+                .iter()
+                .any(|s| suffix.eq_ignore_ascii_case(s))
+        {
             ops.log_line(&format!("Removing official ARP entry: {sub}"));
             ops.reg_delete_tree(&format!(r"{uninst_root}\{sub}"), RegView::Native64);
             count += 1;
@@ -653,7 +674,7 @@ fn stop_processes_and_services_pre_stage<G: FnMut(&str)>(ops: &dyn SystemOps, cl
     }
 }
 
-fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(ops: &dyn SystemOps, on_crt: &mut G) {
+fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(ops: &dyn SystemOps, meta: &PackageMeta, on_crt: &mut G) {
     ops.log_line("Clean Install (post-stage): purging old PhysX, NVCPL, shortcuts, ARP, and NVIDIA registry...");
     on_crt("Clean: removing old PhysX/NVCPL");
     physx_manifest::uninstall_with_ops(ops);
@@ -682,7 +703,7 @@ fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(ops: &dyn SystemOps, on_c
         ops.remove_matching_shortcuts(&nv_dir);
     }
 
-    let _ = cleanup_official_arp_entries(ops, true);
+    let _ = cleanup_official_arp_entries(ops, meta, true);
     ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation", RegView::Native64);
     ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation", RegView::Wow32);
     ops.reg_delete_tree(r"HKCU\SOFTWARE\NVIDIA Corporation", RegView::Native64);
@@ -903,22 +924,36 @@ fn cleanup_legacy_and_caches(ops: &dyn SystemOps, clean_install: bool) {
     }
 }
 
-fn remove_store_nvcpl_if_present(ops: &dyn SystemOps, sys32: &Path) -> &'static str {
+fn remove_store_nvcpl_if_present(ops: &dyn SystemOps, sys32: &Path, store_pfn: &str) -> &'static str {
     let pfn_key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceSetup\InstalledPfns";
-    let pfn_name = "NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj";
+    let pfn_name = if store_pfn.is_empty() {
+        "NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj"
+    } else {
+        store_pfn
+    };
+    let pkg_prefix: String = pfn_name
+        .split('_')
+        .next()
+        .unwrap_or("NVIDIACorp.NVIDIAControlPanel")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .collect();
     let has_pfn = ops.reg_value_exists(pfn_key, pfn_name, RegView::Native64);
     if has_pfn {
         ops.reg_delete_value(pfn_key, pfn_name, RegView::Native64);
     }
     let ps = sys32.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
-    if ops.path_is_file(&ps) {
+    if ops.path_is_file(&ps) && !pkg_prefix.is_empty() {
+        let ps_cmd = format!(
+            "$pkgs = @(Get-AppxPackage -AllUsers -Name '*{pkg_prefix}*'); if ($pkgs.Count -gt 0) {{ $pkgs | Remove-AppxPackage -AllUsers; Write-Output 'REMOVED' }}"
+        );
         match ops.run_hidden_timeout(
             &ps,
             &[
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "$pkgs = @(Get-AppxPackage -AllUsers -Name '*NVIDIACorp.NVIDIAControlPanel*'); if ($pkgs.Count -gt 0) { $pkgs | Remove-AppxPackage -AllUsers; Write-Output 'REMOVED' }",
+                &ps_cmd,
             ],
             15_000,
         ) {
@@ -1155,7 +1190,7 @@ fn rollback_new_oems_with_ops(ops: &dyn SystemOps, pnputil: &Path, oems: &[Strin
     }
 }
 
-fn apply_nvcpl_policy_flags_with_ops(ops: &dyn SystemOps) -> Result<(), String> {
+fn apply_nvcpl_policy_flags_with_ops(ops: &dyn SystemOps, startup_flags: &[String]) -> Result<(), String> {
     for tweak in [
         r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\NVTweak",
         r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
@@ -1163,19 +1198,21 @@ fn apply_nvcpl_policy_flags_with_ops(ops: &dyn SystemOps) -> Result<(), String> 
         ops.reg_set_dword(tweak, "EnableNvcplUIOnDCH", 1, RegView::Native64)?;
     }
     let startup_root = r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup";
-    for flag in [
-        "RemoveControlPanelClient",
-        "RemoveControlPanelClientr",
-        "ShowStoreNvcplNotification",
-        "ShowStoreNvcplUpgradeNotification",
-    ] {
+    for flag in startup_flags {
         ops.reg_set_dword(&format!(r"{startup_root}\{flag}"), "", 1, RegView::Native64)?;
     }
     ops.log_line("NVCPL policy applied: EnableNvcplUIOnDCH=1, Startup\\RemoveControlPanelClient*=1");
     Ok(())
 }
 
-fn deploy_nvcpl_files(ops: &dyn SystemOps, src_dir: &Path, dst_dir: &Path, names: &[&str], tag: &str) -> Result<(), String> {
+fn deploy_nvcpl_files(
+    ops: &dyn SystemOps,
+    src_dir: &Path,
+    dst_dir: &Path,
+    names: &[&str],
+    required_files: &[String],
+    tag: &str,
+) -> Result<(), String> {
     for &f in names {
         let src = src_dir.join(f);
         let dst = dst_dir.join(f);
@@ -1184,7 +1221,7 @@ fn deploy_nvcpl_files(ops: &dyn SystemOps, src_dir: &Path, dst_dir: &Path, names
                 .copy_file(&src, &dst)
                 .map_err(|e| format!("{} {f}: {e}", tr("Не удалось скопировать", "Failed to copy")))?;
             ops.log_line(&format!("NVCPL {tag} {f} ({bytes} bytes)"));
-        } else if f.eq_ignore_ascii_case("nvcplui.exe") || f.eq_ignore_ascii_case("nvcpluir.dll") {
+        } else if required_files.iter().any(|r| r.eq_ignore_ascii_case(f)) {
             return Err(format!(
                 "{}: {}",
                 tr("В пакете Display.NVCPL отсутствует обязательный файл", "Required file missing in Display.NVCPL"),
@@ -1214,9 +1251,9 @@ pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(ops: &dyn SystemOps, pkg_roo
     ops.stop_service("NVDisplay.ContainerLocalSystem", 8_000);
 
     ops.create_dir_all(&dst_dir).map_err(|e| format!("{} {}: {e}", tr("Не удалось создать", "Failed to create"), dst_dir.display()))?;
-    apply_nvcpl_policy_flags_with_ops(ops)?;
+    apply_nvcpl_policy_flags_with_ops(ops, &meta.nvcpl_reg_startup_flags)?;
     let nvcpl_refs: Vec<&str> = meta.nvcpl_files.iter().map(|s| s.as_str()).collect();
-    deploy_nvcpl_files(ops, &src_dir, &dst_dir, &nvcpl_refs, "copied")?;
+    deploy_nvcpl_files(ops, &src_dir, &dst_dir, &nvcpl_refs, &meta.nvcpl_required_files, "copied")?;
     on_crt(&format!("NVCPL.CPY:{}_FILES", nvcpl_refs.len()));
 
     let exe_path = dst_dir.join("nvcplui.exe");
@@ -1597,5 +1634,82 @@ mod tests {
         let res = run_install_with_ops(&ops, &tmp, &meta, &sys, &opts, |_, _| {}, |_| {});
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(res.is_ok(), "dry-run failed: {res:?}");
+    }
+
+    #[test]
+    fn installer_honors_custom_declarative_package_meta_contracts() {
+        let ops = VirtualOps::new_empty();
+        let (root, mut meta, sys) = make_pkg(&ops);
+
+        meta.hdaudio_infs = vec!["nvhda.inf".to_string(), "nvhda_ext.inf".to_string()];
+        meta.nvcpl_required_files = vec!["nvcplui.exe".to_string(), "nvcpl_extra.dll".to_string()];
+        meta.nvcpl_files = vec!["nvcplui.exe".to_string(), "nvcpl_extra.dll".to_string()];
+        meta.nvcpl_reg_startup_flags = vec!["CustomStartupFlag".to_string()];
+        meta.nvcpl_store_pfn = "CustomCorp.Panel_12345".to_string();
+        meta.official_arp_prefix = "{CUSTOM-ARP-}_".to_string();
+        meta.official_arp_conflict_suffixes = vec!["Display.Custom".to_string()];
+
+        ops.seed_file(&root.join("HDAudio").join("nvhda.inf"), b"[Version]\n");
+        ops.seed_file(&root.join("HDAudio").join("nvhda_ext.inf"), b"[Version]\n");
+        ops.seed_file(&root.join("Display.NVCPL").join("nvcpl_extra.dll"), b"MZ");
+        for f in &meta.display_verify_files {
+            ops.seed_file(&ops.system_directory().join(f), b"verified");
+        }
+        ops.reg_set_string(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{CUSTOM-ARP-}_Display.Custom",
+            "DisplayName",
+            "NVIDIA Custom",
+            RegView::Native64,
+        ).unwrap();
+
+        let pnp_calls: std::rc::Rc<std::cell::RefCell<Vec<String>>> = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let ps_calls: std::rc::Rc<std::cell::RefCell<Vec<String>>> = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let pnp_ref = pnp_calls.clone();
+        let ps_ref = ps_calls.clone();
+        *ops.cmd_hook.borrow_mut() = Box::new(move |exe, args, v| {
+            let exe_s = exe.to_string_lossy().to_ascii_lowercase();
+            let joined = args.join(" ");
+            if exe_s.ends_with("pnputil.exe") {
+                pnp_ref.borrow_mut().push(joined.clone());
+                if args.contains(&"/add-driver") && !args.contains(&"/install") {
+                    v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+                    v.driver_store_dirs.borrow_mut().insert(
+                        r"c:\windows\inf\oem99.inf".to_string(),
+                        PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_sim"),
+                    );
+                    return Ok((0, "Published Name: oem99.inf".to_string(), false));
+                }
+                return Ok((0, String::new(), false));
+            }
+            if exe_s.ends_with("powershell.exe") {
+                ps_ref.borrow_mut().push(joined);
+                return Ok((0, String::new(), false));
+            }
+            Ok((0, String::new(), false))
+        });
+
+        let mut opts = InstallOptions::default();
+        opts.install_physx = false;
+        opts.install_hdaudio = true;
+        run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+            .expect("custom declarative contract install should succeed");
+
+        let pnp_joined = pnp_calls.borrow().join("\n");
+        assert!(pnp_joined.contains("nvhda.inf"));
+        assert!(pnp_joined.contains("nvhda_ext.inf"));
+        assert!(ps_calls.borrow().iter().any(|c| c.contains("CustomCorp.Panel")));
+        assert!(!ops.reg_key_exists(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{CUSTOM-ARP-}_Display.Custom",
+            RegView::Native64,
+        ));
+        assert_eq!(
+            ops.reg_read_dword(
+                r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\CustomStartupFlag",
+                "",
+                RegView::Native64,
+            ),
+            Some(1)
+        );
+        assert!(ops.path_is_file(Path::new(r"C:\Program Files\NVIDIA Corporation\Control Panel Client\nvcpl_extra.dll")));
     }
 }

@@ -1,12 +1,15 @@
 """Offline synthetic fixture unit tests for scripts/ (inf_utils, inject, beta_builder, build)."""
 
+import io
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS_DIR = os.path.join(REPO_ROOT, "scripts")
@@ -17,6 +20,7 @@ import beta_builder
 import build
 import inf_utils
 import inject
+import release
 import sync_release_docs
 
 
@@ -359,7 +363,7 @@ class TestBetaBuilderAndBuild(unittest.TestCase):
             with open(os.path.join(dd_dir, "DisplayDriver.nvi"), "w", encoding="utf-8") as f:
                 f.write('<nvi><phases><custom phase="NewFutureTelemetryPhase" action="spy"/></phases></nvi>')
             unknown = beta_builder.check_nvi_phases_guard(td, self.profile)
-            self.assertEqual(unknown, [("DisplayDriver.nvi", ["NewFutureTelemetryPhase"])])
+            self.assertEqual(unknown, [("Display.Driver/DisplayDriver.nvi", ["NewFutureTelemetryPhase"])])
 
     def test_generate_security_catalog_cleans_up_on_makecat_failure(self):
         with tempfile.TemporaryDirectory() as td:
@@ -470,6 +474,164 @@ class TestSyncReleaseDocs(unittest.TestCase):
     def test_real_repo_release_docs_are_in_sync(self):
         changed, _ = sync_release_docs.sync_all(repo_dir=REPO_ROOT, check=True)
         self.assertEqual(changed, [], f"Repo release docs/SVGs out of sync: {changed}")
+
+
+def _make_synthetic_pe(imported_dlls):
+    """Build a minimal valid PE32+ image importing `imported_dlls` for unit tests."""
+    pe_off = 0x80
+    opt_sz = 240
+    sec_off = pe_off + 24 + opt_sz
+    raw_addr = 0x200
+    virt_addr = 0x1000
+    # Layout inside .rdata section:
+    # descriptors: (len(imported_dlls) + 1) * 20 bytes starting at virt_addr
+    desc_area_sz = (len(imported_dlls) + 1) * 20
+    str_cursor = desc_area_sz
+    sec_buf = bytearray(desc_area_sz)
+    for idx, dll in enumerate(imported_dlls):
+        name_rva = virt_addr + str_cursor
+        raw_name = dll.encode("ascii") + b"\x00"
+        sec_buf.extend(raw_name)
+        struct.pack_into("<IIIII", sec_buf, idx * 20, 0, 0, 0, name_rva, 1)
+        str_cursor += len(raw_name)
+    buf = bytearray(raw_addr + len(sec_buf))
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, pe_off)
+    buf[pe_off : pe_off + 4] = b"PE\x00\x00"
+    struct.pack_into("<H", buf, pe_off + 6, 1)  # NumberOfSections
+    struct.pack_into("<H", buf, pe_off + 20, opt_sz)  # SizeOfOptionalHeader
+    opt_off = pe_off + 24
+    struct.pack_into("<H", buf, opt_off, 0x20B)  # PE32+
+    struct.pack_into("<II", buf, opt_off + 112 + 8, virt_addr, desc_area_sz)
+    struct.pack_into(
+        "<8sIIII",
+        buf,
+        sec_off,
+        b".rdata\x00\x00",
+        len(sec_buf),
+        virt_addr,
+        len(sec_buf),
+        raw_addr,
+    )
+    buf[raw_addr:] = sec_buf
+    return bytes(buf)
+
+
+class TestStage2ReleaseAndGuards(unittest.TestCase):
+    def test_nvi_phase_guard_scans_all_kept_dirs_and_plugins_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            for d in ("Display.Driver", "MSVCRT", "PPC"):
+                os.makedirs(os.path.join(td, d), exist_ok=True)
+            with open(os.path.join(td, "MSVCRT", "MSVCRuntime_2019.nvi"), "w", encoding="utf-8") as f:
+                f.write('<nvi><phases><custom phase="installMSVCRuntime_X64"/><custom phase="newWeirdPhase"/></phases></nvi>')
+            with open(os.path.join(td, "PPC", "USBC.nvi"), "w", encoding="utf-8") as f:
+                f.write('<nvi><phases><custom phase="installUSBCDriver"/></phases></nvi>')
+            # Ignored bloat folder NVI must NOT trigger phase guard
+            os.makedirs(os.path.join(td, "NvApp"), exist_ok=True)
+            with open(os.path.join(td, "NvApp", "App.nvi"), "w", encoding="utf-8") as f:
+                f.write('<nvi><phases><custom phase="ignoredBloatPhase"/></phases></nvi>')
+
+            profile = beta_builder.load_build_profile(REPO_ROOT)
+            bad_phases = beta_builder.check_nvi_phases_guard(td, profile)
+            self.assertEqual(len(bad_phases), 1)
+            self.assertEqual(bad_phases[0][0], "MSVCRT/MSVCRuntime_2019.nvi")
+            self.assertEqual(bad_phases[0][1], ["newWeirdPhase"])
+
+            plug_dir = os.path.join(td, "Display.Driver", "Display.NvContainer", "plugins", "LocalSystem")
+            os.makedirs(plug_dir, exist_ok=True)
+            with open(os.path.join(plug_dir, "NvXDCore.dll"), "wb") as f:
+                f.write(b"ok")
+            with open(os.path.join(plug_dir, "MysteryNewPlugin.dll"), "wb") as f:
+                f.write(b"new")
+            unknown_plugs = beta_builder.check_container_plugins_guard(td, profile)
+            self.assertEqual(unknown_plugs, ["LocalSystem/MysteryNewPlugin.dll"])
+
+    def test_physx_unexpanded_macro_raises_and_nvcpl_msixbundle_plus_pe_imports(self):
+        with tempfile.TemporaryDirectory() as td:
+            physx_dir = os.path.join(td, "PhysX")
+            os.makedirs(physx_dir, exist_ok=True)
+            with open(os.path.join(physx_dir, "PhysX.nvi"), "w", encoding="utf-8") as f:
+                f.write(
+                    '<nvi><phases><standard phase="copyFiles">'
+                    '<copyFile source="a.dll" target="${{UnexpandedMacro}}/a.dll"/>'
+                    '</standard></phases></nvi>'
+                )
+            profile = beta_builder.load_build_profile(REPO_ROOT)
+            with self.assertRaises(RuntimeError):
+                beta_builder.generate_physx_manifest(td, profile)
+
+            # Nested msixbundle NVCPL extraction + PE import guard
+            nvcpl_src = os.path.join(td, "Display.Driver", "NVCPL")
+            nvcpl_dst = os.path.join(td, "Display.NVCPL")
+            os.makedirs(nvcpl_src, exist_ok=True)
+
+            bad_pe = _make_synthetic_pe(["KERNEL32.dll", "missing_sidecar_rt.dll"])
+            good_pe = _make_synthetic_pe(["KERNEL32.dll", "USER32.dll", "nvapi64.dll"])
+
+            # Inner appx inside outer .msixbundle
+            with io.BytesIO() as inner_buf:
+                with zipfile.ZipFile(inner_buf, "w") as zin:
+                    for fn in ("nvcplui.exe", "nvcpluir.dll", "nvImage.dll", "NvGpuUtilization.exe", "EULA.txt"):
+                        data = good_pe if fn == "nvcplui.exe" else b"stub"
+                        zin.writestr(fn, data)
+                inner_bytes = inner_buf.getvalue()
+            bundle_path = os.path.join(nvcpl_src, "NVCPL.msixbundle")
+            with zipfile.ZipFile(bundle_path, "w") as zb:
+                zb.writestr("NVCPL_x64.msix", inner_bytes)
+
+            extracted = beta_builder.extract_nvcpl_files(td, nvcpl_dst, profile)
+            self.assertIn("nvcplui.exe", extracted)
+            self.assertTrue(os.path.isfile(os.path.join(nvcpl_dst, "nvcplui.exe")))
+
+            missing_imp = beta_builder.verify_nvcpl_pe_imports({"nvcplui.exe": bad_pe, "nvcpluir.dll": b"stub"})
+            self.assertEqual(missing_imp, [("nvcplui.exe", "missing_sidecar_rt.dll")])
+
+    def test_extract_package_versions_emits_declarative_contracts_and_dynamic_sizes(self):
+        with tempfile.TemporaryDirectory() as td:
+            for d in ("Display.Driver", "PhysX", "HDAudio", "MSVCRT", "PPC", "Display.NVCPL", "NVProfileInspector"):
+                os.makedirs(os.path.join(td, d), exist_ok=True)
+            with open(os.path.join(td, "Display.Driver", "DisplayDriver.nvi"), "w", encoding="utf-8") as f:
+                f.write('<nvi version="635.12"></nvi>')
+            with open(os.path.join(td, "HDAudio", "nvhda.inf"), "w", encoding="utf-8") as f:
+                f.write("[Version]\n")
+            with open(os.path.join(td, "HDAudio", "nvhda_ext.inf"), "w", encoding="utf-8") as f:
+                f.write("[Version]\n")
+            with open(os.path.join(td, "PPC", "nvppc.inf"), "w", encoding="utf-8") as f:
+                f.write("[Version]\n")
+            with open(os.path.join(td, "MSVCRT", "VC_redist.x64.exe"), "wb") as f:
+                f.write(b"\x00" * (2 * 1024 * 1024))
+
+            profile = beta_builder.load_build_profile(REPO_ROOT)
+            meta = beta_builder.extract_package_versions(td, "635.12-desktop.exe", profile, nvcpl_files=["nvcplui.exe"])
+            self.assertEqual(meta["driver_version"], "635.12")
+            self.assertEqual(meta["hdaudio_infs"], ["nvhda.inf", "nvhda_ext.inf"])
+            self.assertEqual(meta["ppc_inf"], "nvppc.inf")
+            self.assertEqual(meta["nvcpl_required_files"], profile["nvcpl"]["required_files"])
+            self.assertEqual(meta["nvcpl_store_pfn"], profile["nvcpl"]["store_pfn"])
+            self.assertEqual(meta["official_arp_prefix"], profile["official_arp_prefix"])
+            self.assertGreaterEqual(meta["component_sizes_mb"]["vcpp"], 2)
+
+    def test_release_manifest_generation(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe_p = os.path.join(td, "OpenFrankenDriver_v2_Beta_625.00.exe")
+            with open(exe_p, "wb") as f:
+                f.write(b"MZ_FAKE_SFX_DATA")
+            pkg_meta = {
+                "driver_version": "625.00",
+                "physx_version": "9.26.0904",
+                "hdaudio_version": "1.4.6.6",
+                "vcpp_version": "14.44",
+                "nvpi_version": "3.0.2.1",
+                "component_sizes_mb": {"physx": 140, "hdaudio": 14, "nvcpl": 18, "vcpp": 39, "nvpi": 2},
+            }
+            ssot = {"version": "625.00", "gpu_count": 32, "nvpi_version": "3.0.2.1"}
+            manifest_path, payload = release.write_release_manifest(exe_p, pkg_meta, ssot)
+            self.assertTrue(os.path.isfile(manifest_path))
+            self.assertEqual(payload["version"], "625.00")
+            self.assertEqual(payload["size_bytes"], len(b"MZ_FAKE_SFX_DATA"))
+            self.assertEqual(len(payload["sha256"]), 64)
+            self.assertEqual(payload["mutant_gpu_count"], 32)
+            self.assertEqual(payload["component_versions"]["physx"], "9.26.0904")
 
 
 if __name__ == "__main__":
