@@ -215,6 +215,44 @@ pub mod win_types {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..len])
     }
+
+    extern "system" {
+        fn CloseHandle(hObject: HANDLE) -> i32;
+    }
+
+    /// RAII wrapper around a Win32 `HANDLE` that closes valid handles (`!= null` and `!= -1`) on drop.
+    pub struct OwnedHandle(HANDLE);
+
+    impl OwnedHandle {
+        #[inline]
+        pub fn new(raw: HANDLE) -> Option<Self> {
+            if Self::is_valid_raw(raw) {
+                Some(Self(raw))
+            } else {
+                None
+            }
+        }
+
+        #[inline]
+        pub fn is_valid_raw(raw: HANDLE) -> bool {
+            !raw.is_null() && raw != (-1isize as HANDLE)
+        }
+
+        #[inline]
+        pub fn as_raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if Self::is_valid_raw(self.0) {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
 }
 
 pub mod gdi_shared {
@@ -259,6 +297,7 @@ pub mod gdi_shared {
         fn SetTextColor(hdc: HDC, color: u32) -> u32;
         fn DrawTextW(hdc: HDC, lpchText: *const u16, cchText: i32, lprc: *mut RECT, format: u32) -> i32;
         fn GetTextExtentPoint32W(hdc: HDC, lpString: *const u16, c: i32, psizl: *mut POINT) -> i32;
+        fn GetDpiForWindow(hwnd: HWND) -> u32;
     }
 
     pub unsafe fn fill_rect_opaque(hdc: HDC, rc: RECT, color: u32) {
@@ -341,6 +380,11 @@ pub mod gdi_shared {
         let max_w = (work_rc.w().max(320) * 94 * 96) / (100 * base_w);
         let max_h = (work_rc.h().max(180) * 94 * 96) / (100 * base_h);
         raw.min(max_w.min(max_h).max(min_dpi)).max(min_dpi)
+    }
+
+    pub unsafe fn get_dpi_for_window(hwnd: HWND) -> i32 {
+        let dpi = if !hwnd.is_null() { GetDpiForWindow(hwnd) as i32 } else { 0 };
+        if dpi > 0 { dpi } else { 96 }
     }
 }
 
@@ -495,7 +539,7 @@ mod tests {
     use super::constants::has_silent_flag;
     use super::gdi_shared::clamp_dpi_for_canvas;
     use super::retry::retry_io;
-    use super::win_types::RECT;
+    use super::win_types::{OwnedHandle, HANDLE, RECT};
     use std::io;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -528,5 +572,11 @@ mod tests {
         .unwrap();
         assert_eq!(res, 42);
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn owned_handle_rejects_null_and_invalid_handle_value() {
+        assert!(OwnedHandle::new(std::ptr::null_mut()).is_none());
+        assert!(OwnedHandle::new(-1isize as HANDLE).is_none());
     }
 }

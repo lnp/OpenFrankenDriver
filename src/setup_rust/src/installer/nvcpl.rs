@@ -1,0 +1,184 @@
+//! Store NVCPL AppX conflict cleanup and standalone Win32 NVIDIA Control Panel deployment.
+
+use std::path::Path;
+
+use crate::gpu::PackageMeta;
+use crate::i18n::tr;
+use crate::sys_ops::{LiveWin32Ops, SystemOps};
+use crate::win32::{self, RegView};
+
+pub(super) fn remove_store_nvcpl_if_present(
+    ops: &dyn SystemOps,
+    sys32: &Path,
+    store_pfn: &str,
+) -> &'static str {
+    let pfn_key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceSetup\InstalledPfns";
+    let pfn_name = if store_pfn.is_empty() {
+        "NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj"
+    } else {
+        store_pfn
+    };
+    let pkg_prefix: String = pfn_name
+        .split('_')
+        .next()
+        .unwrap_or("NVIDIACorp.NVIDIAControlPanel")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .collect();
+    let has_pfn = ops.reg_value_exists(pfn_key, pfn_name, RegView::Native64);
+    if has_pfn {
+        ops.reg_delete_value(pfn_key, pfn_name, RegView::Native64);
+    }
+    let ps = sys32.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    if ops.path_is_file(&ps) && !pkg_prefix.is_empty() {
+        let ps_cmd = format!(
+            "$pkgs = @(Get-AppxPackage -AllUsers -Name '*{pkg_prefix}*'); if ($pkgs.Count -gt 0) {{ $pkgs | Remove-AppxPackage -AllUsers; Write-Output 'REMOVED' }}"
+        );
+        match ops.run_hidden_timeout(
+            &ps,
+            &["-NoProfile", "-NonInteractive", "-Command", &ps_cmd],
+            15_000,
+        ) {
+            Ok((0, out, false)) if out.contains("REMOVED") => return "AppX NVCPL: removed",
+            Ok((_, _, true)) => return "AppX NVCPL: timeout 15s",
+            Ok((rc, _, false)) if rc != 0 => return "AppX NVCPL: warn",
+            _ => {}
+        }
+    }
+    if has_pfn {
+        "AppX NVCPL: pfn cleared"
+    } else {
+        "AppX NVCPL: none"
+    }
+}
+
+pub(super) fn apply_nvcpl_policy_flags_with_ops(
+    ops: &dyn SystemOps,
+    startup_flags: &[String],
+) -> Result<(), String> {
+    for tweak in [
+        r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\NVTweak",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
+    ] {
+        ops.reg_set_dword(tweak, "EnableNvcplUIOnDCH", 1, RegView::Native64)?;
+    }
+    let startup_root = r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup";
+    for flag in startup_flags {
+        ops.reg_set_dword(&format!(r"{startup_root}\{flag}"), "", 1, RegView::Native64)?;
+    }
+    ops.log_line("NVCPL policy applied: EnableNvcplUIOnDCH=1, Startup\\RemoveControlPanelClient*=1");
+    Ok(())
+}
+
+fn deploy_nvcpl_files(
+    ops: &dyn SystemOps,
+    src_dir: &Path,
+    dst_dir: &Path,
+    names: &[&str],
+    required_files: &[String],
+    tag: &str,
+) -> Result<(), String> {
+    for &f in names {
+        let src = src_dir.join(f);
+        let dst = dst_dir.join(f);
+        if ops.path_is_file(&src) {
+            let bytes = ops
+                .copy_file(&src, &dst)
+                .map_err(|e| format!("{} {f}: {e}", tr("Не удалось скопировать", "Failed to copy")))?;
+            ops.log_line(&format!("NVCPL {tag} {f} ({bytes} bytes)"));
+        } else if required_files.iter().any(|r| r.eq_ignore_ascii_case(f)) {
+            return Err(format!(
+                "{}: {}",
+                tr("В пакете Display.NVCPL отсутствует обязательный файл", "Required file missing in Display.NVCPL"),
+                f
+            ));
+        } else {
+            ops.log_line(&format!("WARNING: NVCPL source missing: {}", src.display()));
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn install_win32_nvcpl<G: FnMut(&str)>(
+    pkg_root: &Path,
+    meta: &PackageMeta,
+    on_crt: &mut G,
+) -> Result<(), String> {
+    install_win32_nvcpl_with_ops(&LiveWin32Ops, pkg_root, meta, on_crt)
+}
+
+pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
+    ops: &dyn SystemOps,
+    pkg_root: &Path,
+    meta: &PackageMeta,
+    on_crt: &mut G,
+) -> Result<(), String> {
+    let src_dir = pkg_root.join("Display.NVCPL");
+    let dst_dir = ops
+        .program_files_64()
+        .join("NVIDIA Corporation")
+        .join("Control Panel Client");
+    ops.log_line(&format!("Installing Win32 NVCPL: {} -> {}", src_dir.display(), dst_dir.display()));
+
+    ops.terminate_processes_by_name("nvcplui.exe");
+    ops.terminate_processes_by_name("NvGpuUtilization.exe");
+    ops.stop_service("NVDisplay.ContainerLocalSystem", 8_000);
+
+    ops.create_dir_all(&dst_dir)
+        .map_err(|e| format!("{} {}: {e}", tr("Не удалось создать", "Failed to create"), dst_dir.display()))?;
+    apply_nvcpl_policy_flags_with_ops(ops, &meta.nvcpl_reg_startup_flags)?;
+    let nvcpl_refs: Vec<&str> = meta.nvcpl_files.iter().map(|s| s.as_str()).collect();
+    deploy_nvcpl_files(ops, &src_dir, &dst_dir, &nvcpl_refs, &meta.nvcpl_required_files, "copied")?;
+    on_crt(&format!("NVCPL.CPY:{}_FILES", nvcpl_refs.len()));
+
+    let exe_path = dst_dir.join("nvcplui.exe");
+    let exe_str = exe_path.to_string_lossy().into_owned();
+    let dst_str = dst_dir.to_string_lossy().into_owned();
+
+    let app_paths = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\nvcplui.exe";
+    ops.reg_set_string(app_paths, "", &exe_str, RegView::Native64)?;
+    ops.reg_set_string(app_paths, "Path", &dst_str, RegView::Native64)?;
+
+    let ctx_key = r"HKLM\SOFTWARE\Classes\DesktopBackground\Shell\NvControlPanel";
+    ops.reg_set_string(ctx_key, "", "NVIDIA Control Panel", RegView::Native64)?;
+    ops.reg_set_string(ctx_key, "Icon", &format!("{exe_str},0"), RegView::Native64)?;
+    ops.reg_set_string(&format!(r"{ctx_key}\command"), "", &format!("\"{exe_str}\""), RegView::Native64)?;
+    on_crt("NVCPL.REG:AppPaths+CtxMenu");
+
+    let mut svc_ok = ops.start_service("NVDisplay.ContainerLocalSystem", 25_000);
+    if !svc_ok {
+        ops.log_line("NVDisplay.ContainerLocalSystem not yet running; retrying...");
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        svc_ok = ops.start_service("NVDisplay.ContainerLocalSystem", 15_000);
+    }
+    ops.log_line(&format!("SVC.START NVDisplay.ContainerLocalSystem running={svc_ok}"));
+    on_crt(if svc_ok { "SVC.START:NVDisplayContainer[OK]" } else { "SVC.START:NVDisplayContainer[WARN]" });
+
+    if ops.path_is_file(&exe_path) {
+        if let Some(desktop) = ops.sh_folder_path(win32::CSIDL_COMMON_DESKTOPDIRECTORY) {
+            ops.remove_nvcpl_shortcuts(&desktop);
+            let lnk = desktop.join("NVIDIA Control Panel.lnk");
+            match ops.create_shortcut(&lnk, &exe_path, &dst_dir, &exe_path, "NVIDIA Control Panel") {
+                Ok(_) => ops.log_line(&format!("Created Desktop shortcut: {}", lnk.display())),
+                Err(e) => ops.log_line(&format!("Desktop shortcut failed: {e}")),
+            }
+        }
+        if let Some(programs) = ops.sh_folder_path(win32::CSIDL_COMMON_PROGRAMS) {
+            let nv_dir = programs.join("NVIDIA Corporation");
+            let _ = ops.create_dir_all(&nv_dir);
+            ops.remove_nvcpl_shortcuts(&nv_dir);
+            let lnk = nv_dir.join("NVIDIA Control Panel.lnk");
+            match ops.create_shortcut(&lnk, &exe_path, &dst_dir, &exe_path, "NVIDIA Control Panel") {
+                Ok(_) => ops.log_line(&format!("Created StartMenu shortcut: {}", lnk.display())),
+                Err(e) => ops.log_line(&format!("StartMenu shortcut failed: {e}")),
+            }
+        }
+        ops.sh_notify_assoc_changed();
+        on_crt("NVCPL.LNK:Desktop+StartMenu");
+    }
+
+    ops.log_line(&format!("NVCPL post-verify nvcplui.exe present={}", ops.path_is_file(&exe_path)));
+    on_crt(if ops.path_is_file(&exe_path) { "NVCPL.VERIFY[OK]" } else { "NVCPL.VERIFY[MISSING]" });
+    Ok(())
+}

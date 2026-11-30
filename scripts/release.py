@@ -124,6 +124,8 @@ def run_release(args, repo_dir=REPO_ROOT):
             py, "-m", "py_compile",
             os.path.join("scripts", "build.py"),
             os.path.join("scripts", "beta_builder.py"),
+            os.path.join("scripts", "audit_guards.py"),
+            os.path.join("scripts", "nvcpl_pkg.py"),
             os.path.join("scripts", "inject.py"),
             os.path.join("scripts", "inf_utils.py"),
             os.path.join("scripts", "sync_release_docs.py"),

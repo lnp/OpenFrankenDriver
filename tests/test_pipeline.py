@@ -633,6 +633,32 @@ class TestStage2ReleaseAndGuards(unittest.TestCase):
             self.assertEqual(payload["mutant_gpu_count"], 32)
             self.assertEqual(payload["component_versions"]["physx"], "9.26.0904")
 
+    def test_prepare_beta_nvpi_offline_extracts_verified_zip(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            unpack_dir = os.path.join(td, "unpack")
+            cache_dir = os.path.join(td, "cache")
+            os.makedirs(unpack_dir, exist_ok=True)
+            os.makedirs(cache_dir, exist_ok=True)
+            zip_path = os.path.join(cache_dir, "nvidiaProfileInspector_v3.0.2.1.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("nvidiaProfileInspector.exe", b"MZ_NVPI")
+                zf.writestr("nvidiaProfileInspector.exe.config", b"<config/>")
+                zf.writestr("Reference.xml", b"<ref/>")
+            with open(zip_path, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            prof = {
+                "nvpi": {
+                    "version": "3.0.2.1",
+                    "url": "https://example.invalid/nvpi.zip",
+                    "sha256": digest,
+                    "files": ["nvidiaProfileInspector.exe", "nvidiaProfileInspector.exe.config", "Reference.xml"],
+                }
+            }
+            beta_builder.prepare_beta_nvpi(unpack_dir, prof, cache_dir, offline=True)
+            self.assertTrue(os.path.isfile(os.path.join(unpack_dir, "NVProfileInspector", "nvidiaProfileInspector.exe")))
+
 
 if __name__ == "__main__":
     unittest.main()
