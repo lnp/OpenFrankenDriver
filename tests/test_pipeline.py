@@ -502,6 +502,7 @@ def _make_synthetic_pe(imported_dlls):
     struct.pack_into("<H", buf, pe_off + 20, opt_sz)  # SizeOfOptionalHeader
     opt_off = pe_off + 24
     struct.pack_into("<H", buf, opt_off, 0x20B)  # PE32+
+    struct.pack_into("<I", buf, opt_off + 108, 16)  # NumberOfRvaAndSizes
     struct.pack_into("<II", buf, opt_off + 112 + 8, virt_addr, desc_area_sz)
     struct.pack_into(
         "<8sIIII",
@@ -658,6 +659,104 @@ class TestStage2ReleaseAndGuards(unittest.TestCase):
             }
             beta_builder.prepare_beta_nvpi(unpack_dir, prof, cache_dir, offline=True)
             self.assertTrue(os.path.isfile(os.path.join(unpack_dir, "NVProfileInspector", "nvidiaProfileInspector.exe")))
+
+    def test_audit_and_parser_edge_cases_from_bug_hunt(self):
+        # 1. VER_RX must not misparse 2026.11 year fragments as driver version
+        self.assertIsNone(
+            sync_release_docs.re.search(sync_release_docs.VER_RX, "OFD_2026.11.exe")
+        )
+
+        # 2. collect_logical_rhs preserves continuation across comment-only lines
+        rhs_text, nxt = inf_utils.collect_logical_rhs(
+            ["CopyFiles = SecA, \\\n", "; mid-comment\n", "  SecB\n", "[Next]\n"],
+            0,
+            "SecA, \\\n",
+        )
+        self.assertEqual(rhs_text, "SecA, SecB")
+        self.assertEqual(nxt, 3)
+
+        # 3. Truncated OptionalHeader or .bss RVA in PE import parser must return [] safely
+        trunc_pe = bytearray(_make_synthetic_pe(["evil_oob.dll"]))
+        pe_off = struct.unpack_from("<I", trunc_pe, 0x3C)[0]
+        struct.pack_into("<H", trunc_pe, pe_off + 20, 40)  # SizeOfOptionalHeader smaller than DataDirectory
+        self.assertEqual(beta_builder.read_pe_imports(bytes(trunc_pe)), [])
+
+        # 4. HDAudio/NewSpy.nvi must NOT inherit HDAudio whitelist by folder name
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "HDAudio"), exist_ok=True)
+            with open(os.path.join(td, "HDAudio", "NewSpy.nvi"), "w", encoding="utf-8") as f:
+                f.write('<nvi><phases><custom phase="installAudioDriver"/></phases></nvi>')
+            prof = beta_builder.load_build_profile(REPO_ROOT)
+            bad = beta_builder.check_nvi_phases_guard(td, prof)
+            self.assertEqual(bad, [("HDAudio/NewSpy.nvi", ["installAudioDriver"])])
+
+        # 5. inject EOF-without-newline + RM1457588=0 must not corrupt or skip RM=1
+        with tempfile.TemporaryDirectory() as td:
+            db_p = os.path.join(td, "devices.json")
+            with open(db_p, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": 2,
+                        "templates": {
+                            "t1": {
+                                "donor": "PCI\\VEN_10DE&DEV_249D",
+                                "fallbacks": [],
+                                "fallback_sections": {"17134": "Section001"},
+                            }
+                        },
+                        "devices": [
+                            {
+                                "key": "NVIDIA_DEV.9999.0001.10DE",
+                                "hwid": "PCI\\VEN_10DE&DEV_9999&SUBSYS_000110DE",
+                                "name": "Test Mutant",
+                                "template": "t1",
+                            }
+                        ],
+                    },
+                    f,
+                )
+            inf_p = os.path.join(td, "eof.inf")
+            with open(inf_p, "w", encoding="latin1", newline="") as f:
+                f.write(
+                    "[Version]\r\n"
+                    "[Manufacturer]\r\n"
+                    "%NV% = NVIDIA_Devices,NTamd64.10.0...17134\r\n"
+                    "[NVIDIA_Devices.NTamd64.10.0...17134]\r\n"
+                    "%D% = Section001, PCI\\VEN_10DE&DEV_249D\r\n"
+                    "[Section001]\r\n"
+                    "AddReg = nv_miscBase_addreg__01\r\n"
+                    "[Strings]\r\n"
+                    "D = \"Orig\"\r\n"
+                    "[nv_miscBase_addreg__01]\r\n"
+                    "HKR,,RM1457588,%REG_DWORD%,0"  # no trailing newline AND value 0!
+                )
+            inject.inject(inf_p, db_path=db_p)
+            with open(inf_p, "r", encoding="latin1", newline="") as f:
+                txt = f.read()
+            self.assertIn("HKR,,RM1457588,%REG_DWORD%,0\r\nHKR,,RM1457588,%REG_DWORD%,1\r\n", txt)
+
+        # 6. prepare_beta_showcase_and_meta refreshes component_sizes_mb without NameError
+        with tempfile.TemporaryDirectory() as td:
+            fake_repo = os.path.join(td, "repo")
+            fake_unpack = os.path.join(td, "unpack")
+            fake_cache = os.path.join(td, "cache")
+            os.makedirs(os.path.join(fake_repo, "data"), exist_ok=True)
+            os.makedirs(os.path.join(fake_unpack, "NVProfileInspector"), exist_ok=True)
+            shutil.copy2(os.path.join(REPO_ROOT, "data", "build_profile.json"), os.path.join(fake_repo, "data", "build_profile.json"))
+            with open(os.path.join(fake_repo, "data", "games_showcase.json"), "w", encoding="utf-8") as f:
+                json.dump([], f)
+            with open(os.path.join(fake_unpack, "NVProfileInspector", "blob.bin"), "wb") as f:
+                f.write(b"x" * (3 * 1024 * 1024))
+            beta_builder.prepare_beta_showcase_and_meta(
+                fake_unpack,
+                fake_repo,
+                {"driver_version": "621.40", "component_sizes_mb": {"nvpi": 1}},
+                fake_cache,
+                offline=True,
+            )
+            with open(os.path.join(fake_unpack, "Showcase", "package_meta.json"), "r", encoding="utf-8") as f:
+                pm = json.load(f)
+            self.assertGreaterEqual(pm["component_sizes_mb"]["nvpi"], 3)
 
 
 if __name__ == "__main__":

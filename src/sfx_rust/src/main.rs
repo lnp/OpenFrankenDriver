@@ -107,6 +107,7 @@ fn main() {
         let setup_exe = meta.install_dir.join("setup.exe");
         let code = match Command::new(&setup_exe)
             .current_dir(&meta.install_dir)
+            .env("OFD_SFX_OWNS_CLEANUP", "1")
             .args(&args)
             .status()
         {

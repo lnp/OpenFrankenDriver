@@ -49,7 +49,9 @@ def find_tool(name, fallback_paths=None, sdk_x64=False):
 
 def resolve_signing_certs(args, repo_dir):
     """Resolve PFX/CER or automatically create certs/OpenFrankenDriver.{pfx,cer} via create_cert.ps1."""
-    if args.pfx and os.path.isfile(args.pfx):
+    if args.pfx:
+        if not os.path.isfile(args.pfx):
+            sys.exit(f"[-] Error: Signing PFX specified via --pfx was not found: {args.pfx}")
         pfx_path = args.pfx
     else:
         default_pfx = os.path.join(repo_dir, "certs", "OpenFrankenDriver.pfx")
@@ -80,10 +82,10 @@ def resolve_signing_certs(args, repo_dir):
             )
             pfx_path = default_pfx
 
-    pfx_dir = os.path.dirname(pfx_path)
-    cer_path = os.path.join(pfx_dir, "FrankenDriver.cer")
+    pfx_dir = os.path.dirname(os.path.abspath(pfx_path))
+    cer_path = os.path.splitext(pfx_path)[0] + ".cer"
     if not os.path.isfile(cer_path):
-        cer_path = os.path.splitext(pfx_path)[0] + ".cer"
+        cer_path = os.path.join(pfx_dir, "FrankenDriver.cer")
         if not os.path.isfile(cer_path):
             sys.exit("[-] Error: Matching .cer certificate not found.")
 
@@ -416,6 +418,7 @@ def main():
         beta_builder.sign_with_timestamp(signtool, pfx_path, args.pfx_pass, temp_exe, TIMESTAMP_URL)
         subprocess.run([signtool, "verify", "/pa", temp_exe], check=True)
 
+        os.makedirs(os.path.dirname(os.path.abspath(out_exe)), exist_ok=True)
         if os.path.exists(out_exe):
             os.remove(out_exe)
         shutil.move(temp_exe, out_exe)

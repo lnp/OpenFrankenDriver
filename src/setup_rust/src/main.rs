@@ -153,6 +153,7 @@ fn main() {
         for line in dry.trace.borrow().iter() {
             win32::log_line(&format!("[DRY-RUN-OP] {line}"));
         }
+        installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
         std::process::exit(code);
     }
 
@@ -170,7 +171,9 @@ fn main() {
             }
         } else {
             let res = installer::run_install(&pkg_root, &meta, &sys, &opts, |_, msg| win32::log_line(msg), |_| {});
-            installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
+            if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
+                installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
+            }
             match res {
                 Ok(rep) => {
                     if rep.reboot_required { 3010 } else { 0 }

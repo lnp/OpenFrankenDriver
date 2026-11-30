@@ -36,7 +36,7 @@ pub(super) fn creeper_mosaic_rgb(c: i32, r: i32, t: f64) -> u32 {
 
 pub(super) fn steel_mosaic_rgb(c: i32, r: i32, t: f64) -> u32 {
     let seed = hash2_u32(c * 5 + r * 3, 41);
-    let pulse = 0.5 + 0.5 * (t * 1.5 + seed * 6.28318).sin();
+    let pulse = 0.5 + 0.5 * (t * 1.5 + seed * std::f64::consts::TAU).sin();
     if seed > 0.68 {
         rgb(clamp_u8(94.0 + pulse * 14.0), clamp_u8(108.0 + pulse * 14.0), clamp_u8(122.0 + pulse * 14.0))
     } else if seed < 0.26 {

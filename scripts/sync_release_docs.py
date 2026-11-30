@@ -15,7 +15,7 @@ import sys
 
 
 REPO_DEFAULT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VER_RX = r"\d{3}\.\d{2}(?:\.\d+)?"
+VER_RX = r"(?<![0-9])\d{3}\.\d{2}(?:\.\d+)?(?![0-9])"
 
 
 def _ru_plural(n, one, few, many):

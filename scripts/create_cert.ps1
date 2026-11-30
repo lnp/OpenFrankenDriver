@@ -20,7 +20,11 @@ $cert = New-SelfSignedCertificate -Subject "CN=$CertName" `
     -CertStoreLocation Cert:\CurrentUser\My `
     -NotAfter (Get-Date).AddYears(15)
 
-$secPwd = ConvertTo-SecureString -String $Password -Force -AsPlainText
+if ([string]::IsNullOrEmpty($Password)) {
+    $secPwd = New-Object System.Security.SecureString
+} else {
+    $secPwd = ConvertTo-SecureString -String $Password -Force -AsPlainText
+}
 
 Write-Host "Exporting PFX to $pfxPath..."
 Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $secPwd | Out-Null

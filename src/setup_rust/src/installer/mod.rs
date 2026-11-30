@@ -226,6 +226,12 @@ where
             "EnableNvcplUIOnDCH".to_string(),
             RegView::Native64,
         ));
+        for flag in &meta.nvcpl_reg_startup_flags {
+            txn.undo_ops.push(UndoOp::DeleteRegTree(
+                format!(r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\{flag}"),
+                RegView::Native64,
+            ));
+        }
         on_crt("REG:NVTweak.DCH_UI=1");
     }
 
@@ -234,6 +240,7 @@ where
     let display_dir = pkg_root.join("Display.Driver");
     let target_inf = ops.select_display_inf(&display_dir, &sys.hwids, &meta.mutant_hwids);
     if !ops.path_is_file(&target_inf) {
+        txn.rollback(ops, &pnputil);
         return Err(format!("{}: {}", tr("Не найден INF-файл видеодрайвера", "Display INF not found"), target_inf.display()));
     }
     let inf_name = target_inf.file_name().and_then(|n| n.to_str()).unwrap_or("nv_dispi.inf");
@@ -245,11 +252,13 @@ where
         Ok(res) => res,
         Err(e) => {
             on_crt("PNP.STAGE_ERR");
+            txn.rollback(ops, &pnputil);
             return Err(e);
         }
     };
     if stage_timed_out {
         on_crt("PNP.STAGE_TIMEOUT");
+        txn.rollback(ops, &pnputil);
         return Err(tr(
             "pnputil /add-driver (stage) превысил таймаут 120с.",
             "pnputil exceeded the 120s timeout while staging the driver package.",
@@ -260,6 +269,7 @@ where
         3010 => reboot_required = true,
         other => {
             on_crt(&format!("PNP.STAGE_ERR[{other}]"));
+            txn.rollback(ops, &pnputil);
             return Err(format!(
                 "{} {} (rc={other}):\n{}",
                 tr("pnputil отклонил пакет", "pnputil rejected driver package"),
@@ -425,6 +435,7 @@ where
                 for oem in ops.snapshot_oem_infs(&windows_inf_dir).difference(&before_ppc) {
                     if !txn.new_oems.contains(oem) { txn.new_oems.push(oem.clone()); }
                 }
+                installed.push("NVIDIA USB-C PPC (VirtualLink)".to_string());
                 on_crt("PPC.OK");
             }
             Ok((3010, _, false)) => {
@@ -432,6 +443,7 @@ where
                     if !txn.new_oems.contains(oem) { txn.new_oems.push(oem.clone()); }
                 }
                 reboot_required = true;
+                installed.push("NVIDIA USB-C PPC (VirtualLink)".to_string());
                 on_crt("PPC.OK[REBOOT]");
             }
             Ok((_, _, true)) => warnings.push(format!("{ppc_inf_name}: {}", tr("pnputil превысил таймаут 60с", "pnputil exceeded 60s timeout"))),

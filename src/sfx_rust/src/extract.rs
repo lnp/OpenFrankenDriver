@@ -328,6 +328,28 @@ pub fn extract_archive(
     Ok(())
 }
 
+fn remove_dir_tree_clearing_readonly(dir: &Path, skip: Option<&Path>) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut all_ok = true;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if skip == Some(p.as_path()) {
+            continue;
+        }
+        clear_readonly_if_exists(&p);
+        if p.is_dir() {
+            if !remove_dir_tree_clearing_readonly(&p, None) || fs::remove_dir(&p).is_err() {
+                all_ok = false;
+            }
+        } else if fs::remove_file(&p).is_err() {
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
 /// Remove an SFX-owned temporary package directory (and empty parent) if cancelled, failed, or finished.
 /// Deletes the `.ofd_sfx_unpack` marker LAST so a partial/locked cleanup never revokes ownership.
 pub fn cleanup_partial_unpack_dir(dir: &Path) {
@@ -335,25 +357,7 @@ pub fn cleanup_partial_unpack_dir(dir: &Path) {
     if !dir.is_dir() || !marker.is_file() {
         return;
     }
-    let mut all_ok = true;
-    if let Ok(entries) = fs::read_dir(dir) {
-        for ent in entries.flatten() {
-            let p = ent.path();
-            if p == marker {
-                continue;
-            }
-            if p.is_dir() {
-                if fs::remove_dir_all(&p).is_err() {
-                    all_ok = false;
-                }
-            } else {
-                clear_readonly_if_exists(&p);
-                if fs::remove_file(&p).is_err() {
-                    all_ok = false;
-                }
-            }
-        }
-    }
+    let all_ok = remove_dir_tree_clearing_readonly(dir, Some(&marker));
     if all_ok {
         clear_readonly_if_exists(&marker);
         if fs::remove_file(&marker).is_ok() && fs::remove_dir(dir).is_ok() {

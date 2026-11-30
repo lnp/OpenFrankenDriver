@@ -71,6 +71,23 @@ fn parse_str_array_with_default(v: &json_mini::JsonValue, key: &str, fallback: &
     fallback.to_vec()
 }
 
+fn parse_non_empty_str_array(v: &json_mini::JsonValue, key: &str, fallback: &[String]) -> Vec<String> {
+    let parsed = parse_str_array_with_default(v, key, fallback);
+    if parsed.is_empty() {
+        fallback.to_vec()
+    } else {
+        parsed
+    }
+}
+
+fn parse_non_empty_str(v: &json_mini::JsonValue, key: &str, fallback: &str) -> String {
+    v.get_str(key)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
 impl Default for PackageMeta {
     fn default() -> Self {
         Self {
@@ -131,7 +148,6 @@ impl Default for PackageMeta {
 /// Parse `Showcase/package_meta.json` (or sibling `package_meta.json` in installed `uninstaller.exe` dir).
 /// Fails explicitly if missing or malformed so installs never silently drop `mutant_hwids` or version metadata.
 pub fn try_load_package_meta(pkg_root: &Path) -> Result<PackageMeta, String> {
-    let def = PackageMeta::default();
     let showcase_p = pkg_root.join("Showcase").join("package_meta.json");
     let local_p = pkg_root.join("package_meta.json");
     let p = if showcase_p.is_file() {
@@ -144,8 +160,14 @@ pub fn try_load_package_meta(pkg_root: &Path) -> Result<PackageMeta, String> {
 
     let txt = fs::read_to_string(&p)
         .map_err(|e| format!("Failed to read {}: {e}", p.display()))?;
-    let v = json_mini::parse(&txt)
-        .map_err(|e| format!("Failed to parse {}: {e}", p.display()))?;
+    parse_package_meta_json_str(&txt, &p.display().to_string())
+}
+
+/// Parse raw `package_meta.json` JSON text (usable via virtual `SystemOps` without host filesystem I/O).
+pub fn parse_package_meta_json_str(txt: &str, src_label: &str) -> Result<PackageMeta, String> {
+    let def = PackageMeta::default();
+    let v = json_mini::parse(txt)
+        .map_err(|e| format!("Failed to parse {src_label}: {e}"))?;
 
     let mut sizes = ComponentSizesMb::default();
     if let Some(sz) = v.get("component_sizes_mb") {
@@ -157,31 +179,31 @@ pub fn try_load_package_meta(pkg_root: &Path) -> Result<PackageMeta, String> {
     }
     let mutant_hwids = parse_str_array_with_default(&v, "mutant_hwids", &[]);
     Ok(PackageMeta {
-        driver_version: v.get_str("driver_version").unwrap_or(&def.driver_version).to_string(),
-        physx_version: v.get_str("physx_version").unwrap_or(&def.physx_version).to_string(),
-        hdaudio_version: v.get_str("hdaudio_version").unwrap_or(&def.hdaudio_version).to_string(),
-        nvpi_version: v.get_str("nvpi_version").unwrap_or(&def.nvpi_version).to_string(),
+        driver_version: parse_non_empty_str(&v, "driver_version", &def.driver_version),
+        physx_version: parse_non_empty_str(&v, "physx_version", &def.physx_version),
+        hdaudio_version: parse_non_empty_str(&v, "hdaudio_version", &def.hdaudio_version),
+        nvpi_version: parse_non_empty_str(&v, "nvpi_version", &def.nvpi_version),
         estimated_mb: v.get("estimated_mb").and_then(|n| n.as_i64()).unwrap_or(def.estimated_mb as i64).max(500) as u64,
-        vcpp_version: v.get_str("vcpp_version").unwrap_or(&def.vcpp_version).to_string(),
+        vcpp_version: parse_non_empty_str(&v, "vcpp_version", &def.vcpp_version),
         vcpp_min_build: v.get("vcpp_min_build").and_then(|n| n.as_i64()).unwrap_or(def.vcpp_min_build as i64).max(1) as u32,
-        vcpp_x64_exe: v.get_str("vcpp_x64_exe").unwrap_or(&def.vcpp_x64_exe).to_string(),
-        vcpp_x86_exe: v.get_str("vcpp_x86_exe").unwrap_or(&def.vcpp_x86_exe).to_string(),
-        nvcpl_files: parse_str_array_with_default(&v, "nvcpl_files", &def.nvcpl_files),
-        nvcpl_required_files: parse_str_array_with_default(&v, "nvcpl_required_files", &def.nvcpl_required_files),
-        nvcpl_store_pfn: v.get_str("nvcpl_store_pfn").unwrap_or(&def.nvcpl_store_pfn).to_string(),
-        nvcpl_reg_startup_flags: parse_str_array_with_default(&v, "nvcpl_reg_startup_flags", &def.nvcpl_reg_startup_flags),
-        hdaudio_infs: parse_str_array_with_default(&v, "hdaudio_infs", &def.hdaudio_infs),
-        ppc_inf: v.get_str("ppc_inf").unwrap_or(&def.ppc_inf).to_string(),
-        official_arp_prefix: v.get_str("official_arp_prefix").unwrap_or(&def.official_arp_prefix).to_string(),
-        official_arp_conflict_suffixes: parse_str_array_with_default(
+        vcpp_x64_exe: parse_non_empty_str(&v, "vcpp_x64_exe", &def.vcpp_x64_exe),
+        vcpp_x86_exe: parse_non_empty_str(&v, "vcpp_x86_exe", &def.vcpp_x86_exe),
+        nvcpl_files: parse_non_empty_str_array(&v, "nvcpl_files", &def.nvcpl_files),
+        nvcpl_required_files: parse_non_empty_str_array(&v, "nvcpl_required_files", &def.nvcpl_required_files),
+        nvcpl_store_pfn: parse_non_empty_str(&v, "nvcpl_store_pfn", &def.nvcpl_store_pfn),
+        nvcpl_reg_startup_flags: parse_non_empty_str_array(&v, "nvcpl_reg_startup_flags", &def.nvcpl_reg_startup_flags),
+        hdaudio_infs: parse_non_empty_str_array(&v, "hdaudio_infs", &def.hdaudio_infs),
+        ppc_inf: parse_non_empty_str(&v, "ppc_inf", &def.ppc_inf),
+        official_arp_prefix: parse_non_empty_str(&v, "official_arp_prefix", &def.official_arp_prefix),
+        official_arp_conflict_suffixes: parse_non_empty_str_array(
             &v,
             "official_arp_conflict_suffixes",
             &def.official_arp_conflict_suffixes,
         ),
-        nvpi_files: parse_str_array_with_default(&v, "nvpi_files", &def.nvpi_files),
+        nvpi_files: parse_non_empty_str_array(&v, "nvpi_files", &def.nvpi_files),
         disable_load_services: parse_str_array_with_default(&v, "disable_load_services", &def.disable_load_services),
-        display_verify_files: parse_str_array_with_default(&v, "display_verify_files", &def.display_verify_files),
-        ppc_device_ids: parse_str_array_with_default(&v, "ppc_device_ids", &def.ppc_device_ids),
+        display_verify_files: parse_non_empty_str_array(&v, "display_verify_files", &def.display_verify_files),
+        ppc_device_ids: parse_non_empty_str_array(&v, "ppc_device_ids", &def.ppc_device_ids),
         component_sizes_mb: sizes,
         mutant_hwids,
     })
@@ -755,6 +777,15 @@ mod tests {
         assert_eq!(contract.ppc_inf, "nvppc_v2.inf");
         assert_eq!(contract.official_arp_prefix, "{B2FE1952-CUSTOM-");
         assert_eq!(contract.official_arp_conflict_suffixes, vec!["Display.Driver", "Display.Custom"]);
+
+        let empty_guard = parse_package_meta_json_str(
+            r#"{"driver_version":"","display_verify_files":[],"nvcpl_files":[],"nvcpl_required_files":[]}"#,
+            "empty_guard.json",
+        ).unwrap();
+        assert_eq!(empty_guard.driver_version, PackageMeta::default().driver_version);
+        assert_eq!(empty_guard.display_verify_files, PackageMeta::default().display_verify_files);
+        assert_eq!(empty_guard.nvcpl_files, PackageMeta::default().nvcpl_files);
+        assert_eq!(empty_guard.nvcpl_required_files, PackageMeta::default().nvcpl_required_files);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -728,10 +728,10 @@ pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<Stri
             unsafe {
                 AllowSetForegroundWindow(child.id());
             }
-            // Hold _sfx_mutex alive up to 15s until setup.exe acquires OpenFrankenDriver_SetupMutex (or exits),
+            // Hold _sfx_mutex alive up to 30s until setup.exe acquires OpenFrankenDriver_SetupMutex (or exits),
             // eliminating the single-instance race window between SFX exit and setup startup.
             let setup_mutex_w = to_wide(SETUP_MUTEX);
-            for _ in 0..600 {
+            for _ in 0..1200 {
                 let mutex_handle = unsafe {
                     OwnedHandle::new(OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, setup_mutex_w.as_ptr()))
                 };

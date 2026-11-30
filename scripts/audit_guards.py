@@ -12,14 +12,24 @@ import nvcpl_pkg
 
 def _known_phases_for_nvi(rel_path, known_phases):
     norm = rel_path.replace("\\", "/")
-    top = norm.split("/", 1)[0]
+    top = norm.split("/", 1)[0].lower()
     stem = os.path.splitext(os.path.basename(norm))[0]
-    for cand in (stem, top):
-        if cand in known_phases:
-            return set(known_phases[cand])
+    stem_l = stem.lower()
+    if stem in known_phases:
+        return set(known_phases[stem])
     for key, vals in known_phases.items():
-        if key.lower() == stem.lower() or key.lower() == top.lower():
+        if key.lower() == stem_l:
             return set(vals)
+    # Versioned/alternate known component manifests inside MSVCRT and PPC dirs
+    mapped_key = None
+    if top == "msvcrt" and stem_l.startswith("msvcruntime"):
+        mapped_key = "MSVCRT"
+    elif top == "ppc" and stem_l == "usbc":
+        mapped_key = "PPC"
+    if mapped_key:
+        for key, vals in known_phases.items():
+            if key.lower() == mapped_key.lower():
+                return set(vals)
     return None
 
 
@@ -130,14 +140,14 @@ def parse_msvcrt_metadata(unpack_dir, profile):
 def find_mutant_oem_collisions(driver_dir, mutant_hwids):
     """Identify non-primary OEM INFs that literally list any mutant VEN_10DE HWID without RM1457588."""
     mutant_set = {h.upper().split("&REV_", 1)[0] for h in mutant_hwids}
-    dev_rx = re.compile(r'=\s*[^,\s]+\s*,\s*"?(PCI\\VEN_10DE&[^\s;,"]+)"?', re.I)
+    dev_rx = re.compile(r'=\s*[^,\r\n]+?\s*,\s*"?(PCI\\VEN_10DE&[^\s;,"]+)"?', re.I)
     collisions = []
     for fn in sorted(os.listdir(driver_dir)):
         if not fn.lower().endswith(".inf") or fn.lower() == "nv_dispi.inf":
             continue
         p = os.path.join(driver_dir, fn)
         lines, _ = inf_utils.read_inf_lines_auto(p)
-        clean_lines = [inf_utils.strip_inf_comment(l) for l in lines]
+        clean_lines = list(inf_utils.collapse_inf_continuations(lines))
         oem_hwids = set()
         for cl in clean_lines:
             m = dev_rx.search(cl)

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use ofd_core::win_types::{HBITMAP, HDC, HGDIOBJ, HWND, RECT};
 
-use super::extract::{clear_readonly_if_exists, extract_archive, safe_join, UiShared};
+use super::extract::{cleanup_partial_unpack_dir, clear_readonly_if_exists, extract_archive, safe_join, UiShared};
 use super::sfx_meta::{decode_7z_magic, expand_system_drive, inspect_sfx_exe, parse_version_from_exe_name, SfxMeta};
 use super::ui::{render_sfx_03e, AppState, CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject, TRANSPARENT, SetBkMode};
 
@@ -257,6 +257,25 @@ fn expands_system_drive_in_sfx_install_dir() {
     let out = expand_system_drive(r"%SystemDrive%\NVIDIA\OpenFrankenDriver\621.40");
     assert!(!out.contains("%SystemDrive%"));
     assert!(out.ends_with(r"\NVIDIA\OpenFrankenDriver\621.40"));
+}
+
+#[test]
+fn cleanup_partial_unpack_dir_removes_nested_readonly_files() {
+    let parent = std::env::temp_dir().join(format!("ofd_sfx_ro_dir_{}", std::process::id()));
+    let dir = parent.join("621.40");
+    let sub = dir.join("Display.NVCPL");
+    let _ = fs::remove_dir_all(&parent);
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(dir.join(".ofd_sfx_unpack"), b"1\n").unwrap();
+    let eula = sub.join("EULA.txt");
+    fs::write(&eula, b"eula").unwrap();
+    let mut perms = fs::metadata(&eula).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&eula, perms).unwrap();
+
+    cleanup_partial_unpack_dir(&dir);
+    assert!(!dir.exists());
+    assert!(!parent.exists());
 }
 
 #[test]

@@ -407,7 +407,13 @@ impl VirtualOps {
         ops.diag_info = (_b, _d, sb);
         ops.cur_exe = pkg_root.join("setup.exe");
         ops.seed_file(&ops.cur_exe.clone(), b"MZ");
-        ops.seed_file(&pkg_root.join("Showcase").join("package_meta.json"), meta.driver_version.as_bytes());
+        let meta_p = pkg_root.join("Showcase").join("package_meta.json");
+        if !meta_p.is_file() {
+            ops.seed_file(
+                &meta_p,
+                format!(r#"{{"driver_version":"{}"}}"#, meta.driver_version).as_bytes(),
+            );
+        }
         ops
     }
 

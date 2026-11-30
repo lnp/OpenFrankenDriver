@@ -76,4 +76,6 @@ fn reg_read_string_checked_distinguishes_missing_and_valid() {
     .expect("System PATH read should not error")
     .expect("System PATH value should exist");
     assert!(!path_val.trim().is_empty());
+
+    assert_eq!(reg_read_string_checked("ПриветМир\\Key", "Val", RegView::Native64), Err(-1));
 }

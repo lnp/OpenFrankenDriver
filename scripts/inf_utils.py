@@ -59,7 +59,6 @@ def read_inf_lines_auto(inf_path):
 
 def collect_logical_rhs(lines, start_idx, first_rhs):
     """Consume any `\\` INF line continuations starting at `start_idx`, returning (combined_rhs, next_idx)."""
-    s = strip_inf_comment(lines[start_idx])
     parts = []
     cur = first_rhs
     idx = start_idx
@@ -70,9 +69,21 @@ def collect_logical_rhs(lines, start_idx, first_rhs):
             c = c[:-1].rstrip().rstrip(",").strip()
         if c:
             parts.append(c)
-        if not cont or idx + 1 >= len(lines):
+        if not cont:
             break
-        idx += 1
+        nxt = idx + 1
+        while nxt < len(lines):
+            raw_next = lines[nxt]
+            stripped_raw = raw_next.strip()
+            if not stripped_raw or stripped_raw.startswith("["):
+                return ", ".join(parts), nxt
+            if stripped_raw.startswith(";"):
+                nxt += 1
+                continue
+            break
+        if nxt >= len(lines):
+            return ", ".join(parts), nxt
+        idx = nxt
         cur = strip_inf_comment(lines[idx])
     return ", ".join(parts), idx + 1
 

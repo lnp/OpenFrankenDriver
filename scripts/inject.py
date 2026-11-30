@@ -336,7 +336,11 @@ def inject(src_inf, dst_inf=None, db_path=None, dry_run=False, allow_fallback_se
             idx += 1
             continue
 
-        if current_sec and current_sec.lower() in pending_rm and "rm1457588" in s.lower():
+        if current_sec and current_sec.lower() in pending_rm and re.search(
+            r"^\s*HKR\s*,\s*,\s*RM1457588\s*,[^,]*,\s*1\b",
+            s,
+            re.I,
+        ):
             has_rm_in_current = True
 
         new_lines.append(line)
@@ -344,6 +348,8 @@ def inject(src_inf, dst_inf=None, db_path=None, dry_run=False, allow_fallback_se
 
     if current_sec and current_sec.lower() in pending_rm:
         if not has_rm_in_current:
+            if new_lines and not new_lines[-1].endswith(("\n", "\r")):
+                new_lines[-1] = new_lines[-1] + eol
             new_lines.append(f"HKR,,RM1457588,%REG_DWORD%,1{eol}")
         pending_rm.remove(current_sec.lower())
 

@@ -141,10 +141,46 @@ fn late_nvcpl_failure_rolls_back_arp_wu_and_ngx_transactionally() {
     assert!(err.contains("nvcpluir.dll"));
     assert!(!ops.reg_key_exists(ARP_KEY_PATH, RegView::Native64));
     assert!(!ops.reg_key_exists(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64));
+    assert!(!ops.reg_key_exists(
+        r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\RemoveControlPanelClient",
+        RegView::Native64
+    ));
     assert_eq!(
         ops.reg_read_dword(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate", "ExcludeWUDriversInQualityUpdate", RegView::Native64),
         None
     );
+}
+
+#[test]
+fn step4_stage_failure_rolls_back_step3_policies_and_ppc_reports_when_installed() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    ops.remove_file(&root.join("Display.Driver").join("nv_dispi.inf")).unwrap();
+    let err = run_install_with_ops(&ops, &root, &meta, &sys, &InstallOptions::default(), |_, _| {}, |_| {})
+        .expect_err("missing Display INF in Step 4 must roll back Step 3 keys");
+    assert!(err.contains("INF"));
+    assert!(!ops.reg_key_exists(
+        r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_nvtopps",
+        RegView::Native64
+    ));
+    assert!(!ops.reg_key_exists(
+        r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\RemoveControlPanelClient",
+        RegView::Native64
+    ));
+
+    let ops2 = VirtualOps::new_empty();
+    let (root2, meta2, mut sys2) = make_pkg(&ops2);
+    sys2.has_ppc_hw = true;
+    ops2.seed_file(&root2.join("PPC").join("nvppc.inf"), b"[Version]\n");
+    for f in &meta2.display_verify_files {
+        ops2.seed_file(&ops2.system_directory().join(f), b"verified");
+    }
+    let mut opts2 = InstallOptions::default();
+    opts2.install_physx = false;
+    opts2.install_hdaudio = false;
+    let rep = run_install_with_ops(&ops2, &root2, &meta2, &sys2, &opts2, |_, _| {}, |_| {})
+        .expect("PPC install should succeed");
+    assert!(rep.installed_components.iter().any(|c| c.contains("USB-C PPC")));
 }
 
 #[test]

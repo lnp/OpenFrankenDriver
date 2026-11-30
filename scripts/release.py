@@ -38,18 +38,21 @@ def extract_package_meta_from_sfx(exe_path, seven_zip=None):
         [r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"],
     )
     if not sz:
-        return {}
+        raise RuntimeError("7z.exe not found; cannot extract Showcase/package_meta.json from SFX.")
     res = subprocess.run(
         [sz, "e", exe_path, "Showcase\\package_meta.json", "-so"],
         capture_output=True,
         check=False,
     )
     if res.returncode != 0 or not res.stdout.strip():
-        return {}
+        raise RuntimeError(f"7z failed extracting Showcase/package_meta.json from {exe_path} (rc={res.returncode})")
     try:
-        return json.loads(res.stdout.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return {}
+        meta = json.loads(res.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Invalid Showcase/package_meta.json inside {exe_path}: {exc}") from exc
+    if not str(meta.get("driver_version", "")).strip():
+        raise RuntimeError(f"Missing driver_version inside Showcase/package_meta.json of {exe_path}")
+    return meta
 
 
 def build_release_manifest(exe_path, pkg_meta, ssot, verified_at_utc=None):
@@ -90,7 +93,7 @@ def write_release_manifest(exe_path, pkg_meta, ssot, out_json_path=None):
 def _resolve_output_exe(nvidia_exe, output_arg, repo_dir):
     if output_arg:
         return os.path.abspath(output_arg)
-    m = re.search(r"(\d{3}\.\d{2}(?:\.\d+)?)", os.path.basename(nvidia_exe))
+    m = re.search(r"(?<![0-9])(\d{3}\.\d{2}(?:\.\d+)?)(?![0-9])", os.path.basename(nvidia_exe))
     if not m:
         raise RuntimeError(
             "Cannot infer version from --nvidia-exe filename; pass --output explicitly."
@@ -107,6 +110,11 @@ def _run_step(title, cmd, cwd, env=None):
 
 def run_release(args, repo_dir=REPO_ROOT):
     """Execute full build + test + verification release workflow."""
+    if not os.path.isfile(args.nvidia_exe):
+        raise FileNotFoundError(f"Official NVIDIA installer executable not found: {args.nvidia_exe}")
+    if args.pfx and not os.path.isfile(args.pfx):
+        raise FileNotFoundError(f"Signing PFX specified via --pfx not found: {args.pfx}")
+
     py = sys.executable
     cargo_manifest = os.path.join(repo_dir, "src", "Cargo.toml")
     out_exe = _resolve_output_exe(args.nvidia_exe, args.output, repo_dir)
@@ -160,12 +168,17 @@ def run_release(args, repo_dir=REPO_ROOT):
         build_cmd.extend(["--pfx", args.pfx])
     if args.pfx_pass is not None:
         build_cmd.extend(["--pfx-pass", args.pfx_pass])
+    if getattr(args, "seven_zip", None):
+        build_cmd.extend(["--seven-zip", args.seven_zip])
 
     _run_step("[4/7] Building signed monolithic installer & syncing docs", build_cmd, cwd=repo_dir)
 
+    pkg_meta = extract_package_meta_from_sfx(out_exe, seven_zip=getattr(args, "seven_zip", None))
+    built_ver = str(pkg_meta["driver_version"]).strip()
+
     _run_step(
         "[5/7] Verifying README/docs/SVG consistency (--check)",
-        [py, os.path.join("scripts", "sync_release_docs.py"), "--check", "--exe", out_exe],
+        [py, os.path.join("scripts", "sync_release_docs.py"), "--check", "--version", built_ver, "--exe", out_exe],
         cwd=repo_dir,
     )
 
@@ -193,8 +206,7 @@ def run_release(args, repo_dir=REPO_ROOT):
         env=sfx_env,
     )
 
-    pkg_meta = extract_package_meta_from_sfx(out_exe)
-    ssot = sync_release_docs.load_ssot(repo_dir, version=pkg_meta.get("driver_version"), exe_path=out_exe)
+    ssot = sync_release_docs.load_ssot(repo_dir, version=built_ver, exe_path=out_exe)
     manifest_path, payload = write_release_manifest(out_exe, pkg_meta, ssot)
     print(f"\nRELEASE READY: {out_exe}")
     print(f"Release manifest written: {manifest_path}")
@@ -212,6 +224,7 @@ def main(argv=None):
     parser.add_argument("--ignore-phase-guard", action="store_true", help="Allow unknown NVI phases/plugins with warnings")
     parser.add_argument("--pfx", help="Custom PFX signing certificate path")
     parser.add_argument("--pfx-pass", help="PFX certificate password")
+    parser.add_argument("--seven-zip", help="Path to 7z.exe")
     parser.add_argument("--skip-tests", action="store_true", help="Skip pre-build unit tests (not recommended for releases)")
     args = parser.parse_args(argv)
     run_release(args)

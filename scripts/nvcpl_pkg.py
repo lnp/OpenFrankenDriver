@@ -3,19 +3,21 @@
 import glob
 import io
 import os
+import re
+import shutil
 import struct
 import zipfile
 
 _KNOWN_WIN_SYSTEM_DLLS = {
-    "advapi32.dll", "bcrypt.dll", "cfgmgr32.dll", "comctl32.dll", "comdlg32.dll",
-    "crypt32.dll", "d3d11.dll", "dbghelp.dll", "dwmapi.dll", "dxgi.dll",
+    "advapi32.dll", "bcrypt.dll", "cfgmgr32.dll", "combase.dll", "comctl32.dll", "comdlg32.dll",
+    "crypt32.dll", "d3d9.dll", "d3d11.dll", "dbghelp.dll", "dwmapi.dll", "dxcore.dll", "dxgi.dll",
     "gdi32.dll", "gdiplus.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll",
-    "msimg32.dll", "msvcrt.dll", "netapi32.dll", "ntdll.dll", "ole32.dll",
-    "oleacc.dll", "oleaut32.dll", "oledlg.dll", "opengl32.dll", "powrprof.dll",
-    "psapi.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shell32.dll",
+    "msimg32.dll", "msvcp140.dll", "msvcrt.dll", "ncrypt.dll", "netapi32.dll", "ntdll.dll", "ole32.dll",
+    "oleacc.dll", "oleaut32.dll", "oledlg.dll", "opengl32.dll", "powrprof.dll", "propsys.dll",
+    "psapi.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll",
     "shlwapi.dll", "ucrtbase.dll", "uiautomationcore.dll", "user32.dll",
-    "userenv.dll", "uxtheme.dll", "version.dll", "winhttp.dll", "winmm.dll",
-    "winspool.drv", "ws2_32.dll", "wtsapi32.dll",
+    "userenv.dll", "uxtheme.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+    "version.dll", "winhttp.dll", "winmm.dll", "winspool.drv", "wintrust.dll", "ws2_32.dll", "wtsapi32.dll",
     # System32 / DriverStore NVIDIA user-mode libraries
     "nvcpl.dll", "nvapi64.dll", "nvapi.dll",
 }
@@ -34,8 +36,15 @@ def read_pe_imports(data):
     if opt_off + 2 > len(data):
         return []
     magic = struct.unpack_from("<H", data, opt_off)[0]
-    dd_off = opt_off + (112 if magic == 0x20B else 96 if magic == 0x10B else -1)
-    if dd_off < 0 or dd_off + 16 > len(data):
+    dd_rel = 112 if magic == 0x20B else 96 if magic == 0x10B else -1
+    if dd_rel < 0:
+        return []
+    rva_cnt_off = opt_off + (108 if magic == 0x20B else 92)
+    dd_off = opt_off + dd_rel
+    if opt_sz < dd_rel + 16 or dd_off + 16 > len(data) or rva_cnt_off + 4 > opt_off + opt_sz:
+        return []
+    num_rva = struct.unpack_from("<I", data, rva_cnt_off)[0]
+    if num_rva < 2:
         return []
     imp_rva, _ = struct.unpack_from("<II", data, dd_off + 8)
     if imp_rva == 0:
@@ -48,11 +57,11 @@ def read_pe_imports(data):
         if off + 40 > len(data):
             break
         _, vsz, va, rsz, ra = struct.unpack_from("<8sIIII", data, off)
-        secs.append((va, max(vsz, rsz), ra))
+        secs.append((va, rsz, ra))
 
     def rva_to_off(rva):
-        for va, span, ra in secs:
-            if va <= rva < va + span and ra > 0:
+        for va, rsz, ra in secs:
+            if rsz > 0 and ra > 0 and va <= rva < va + rsz:
                 delta = rva - va
                 if ra + delta < len(data):
                     return ra + delta
@@ -90,6 +99,26 @@ def verify_nvcpl_pe_imports(file_bytes_by_name):
     return missing
 
 
+def _arch_rank(name):
+    low = name.lower()
+    if re.search(r"(?:^|[._-])(x64|amd64|x86_64)(?:[._-]|$)", low):
+        return 0
+    if re.search(r"(?:^|[._-])(x86|arm64|arm)(?:[._-]|$)", low):
+        return 2
+    return 1
+
+
+def _collect_zip_members(zf):
+    files_map = {}
+    members = [m for m in zf.infolist() if not m.is_dir()]
+    # Prefer root-level entries over nested locale folders (shallow path wins)
+    members.sort(key=lambda m: (m.filename.count("/"), m.filename.lower()))
+    for m in members:
+        key = os.path.basename(m.filename).lower()
+        files_map.setdefault(key, zf.read(m))
+    return files_map
+
+
 def iter_inner_nvcpl_archives(pkg_path):
     """Yield (label, file_bytes_dict_lower) for flat .appx/.msix or nested .msixbundle/.appxbundle."""
     low = pkg_path.lower()
@@ -99,26 +128,13 @@ def iter_inner_nvcpl_archives(pkg_path):
                 i for i in zf.infolist()
                 if not i.is_dir() and i.filename.lower().endswith((".appx", ".msix"))
             ]
-            inners.sort(
-                key=lambda i: (
-                    0 if "x64" in i.filename.lower() else (2 if "arm" in i.filename.lower() or "x86" in i.filename.lower() else 1),
-                    i.filename.lower(),
-                )
-            )
+            inners.sort(key=lambda i: (_arch_rank(i.filename), i.filename.lower()))
             for inner in inners:
                 inner_bytes = zf.read(inner)
                 with zipfile.ZipFile(io.BytesIO(inner_bytes), "r") as izf:
-                    yield f"{pkg_path}::{inner.filename}", {
-                        os.path.basename(m.filename).lower(): izf.read(m)
-                        for m in izf.infolist()
-                        if not m.is_dir()
-                    }
+                    yield f"{pkg_path}::{inner.filename}", _collect_zip_members(izf)
         else:
-            yield pkg_path, {
-                os.path.basename(m.filename).lower(): zf.read(m)
-                for m in zf.infolist()
-                if not m.is_dir()
-            }
+            yield pkg_path, _collect_zip_members(zf)
 
 
 def select_nvcpl_appx(unpack_dir, profile):
@@ -141,7 +157,7 @@ def select_nvcpl_appx(unpack_dir, profile):
     appx_sorted = sorted(
         appx_list,
         key=lambda p: (
-            0 if "x64" in os.path.basename(p).lower() else 1,
+            _arch_rank(os.path.basename(p)),
             1 if p.lower().endswith("bundle") else 0,
             os.path.basename(p).lower(),
         ),
@@ -181,11 +197,14 @@ def extract_nvcpl_files(unpack_dir, dst_dir, profile):
             fallback_map = files_map
     files_map = chosen_map if chosen_map is not None else fallback_map
 
+    if os.path.isdir(dst_dir):
+        shutil.rmtree(dst_dir)
     os.makedirs(dst_dir, exist_ok=True)
     extracted_bytes = {}
     for name in cpl_files:
         raw = files_map.get(name.lower())
         if raw is None:
+            shutil.rmtree(dst_dir, ignore_errors=True)
             raise RuntimeError(f"Missing {name} inside {appx_path}")
         with open(os.path.join(dst_dir, name), "wb") as dst_f:
             dst_f.write(raw)
@@ -193,5 +212,6 @@ def extract_nvcpl_files(unpack_dir, dst_dir, profile):
 
     missing_imp = verify_nvcpl_pe_imports(extracted_bytes)
     if missing_imp:
+        shutil.rmtree(dst_dir, ignore_errors=True)
         raise RuntimeError(f"Unbundled NVCPL PE DLL import(s) detected: {missing_imp}")
     return cpl_files

@@ -22,7 +22,21 @@ where
 
     ops.log_line("=== Starting OpenFrankenDriver Uninstall ===");
     let pkg_dir = ops.program_files_64().join("OpenFrankenDriver");
-    let pkg_meta = crate::gpu::load_package_meta(&pkg_dir);
+    let pkg_meta_path = pkg_dir.join("package_meta.json");
+    let pkg_meta = if ops.path_is_file(&pkg_meta_path) {
+        match ops
+            .read_to_string(&pkg_meta_path)
+            .and_then(|txt| crate::gpu::parse_package_meta_json_str(&txt, &pkg_meta_path.display().to_string()))
+        {
+            Ok(m) => m,
+            Err(e) => {
+                ops.log_line(&format!("WARNING: {e}; using compiled PackageMeta defaults."));
+                crate::gpu::PackageMeta::default()
+            }
+        }
+    } else {
+        crate::gpu::PackageMeta::default()
+    };
 
     // 1. Stop processes & container service
     on_progress(15, tr("[1/5] Остановка служб и Панели управления NVIDIA...", "[1/5] Stopping services and NVIDIA Control Panel..."));
@@ -246,9 +260,23 @@ mod tests {
             crate::sys_ops::RegVal::Dword(1),
         );
         ops.seed_file(Path::new(r"C:\Program Files\OpenFrankenDriver\uninstaller.exe"), b"MZ");
+        ops.seed_file(
+            Path::new(r"C:\Program Files\OpenFrankenDriver\package_meta.json"),
+            br#"{"nvcpl_reg_startup_flags":["VirtualCustomStartupFlag"]}"#,
+        );
+        ops.reg_set_dword(
+            r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\VirtualCustomStartupFlag",
+            "",
+            1,
+            RegView::Native64,
+        ).unwrap();
 
         let reboot = run_uninstall_with_ops(&ops, |_, _| {}).expect("uninstall should succeed");
         assert!(!reboot);
+        assert!(!ops.reg_key_exists(
+            r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\VirtualCustomStartupFlag",
+            RegView::Native64
+        ));
         assert!(!ops.reg_key_exists(ARP_KEY_PATH, RegView::Native64));
         assert!(!ops.reg_key_exists(
             r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_DisplayDriverRAS",

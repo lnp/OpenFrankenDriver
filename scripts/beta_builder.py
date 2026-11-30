@@ -116,9 +116,11 @@ def _read_nvi_string(nvi_path, str_name, default):
     if not os.path.isfile(nvi_path):
         return default
     root = ET.parse(nvi_path).getroot()
-    for s in root.findall(".//strings/string"):
+    for s in root.findall(".//strings//string"):
         if s.attrib.get("name") == str_name and "value" in s.attrib:
             return s.attrib["value"]
+    if str_name in root.attrib and root.attrib[str_name].strip():
+        return root.attrib[str_name].strip()
     return default
 
 
@@ -253,6 +255,8 @@ def generate_physx_manifest(unpack_dir, profile):
             out = out.replace("${{AgeiaSoftwareKey}}", "HKLM\\SOFTWARE\\AGEIA Technologies")
             out = out.replace("${{NvidiaSoftwareKey}}", "HKLM\\SOFTWARE\\NVIDIA Corporation")
             out = out.replace("${{NvidiaProgramFilesX86}}\\PhysX", "${InstallLocation}")
+            out = out.replace("${{NvidiaProgramFilesX86}}/PhysX", "${InstallLocation}")
+            out = out.replace("${{NvidiaProgramFilesX86}}", "${InstallLocation}")
             out = out.replace("${{InstallLocation}}", "${InstallLocation}")
             for k, v in vars_map.items():
                 out = out.replace(f"${{{{{k}}}}}", v)
@@ -262,7 +266,7 @@ def generate_physx_manifest(unpack_dir, profile):
 
     copy_files = []
     registries = []
-    path_add = ""
+    path_parts = []
     nvi_upgrade_codes = []
 
     for prop in root.findall(".//properties/string"):
@@ -277,10 +281,14 @@ def generate_physx_manifest(unpack_dir, profile):
             phase_name = st.attrib.get("phase", "")
             if phase_name == "copyFiles":
                 for cf in st.findall("copyFile"):
-                    src = cf.attrib.get("source", "")
+                    src = expand(cf.attrib.get("source", ""))
                     tgt = expand(cf.attrib.get("target", ""))
-                    if tgt.startswith("${InstallLocation}\\"):
-                        tgt = tgt[len("${InstallLocation}\\"):]
+                    if tgt.startswith("${InstallLocation}\\") or tgt.startswith("${InstallLocation}/"):
+                        tgt = tgt[len("${InstallLocation}") + 1:]
+                    elif tgt == "${InstallLocation}":
+                        tgt = os.path.basename(src)
+                    if "${" in tgt:
+                        raise RuntimeError(f"Unresolved PhysX copyFile target placeholder: {tgt}")
                     copy_files.append({"source": src, "target": tgt})
             elif phase_name in ("addRegistries", "addRegistries64"):
                 view = "x64" if phase_name == "addRegistries64" else "x86"
@@ -288,14 +296,17 @@ def generate_physx_manifest(unpack_dir, profile):
                     registries.append({
                         "view": view,
                         "key": expand(reg.attrib.get("keyName", "")),
-                        "value_name": reg.attrib.get("valueName", ""),
+                        "value_name": expand(reg.attrib.get("valueName", "")),
                         "type": reg.attrib.get("type", ""),
                         "value": expand(reg.attrib.get("value", "")),
                         "split": reg.attrib.get("split", "|"),
                     })
             elif phase_name == "AddEnvSettings":
                 for ap in st.findall("addPath"):
-                    path_add = expand(ap.attrib.get("target", ""))
+                    expanded_path = expand(ap.attrib.get("target", "")).strip()
+                    if expanded_path and expanded_path not in path_parts:
+                        path_parts.append(expanded_path)
+    path_add = ";".join(path_parts)
 
     upgrade_codes = nvi_upgrade_codes or list(profile.get("physx_default_upgrade_codes", []))
     manifest = {
@@ -407,14 +418,14 @@ def _dir_size_mb(path):
 def apply_beta_trim(unpack_dir, profile):
     """Remove NVI2, NVIDIA App, Telemetry, and all NVI/Ext installer remnants per build profile."""
     prune_cfg = profile.get("prune", {})
-    keep_top_dirs = set(prune_cfg.get("keep_top_dirs", []))
+    keep_top_dirs = {x.lower() for x in prune_cfg.get("keep_top_dirs", [])}
     keep_top_files = {x.lower() for x in prune_cfg.get("keep_top_files", ["setup.exe"])}
 
     removed = 0
     for entry in os.listdir(unpack_dir):
         full = os.path.join(unpack_dir, entry)
         if os.path.isdir(full):
-            if entry not in keep_top_dirs:
+            if entry.lower() not in keep_top_dirs:
                 shutil.rmtree(full)
                 removed += 1
         else:
@@ -540,11 +551,8 @@ def prepare_beta_showcase_and_meta(unpack_dir, repo_dir, meta, cache_dir, offlin
     meta_out = dict(meta)
     meta_out["estimated_mb"] = _dir_size_mb(unpack_dir)
     if "component_sizes_mb" in meta_out:
-        nvpi_dir = os.path.join(unpack_dir, "NVProfileInspector")
-        if os.path.isdir(nvpi_dir):
-            sizes = dict(meta_out["component_sizes_mb"])
-            sizes["nvpi"] = _dir_exact_mb(nvpi_dir, sizes.get("nvpi", 2))
-            meta_out["component_sizes_mb"] = sizes
+        profile = load_build_profile(repo_dir)
+        meta_out["component_sizes_mb"] = measure_component_sizes_mb(unpack_dir, profile)
     with open(os.path.join(showcase_dir, "package_meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta_out, f, indent=2)
     print(f"[+] Showcase ready ({len(beta_games)} slides, estimated size ~{meta_out['estimated_mb']} MiB).")
@@ -677,7 +685,8 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
             drop = False
             replaced_line = None
             next_idx = idx + 1
-            if strip_wsl and "usermodedrivernamewsl" in low:
+            lhs_pre = s.split("=", 1)[0].strip().strip('"').lower() if "=" in s else ""
+            if strip_wsl and lhs_pre == "usermodedrivernamewsl":
                 drop = True
             elif "=" in s:
                 lhs, rhs = s.split("=", 1)
@@ -736,12 +745,21 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
         if scrubbed_lines > 0:
             inf_utils.write_inf_lines_auto(inf_path, new_lines, inf_enc)
 
+    remove_compressed = {
+        os.path.splitext(r)[0] + os.path.splitext(r)[1][:-1] + "_"
+        for r in remove_basenames
+        if len(os.path.splitext(r)[1]) >= 3
+    }
     reclaimed = 0
     removed_files = 0
     for root, _, files in os.walk(driver_dir):
         for fn in files:
             low = fn.lower()
-            if low in remove_basenames or (strip_wsl and _is_wsl_so_token(low)):
+            if (
+                low in remove_basenames
+                or low in remove_compressed
+                or (strip_wsl and _is_wsl_so_token(low))
+            ):
                 p = os.path.join(root, fn)
                 try:
                     reclaimed += os.path.getsize(p)
@@ -911,13 +929,17 @@ def run_beta_smoke_check(unpack_dir, signtool, profile):
     if res_exe.returncode != 0:
         raise RuntimeError(f"Beta smoke check failed: setup.exe signature invalid!\n{res_exe.stderr}")
 
+    hda_infs, ppc_inf = _discover_component_infs(unpack_dir)
     req_list = [
         os.path.join(unpack_dir, "FrankenDriver", "FrankenDriver.cer"),
-        os.path.join(unpack_dir, "HDAudio", "nvhda.inf"),
         os.path.join(unpack_dir, "PhysX", "physx_manifest.json"),
         os.path.join(unpack_dir, "Showcase", "showcase.json"),
         os.path.join(unpack_dir, "Showcase", "package_meta.json"),
     ]
+    for h_inf in hda_infs:
+        req_list.append(os.path.join(unpack_dir, "HDAudio", h_inf))
+    if os.path.isdir(os.path.join(unpack_dir, "PPC")):
+        req_list.append(os.path.join(unpack_dir, "PPC", ppc_inf))
     nvcpl_dir = os.path.join(unpack_dir, "Display.NVCPL")
     nvcpl_bytes = {}
     for nf in profile.get("nvcpl", {}).get("files", ["nvcplui.exe"]):

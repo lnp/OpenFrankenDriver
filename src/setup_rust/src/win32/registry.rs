@@ -14,8 +14,10 @@ fn split_reg_path(full: &str) -> Result<(HKEY, &str), String> {
         ("HKCR\\", HKEY_CLASSES_ROOT),
         ("HKEY_CLASSES_ROOT\\", HKEY_CLASSES_ROOT),
     ] {
-        if normalized.len() >= prefix.len() && normalized[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            return Ok((root, &normalized[prefix.len()..]));
+        if let Some(head) = normalized.get(..prefix.len()) {
+            if head.eq_ignore_ascii_case(prefix) {
+                return Ok((root, &normalized[prefix.len()..]));
+            }
         }
     }
     Err(format!("Unsupported registry root in '{full}'"))

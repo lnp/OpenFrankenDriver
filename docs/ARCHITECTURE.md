@@ -11,20 +11,20 @@ OpenFrankenDriver v2 — полностью нативный пакет уста
                  |
                  v
      [1] scripts/inject.py (INF)
-         - Автодетекция кодировки (UTF-16LE / latin1) и удаление CopyINF (nvpcf.inf, nvppc.inf)
-         - Динамический маппинг SectionXXX для всех [NVIDIA_Devices.NTamd64.10.0...*] по шаблонам `templates` (`data/devices.json`)
+         - Автодетекция кодировки (UTF-16LE / UTF-8 BOM / latin1) и удаление CopyINF (nvpcf.inf, nvppc.inf)
+         - Динамический поиск `ntamd64`-таблиц через `[Manufacturer]` (с fallback `NVIDIA_Devices.NTamd64*`) и строгий маппинг доноров по `templates` (`data/devices.json`, `fallback_sections` требуют явного `--allow-fallback-sections`)
          - Валидация консистентности devices.json и коллизий со стоковым nv_dispi.inf, вставка внутрь [Strings]
          - Внедрение 70 конфигураций из data/devices.json
          - Инъекция HKR,,RM1457588,%REG_DWORD%,1 (обход Error 43)
                  |
                  v
-     [2] scripts/beta_builder.py + scripts/build.py
-         - NVI Phase Guard (проверка новых фаз официальных .nvi)
+     [2] scripts/audit_guards.py + nvcpl_pkg.py + beta_builder.py + build.py + release.py
+         - NVI Phase Guard (все .nvi в оставляемых каталогах) + Container Plugin Guard
          - Генерация декларативного PhysX/physx_manifest.json
-         - Распаковка автономной Win32 NVCPL из NVCPL\*.appx (регистронезависимо)
-         - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK + чистка Display.Driver (DisplayDriverExt*, NvTelemetry64, _nvtopps, _DisplayDriverRAS, nvprofileupdaterplugin, WSL2 .so) и CopyINF во всех Display.Driver/*.inf
-         - Сборка и RFC3161-подпись nv_disp.cat (CatalogVersion=2, SHA256, try/finally очистка временных файлов)
-         - Pre-pack Smoke Check (SourceDisksFiles, CopyFiles, CopyINF, CatalogFile у всех Display.Driver/*.inf, HDAudio, PPC)
+         - Распаковка Win32 NVCPL из NVCPL\*.appx|*.msix|*.msixbundle|*.appxbundle и проверка PE-импортов
+         - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK + чистка Display.Driver (вкл. `.??_` и WSL2 .so) и CopyINF во всех Display.Driver/*.inf
+         - Сборка и RFC3161-подпись nv_disp.cat (CatalogVersion=2, SHA256, DigiCert/Sectigo/GlobalSign, try/finally)
+         - Pre-pack Smoke Check (SourceDisksFiles, CopyFiles, CopyINF, CatalogFile* у всех Display.Driver/*.inf, HDAudio, PPC и PE-импорты NVCPL)
                  |
                  v
      [3] Компиляция Rust-воркспейса (`src/Cargo.toml`, static CRT)
@@ -40,9 +40,9 @@ OpenFrankenDriver v2 — полностью нативный пакет уста
 NVIDIA меняет внутренние номера секций (`Section005`, `Section011` и т.д.) между версиями драйверов и ветками ОС.
 
 1. В [`data/devices.json`](../data/devices.json) хранится схема `schema_version: 2`: секция `templates` (эталонные донорские ID `donor`, резервные `fallbacks` и `fallback_sections`) и 70 целевых конфигураций мутантов (`devices`).
-2. Скрипт динамически находит все таблицы `[NVIDIA_Devices.NTamd64.10.0...*]` в оригинальном `nv_dispi.inf` (`17134`, `26200` и будущие билды Windows) и сопоставляет доноров из `templates` (`donor` -> `fallbacks` -> `fallback_sections`), исключая дубликаты с уже добавленными в сток ID.
+2. Скрипт находит таблицы через `[Manufacturer]` (выбирая `ntamd64`-модели, с резервным поиском `[NVIDIA_Devices.NTamd64*]`) в оригинальном `nv_dispi.inf` и сопоставляет доноров из `templates` (`donor` -> `fallbacks` -> базовый `VEN+DEV`; переход к статическим `fallback_sections` по умолчанию запрещён и требует `--allow-fallback-sections` / `--ignore-phase-guard`), исключая дубликаты со стоком.
 3. Автоматически перенаправляет записи мутантов на актуальные `SectionXXX` конкретного выпуска, вставляет строки строго внутрь `[Strings]` и добавляет `HKR,,RM1457588,%REG_DWORD%,1` только в задействованные `nv_miscBase_addreg__XX`.
-4. Удаляет висячие ссылки `CopyINF` (`nvpcf.inf`, `nvppc.inf`) и сохраняет исходную кодировку INF (UTF-16LE или `latin1`).
+4. Удаляет висячие ссылки `CopyINF` (`nvpcf.inf`, `nvppc.inf`) и сохраняет исходную кодировку INF (UTF-16LE, UTF-8 BOM или `latin1`).
 
 ---
 
