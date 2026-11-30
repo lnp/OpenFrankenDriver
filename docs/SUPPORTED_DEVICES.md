@@ -76,8 +76,8 @@
 | 65 | `PCI\VEN_10DE&DEV_2C18&SUBSYS_000010DE` | **NVIDIA GeForce RTX 5090m** |
 | 66 | `PCI\VEN_10DE&DEV_2C2C&SUBSYS_0CCC1028` | **NVIDIA GeForce RTX 5080m** |
 | 67 | `PCI\VEN_10DE&DEV_2D00&SUBSYS_00000000` | **NVIDIA GeForce RTX 5060m** |
-
-> Если вашей редкой модели нет в списке, вы можете добавить её Hardware ID в `data/devices.json` и собрать драйвер заново скриптом `scripts/build.py`.
 | 68 | `PCI\VEN_10DE&DEV_24B8&SUBSYS_000010DE` | **NVIDIA RTX A3000 Laptop GPU** |
 | 69 | `PCI\VEN_10DE&DEV_24B8&SUBSYS_00000000` | **NVIDIA RTX A3000 Laptop GPU** |
-| 70 | `PCI\VEN_10DE&DEV_2521&SUBSYS_00000000` | **NVIDIA GeForce RTX 3060m (12GB)** |
+| 70 | `PCI\VEN_10DE&DEV_2521&SUBSYS_00000000` | **NVIDIA GeForce RTX 3060m** |
+
+> Если вашей редкой модели нет в списке, вы можете добавить её Hardware ID в `data/devices.json` и собрать драйвер заново скриптом `scripts/build.py`.

@@ -207,15 +207,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
 
 [[package]]
+name = "ofd_core"
+version = "2.0.0"
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "open_franken_setup"
+version = "2.0.0"
+dependencies = [
+ "ofd_core",
+]
+
+[[package]]
 name = "open_franken_sfx"
 version = "2.0.0"
 dependencies = [
+ "ofd_core",
  "sevenz-turbo",
 ]
 

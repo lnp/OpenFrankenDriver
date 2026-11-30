@@ -1,0 +1,638 @@
+use super::gdi::*;
+use super::paint_header;
+use super::screens::paint_content;
+use super::sidebar::*;
+use super::state::*;
+use super::win_ffi::*;
+use crate::installer::{InstallOptions, InstallReport};
+use crate::{gpu, win32};
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+#[test]
+fn bold_stage_words_fit_60_cols_and_anvil_settles() {
+    for word in [
+        "ЭТАП", "КОМПОНЕНТЫ", "УСТАНОВКА", "ГОТОВО", "ПОДГОТОВКА", "УДАЛЕНИЕ",
+        "STAGE", "COMPONENTS", "INSTALLING", "COMPLETE", "PREPARING", "UNINSTALL",
+    ] {
+        let g = rasterize_bold_word(word);
+        assert!(g.w > 0 && g.w <= MAX_STAGE_WORD_COLS, "{word} width {} exceeds 60", g.w);
+    }
+    assert_eq!(eval_anvil_impact(1.0, 11.0), 0);
+    assert!(eval_anvil_impact(0.30, 11.0) > 8);
+}
+
+#[test]
+#[ignore]
+fn render_three_stage_screenshots() {
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels: i32,
+        bi_y_pels: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+    #[repr(C)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 3],
+    }
+    extern "system" {
+        fn GetDC(hwnd: HWND) -> HDC;
+        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        fn CreateDIBSection(
+            hdc: HDC,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> HBITMAP;
+        fn GdiFlush() -> i32;
+    }
+
+    let out_dir = std::env::var_os("OFD_SCREENSHOT_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("ofd_screenshots"));
+    let _ = std::fs::create_dir_all(&out_dir);
+
+    unsafe {
+        let mut gp_token: usize = 0;
+        let gp_in = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: 0,
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        let _ = GdiplusStartup(&mut gp_token, &gp_in, std::ptr::null_mut());
+
+        let cw = 900i32;
+        let ch = 580i32;
+        let sb_w = 284i32;
+        let scr_dc = GetDC(std::ptr::null_mut());
+        let mem = CreateCompatibleDC(scr_dc);
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: cw,
+                bi_height: -ch, // top-down
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0,
+                bi_size_image: (cw * ch * 4) as u32,
+                bi_x_pels: 0,
+                bi_y_pels: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0; 3],
+        };
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(scr_dc, &bmi, 0, &mut bits_ptr, std::ptr::null_mut(), 0);
+        assert!(!dib.is_null() && !bits_ptr.is_null(), "CreateDIBSection failed: scr_dc={:?}", scr_dc);
+        let old_bmp = SelectObject(mem, dib as HGDIOBJ);
+        SetBkMode(mem, TRANSPARENT);
+        eprintln!("DIB OK: mem={:?}, dib={:?}, bits={:?}", mem, dib, bits_ptr);
+
+        let pkg_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\drivers\OpenFrankenDriver"));
+        let meta = gpu::load_package_meta(&pkg_root);
+        let sys = gpu::detect_system_summary(&meta);
+        let now_ms = win32::tick_count();
+
+        let slide = crate::slides::SlideItem {
+            id: "homm3".to_string(),
+            title: "Heroes of Might and Magic III".to_string(),
+            quote: "Астрологи объявили неделю Золотого Дракона. Прирост Золотых Драконов увеличен на 5.".to_string(),
+            author: String::new(),
+            slide_file: "slide_screen_homm3.png".to_string(),
+            kind: "classic".to_string(),
+            pinned: false,
+        };
+        let showcase_dir = std::env::var_os("OFD_SHOWCASE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| pkg_root.join("Showcase"));
+        let slide_img = load_image_from_disk_no_lock(&showcase_dir.join("slide_homm3.jpg"));
+
+        let mut st = AppState {
+            pkg_root,
+            meta,
+            sys,
+            opts: InstallOptions::default(),
+            slides: vec![slide],
+            slide_imgs: vec![slide_img],
+            slide_idx: 0,
+            slide_visual_pos: 0.0,
+            dots_track_rc: RECT::default(),
+            dots_first_cx: 0.0,
+            dots_step_x: 0.0,
+            dots_dragging: false,
+            dots_hover_idx: None,
+            screen: Screen::Components,
+            dpi: 96,
+            last_work_w: 0,
+            last_work_h: 0,
+            hover: HitId::None,
+            hits: Vec::new(),
+            progress: 0,
+            status_text: String::new(),
+            install_report: None,
+            error_text: None,
+            uninstall_reboot: false,
+            uninstall_succeeded: false,
+            worker: Arc::new(Mutex::new(WorkerProgress {
+                percent: 0,
+                status: String::new(),
+                crt_lines: Vec::new(),
+                install_res: None,
+                uninstall_res: None,
+            })),
+            should_reboot_on_exit: false,
+            started_in_uninstall: false,
+            crt_tab: 0,
+            crt_lines: vec![
+                "[INF] Проверка пакета 621.40 ok".to_string(),
+                "[DEV] PCI\\VEN_10DE обнаружен".to_string(),
+                "[SYS] Запуск nv_dispwi.inf".to_string(),
+                "[DRV] Копирование OpenFranken...".to_string(),
+                "[EXT] Установка PhysX 9.23".to_string(),
+            ],
+            crt_stream: "[INF] Проверка пакета 621.40 ok / [DEV] PCI\\VEN_10DE обнаружен / [SYS] Запуск nv_dispi.inf / [DRV] Копирование OpenFranken... / [EXT] Установка PhysX 9.23".to_string(),
+            crt_stream_epoch: 0,
+            crt_char_phases: Vec::new(),
+            crt_revealed_chars: 0,
+            crt_wrap_cache_key: (usize::MAX, 0, 0, 0),
+            crt_wrap_cache: Vec::new(),
+            crt_blink_on: true,
+            install_start_ms: None,
+            install_end_ms: None,
+            copied_until_ms: 0,
+            anim_start_ms: now_ms.saturating_sub(3_200),
+            morph_start_ms: 0,
+            morph_from_idx: 0,
+            morph_to_idx: 0,
+            stage_fx_variant: 1,
+            cat: CatState::new(now_ms),
+        };
+
+        let save_bmp = |path: PathBuf, ptr: *const u8| {
+            let pixel_bytes = (cw as usize) * (ch as usize) * 4;
+            let file_size = 54 + pixel_bytes;
+            let mut buf = Vec::with_capacity(file_size);
+            buf.extend_from_slice(b"BM");
+            buf.extend_from_slice(&(file_size as u32).to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&54u32.to_le_bytes());
+            buf.extend_from_slice(&40u32.to_le_bytes());
+            buf.extend_from_slice(&cw.to_le_bytes());
+            buf.extend_from_slice(&(-ch).to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&32u16.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            let slice = std::slice::from_raw_parts(ptr, pixel_bytes);
+            buf.extend_from_slice(slice);
+            std::fs::write(path, buf).expect("write bmp");
+        };
+
+        let render_frame = |st: &mut AppState, fname: &str| {
+            let cr = RECT { left: 0, top: 0, right: cw, bottom: ch };
+            st.hits.clear();
+            eprintln!("[{fname}] header");
+            fill_rect(mem, cr, COL_BG);
+            paint_header(mem, st, sb_w, cw);
+            eprintln!("[{fname}] sidebar");
+            paint_sidebar(mem, st, sb_w, ch);
+            eprintln!("[{fname}] content");
+            paint_content(mem, st, sb_w, cw, ch);
+            draw_square_border(mem, cr, COL_OUTER_BORDER);
+            GdiFlush();
+            save_bmp(out_dir.join(fname), bits_ptr as *const u8);
+            eprintln!("[{fname}] saved");
+        };
+
+        // Seed matrix rain columns & PC sleep anchor for Stage 1
+        let floor_y = (ch - 10) as f64;
+        let right_edge = (sb_w - 22) as f64;
+        let pc_tw_x = right_edge - 28.0 - 10.0 - 2.0;
+        let pc_tw_y = floor_y - 58.0;
+        st.cat.rain_init = true;
+        for gx in 0..40 {
+            st.cat.rain_y[gx] = 60.0 + ((gx as f64 * 53.0) % (ch as f64 - 80.0));
+        }
+        st.cat.x = pc_tw_x + 14.0 + 4.5;
+        st.cat.y = pc_tw_y + 2.7;
+        st.cat.on_pc = true;
+        st.cat.behavior = CatBehavior::SleepPc;
+        render_frame(&mut st, "stage1_components.bmp");
+
+        // Stage 2: Installing (64%, HOMM3 slide, live MM:SS log tab, cat playing with caught 5-cube ribbon!)
+        st.screen = Screen::Installing;
+        st.morph_from_idx = 1;
+        st.morph_to_idx = 1;
+        st.progress = 64;
+        st.crt_stream.clear();
+        st.crt_char_phases.clear();
+        st.push_crt_tokens(&["CERT[Root]=0x0".to_string(), "APPX NVCPL: none".to_string()], 0);
+        st.push_crt_tokens(&["MATCH.INF=>nv_dispi.inf".to_string(), "PNP.MOUNT:+oem3.inf[0x0]".to_string()], 1);
+        st.push_crt_tokens(&["HDA.PNP:nvhda.inf".to_string()], 2);
+        st.crt_revealed_chars = st.crt_stream.chars().count().saturating_sub(2);
+        st.status_text = "Установка видеодрайвера NVIDIA (pnputil /add-driver)...".to_string();
+        st.crt_tab = 1;
+        st.install_start_ms = Some(now_ms.saturating_sub(28_000));
+        st.cat.on_pc = false;
+        st.cat.x = 76.0;
+        st.cat.y = floor_y;
+        st.cat.dir = 1.0;
+        st.cat.behavior = CatBehavior::PlayCaught;
+        st.cat.belly_t = 2.0;
+        st.cat.caught = Some(CaughtRibbon {
+            glyph_idx: 4,
+            is_red: false,
+            mode: CatchPlayMode::PawJuggle,
+            vx: 22.0,
+            vy: -95.0,
+            nodes_x: [94.0, 96.0, 99.0, 103.0, 107.0, 111.0],
+            nodes_y: [floor_y - 38.0, floor_y - 31.0, floor_y - 24.0, floor_y - 17.0, floor_y - 10.0, floor_y - 4.0],
+        });
+        render_frame(&mut st, "stage2_installing.bmp");
+
+        // Stage 3: Done (completed screen + cat standing on hind legs hitting log + glowing hearts)
+        st.screen = Screen::Done;
+        st.morph_from_idx = 2;
+        st.morph_to_idx = 2;
+        st.install_end_ms = Some(now_ms.saturating_sub(2_000));
+        st.install_report = Some(InstallReport {
+            reboot_required: true,
+            installed_components: vec![
+                "Видеодрайвер NVIDIA 621.40".to_string(),
+                "Классическая Панель управления NVIDIA (Win32)".to_string(),
+                "NVIDIA PhysX System Software".to_string(),
+                "Visual C++ Redistributable (x64 + x86)".to_string(),
+            ],
+            warnings: vec![],
+            log_path: PathBuf::from(r"C:\ProgramData\OpenFrankenDriver\setup.log"),
+        });
+        st.cat.caught = None;
+        st.cat.behavior = CatBehavior::BellyBliss;
+        st.cat.belly_roll = 1.0;
+        st.cat.belly_t = 2.5;
+        st.cat.x = 76.0;
+        st.cat.y = floor_y;
+        st.cat.hearts = vec![
+            HeartParticle { x: 66.0, y: floor_y - 32.0, vx: -8.0, vy: -22.0, size: 11.0, life: 0.9, tint_idx: 0 },
+            HeartParticle { x: 82.0, y: floor_y - 44.0, vx: 6.0, vy: -26.0, size: 12.0, life: 0.8, tint_idx: 2 },
+            HeartParticle { x: 74.0, y: floor_y - 24.0, vx: 2.0, vy: -19.0, size: 10.0, life: 0.9, tint_idx: 1 },
+        ];
+        render_frame(&mut st, "stage3_done.bmp");
+
+        drop(st);
+        SelectObject(mem, old_bmp);
+        DeleteObject(dib as HGDIOBJ);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), scr_dc);
+        if gp_token != 0 {
+            GdiplusShutdown(gp_token);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn render_all_showcase_covers() {
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels: i32,
+        bi_y_pels: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+    #[repr(C)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 3],
+    }
+    extern "system" {
+        fn GetDC(hwnd: HWND) -> HDC;
+        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        fn CreateDIBSection(
+            hdc: HDC,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> HBITMAP;
+        fn GdiFlush() -> i32;
+    }
+
+    let pkg_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\drivers\OpenFrankenDriver"));
+    let showcase_dir = std::env::var_os("OFD_SHOWCASE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| pkg_root.join("Showcase"));
+    let out_dir = std::env::var_os("OFD_SCREENSHOT_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("ofd_screenshots").join("all_covers_bmp"));
+    std::fs::create_dir_all(&out_dir).expect("mkdir out_dir");
+
+    let json_path = if showcase_dir.join("showcase.json").is_file() {
+        showcase_dir.join("showcase.json")
+    } else {
+        pkg_root.join("data").join("games_showcase.json")
+    };
+    let json_txt = std::fs::read_to_string(&json_path).expect("read showcase json");
+    let slides = crate::slides::parse_slides(&json_txt).expect("parse_slides");
+    assert!(!slides.is_empty(), "expected non-empty slides");
+
+    let cw = 900i32;
+    let ch = 580i32;
+    
+    unsafe {
+        let mut gp_token: usize = 0;
+        let gp_in = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: 0,
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        let _ = GdiplusStartup(&mut gp_token, &gp_in, std::ptr::null_mut());
+
+        let slide_imgs: Vec<Option<LoadedImage>> = slides
+            .iter()
+            .map(|s| load_image_from_disk_no_lock(&showcase_dir.join(&s.slide_file)))
+            .collect();
+
+        let scr_dc = GetDC(std::ptr::null_mut());
+        let mem = CreateCompatibleDC(scr_dc);
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: cw,
+                bi_height: -ch,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0,
+                bi_size_image: (cw * ch * 4) as u32,
+                bi_x_pels: 0,
+                bi_y_pels: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0; 3],
+        };
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(scr_dc, &bmi, 0, &mut bits_ptr, std::ptr::null_mut(), 0);
+        assert!(!dib.is_null() && !bits_ptr.is_null());
+        let old_bmp = SelectObject(mem, dib as HGDIOBJ);
+        SetBkMode(mem, TRANSPARENT);
+
+        let meta = gpu::load_package_meta(&pkg_root);
+        let sys = gpu::detect_system_summary(&meta);
+        let now_ms = win32::tick_count();
+
+        let mut st = AppState {
+            pkg_root,
+            meta,
+            sys,
+            opts: InstallOptions::default(),
+            slides,
+            slide_imgs,
+            slide_idx: 0,
+            slide_visual_pos: 0.0,
+            dots_track_rc: RECT::default(),
+            dots_first_cx: 0.0,
+            dots_step_x: 0.0,
+            dots_dragging: false,
+            dots_hover_idx: None,
+            screen: Screen::Installing,
+            dpi: 96,
+            last_work_w: 0,
+            last_work_h: 0,
+            hover: HitId::None,
+            hits: Vec::new(),
+            progress: 64,
+            status_text: "Установка видеодрайвера NVIDIA (pnputil /add-driver)...".to_string(),
+            install_report: None,
+            error_text: None,
+            uninstall_reboot: false,
+            uninstall_succeeded: false,
+            worker: Arc::new(Mutex::new(WorkerProgress {
+                percent: 64,
+                status: String::new(),
+                crt_lines: Vec::new(),
+                install_res: None,
+                uninstall_res: None,
+            })),
+            should_reboot_on_exit: false,
+            started_in_uninstall: false,
+            crt_tab: 1,
+            crt_lines: Vec::new(),
+            crt_stream: String::new(),
+            crt_stream_epoch: 0,
+            crt_char_phases: Vec::new(),
+            crt_revealed_chars: 0,
+            crt_wrap_cache_key: (usize::MAX, 0, 0, 0),
+            crt_wrap_cache: Vec::new(),
+            crt_blink_on: true,
+            install_start_ms: Some(now_ms.saturating_sub(28_000)),
+            install_end_ms: None,
+            copied_until_ms: 0,
+            anim_start_ms: now_ms.saturating_sub(3_200),
+            morph_start_ms: 0,
+            morph_from_idx: 1,
+            morph_to_idx: 1,
+            stage_fx_variant: 1,
+            cat: CatState::new(now_ms),
+        };
+        st.push_crt_tokens(&["CERT[Root]=0x0".to_string(), "APPX NVCPL: none".to_string()], 0);
+        st.push_crt_tokens(&["MATCH.INF=>nv_dispi.inf".to_string(), "PNP.MOUNT:+oem3.inf[0x0]".to_string()], 1);
+        st.push_crt_tokens(&["HDA.PNP:nvhda.inf".to_string()], 2);
+        st.crt_revealed_chars = st.crt_stream.chars().count().saturating_sub(2);
+
+        let floor_y = (ch - 10) as f64;
+        st.cat.rain_init = true;
+        for gx in 0..40 {
+            st.cat.rain_y[gx] = 60.0 + ((gx as f64 * 53.0) % (ch as f64 - 80.0));
+        }
+        st.cat.x = 76.0;
+        st.cat.y = floor_y;
+        st.cat.dir = 1.0;
+        st.cat.behavior = CatBehavior::PlayCaught;
+        st.cat.belly_t = 2.0;
+        st.cat.caught = Some(CaughtRibbon {
+            glyph_idx: 4,
+            is_red: false,
+            mode: CatchPlayMode::PawJuggle,
+            vx: 22.0,
+            vy: -95.0,
+            nodes_x: [94.0, 96.0, 99.0, 103.0, 107.0, 111.0],
+            nodes_y: [floor_y - 38.0, floor_y - 31.0, floor_y - 24.0, floor_y - 17.0, floor_y - 10.0, floor_y - 4.0],
+        });
+
+        let n = st.slides.len();
+        for idx in 0..n {
+            st.slide_idx = idx;
+            st.slide_visual_pos = idx as f32;
+            let id = st.slides[idx].id.clone();
+            let cr = RECT { left: 0, top: 0, right: cw, bottom: ch };
+            st.hits.clear();
+            fill_rect(mem, cr, COL_BG);
+            let sb_w = st.s(284);
+            paint_header(mem, &mut st, sb_w, cw);
+            paint_sidebar(mem, &mut st, sb_w, ch);
+            paint_content(mem, &mut st, sb_w, cw, ch);
+            draw_square_border(mem, cr, COL_OUTER_BORDER);
+            GdiFlush();
+
+            let pixel_bytes = (cw as usize) * (ch as usize) * 4;
+            let file_size = 54 + pixel_bytes;
+            let mut buf = Vec::with_capacity(file_size);
+            buf.extend_from_slice(b"BM");
+            buf.extend_from_slice(&(file_size as u32).to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&54u32.to_le_bytes());
+            buf.extend_from_slice(&40u32.to_le_bytes());
+            buf.extend_from_slice(&cw.to_le_bytes());
+            buf.extend_from_slice(&(-ch).to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&32u16.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(std::slice::from_raw_parts(bits_ptr as *const u8, pixel_bytes));
+            let fname = format!("cover_{:02}_{}.bmp", idx + 1, id);
+            std::fs::write(out_dir.join(fname), buf).expect("write cover bmp");
+        }
+
+        drop(st);
+        SelectObject(mem, old_bmp);
+        DeleteObject(dib as HGDIOBJ);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), scr_dc);
+        if gp_token != 0 {
+            GdiplusShutdown(gp_token);
+        }
+    }
+}
+
+#[test]
+fn dot_scrubbing_snaps_nearest_and_clamps() {
+    let now_ms = 1000u64;
+    let slides = (0..17)
+        .map(|i| crate::slides::SlideItem {
+            id: format!("s{i}"),
+            title: format!("T{i}"),
+            quote: "q".to_string(),
+            author: String::new(),
+            slide_file: "x.jpg".to_string(),
+            kind: "classic".to_string(),
+            pinned: false,
+        })
+        .collect();
+    let st = AppState {
+        pkg_root: PathBuf::from("."),
+        meta: gpu::PackageMeta::default(),
+        sys: gpu::detect_system_summary(&gpu::PackageMeta::default()),
+        opts: InstallOptions::default(),
+        slides,
+        slide_imgs: Vec::new(),
+        slide_idx: 0,
+        slide_visual_pos: 0.0,
+        dots_track_rc: RECT::default(),
+        dots_first_cx: 500.0,
+        dots_step_x: 12.0,
+        dots_dragging: false,
+        dots_hover_idx: None,
+        screen: Screen::Installing,
+        dpi: 96,
+        last_work_w: 0,
+        last_work_h: 0,
+        hover: HitId::None,
+        hits: Vec::new(),
+        progress: 0,
+        status_text: String::new(),
+        install_report: None,
+        error_text: None,
+        uninstall_reboot: false,
+        uninstall_succeeded: false,
+        worker: Arc::new(Mutex::new(WorkerProgress {
+            percent: 0,
+            status: String::new(),
+            crt_lines: Vec::new(),
+            install_res: None,
+            uninstall_res: None,
+        })),
+        should_reboot_on_exit: false,
+        started_in_uninstall: false,
+        crt_tab: 0,
+        crt_lines: Vec::new(),
+        crt_stream: String::new(),
+        crt_stream_epoch: 0,
+        crt_char_phases: Vec::new(),
+        crt_revealed_chars: 0,
+        crt_wrap_cache_key: (usize::MAX, 0, 0, 0),
+        crt_wrap_cache: Vec::new(),
+        crt_blink_on: true,
+        install_start_ms: None,
+        install_end_ms: None,
+        copied_until_ms: 0,
+        anim_start_ms: now_ms,
+        morph_start_ms: 0,
+        morph_from_idx: 0,
+        morph_to_idx: 0,
+        stage_fx_variant: 1,
+        cat: CatState::new(now_ms),
+    };
+    assert_eq!(st.dot_index_for_x(400), 0);
+    assert_eq!(st.dot_index_for_x(505), 0); // +5px from dot 0 -> snaps to dot 0
+    assert_eq!(st.dot_index_for_x(507), 1); // +7px from dot 0 (closer to 512) -> snaps to dot 1
+    assert_eq!(st.dot_index_for_x(518), 2); // halfway/past 512..524 -> snaps to dot 2
+    assert_eq!(st.dot_index_for_x(999), 16);
+    assert!((st.dot_continuous_pos_for_x(506) - 0.5).abs() < 0.01);
+    assert!((st.dot_continuous_pos_for_x(300) - 0.0).abs() < 0.01);
+    assert!((st.dot_continuous_pos_for_x(999) - 16.0).abs() < 0.01);
+}
+
+#[test]
+fn desk_geometry_and_hit_test_scale_consistently_across_dpi() {
+    for dpi in [96, 120, 144, 192] {
+        let s = |px: i32| (px * dpi + 48) / 96;
+        let dg = DeskGeometry::for_sidebar(s(284), s(580), dpi, s(22), s(10));
+        assert!(dg.sleep_x > dg.mon_x && dg.sleep_x < dg.right_edge);
+        assert!(dg.sleep_y < dg.floor_y && dg.tw_y < dg.sleep_y);
+    }
+    let hits = [
+        HitRect { id: HitId::BtnCopyLog, rect: RECT { left: 10, top: 20, right: 110, bottom: 50 } },
+    ];
+    assert_eq!(super::hit_test(&hits, 50, 35), HitId::BtnCopyLog);
+    assert_eq!(super::hit_test(&hits, 5, 35), HitId::None);
+}

@@ -3,11 +3,15 @@
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
 use std::ffi::c_void;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+
+pub use ofd_core::logging::{
+    acquire_single_instance_mutex, get_live_log_text, log_file_path, log_line,
+    program_data_dir, reset_session_log,
+};
+pub use ofd_core::win_types::{from_wide, to_wide};
 
 pub type HKEY = *mut c_void;
 pub type HWND = *mut c_void;
@@ -19,9 +23,13 @@ pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
 pub const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002usize as HKEY;
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 const ERROR_SUCCESS: i32 = 0;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const ERROR_MORE_DATA: i32 = 234;
 const ERROR_NO_MORE_ITEMS: i32 = 259;
+const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x0000_0004;
 
 const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_SET_VALUE: u32 = 0x0002;
@@ -261,7 +269,7 @@ extern "system" {
     fn ExitWindowsEx(uFlags: u32, dwReason: u32) -> i32;
     fn GetLastError() -> u32;
     fn GetTickCount64() -> u64;
-    fn CreateMutexW(lpMutexAttributes: *const c_void, bInitialOwner: i32, lpName: *const u16) -> HANDLE;
+    fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> i32;
     fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
 
     fn CreateFileW(
@@ -277,6 +285,7 @@ extern "system" {
         lpProcessInformation: *mut PROCESS_INFORMATION,
     ) -> i32;
     fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
+    fn ResumeThread(hThread: HANDLE) -> u32;
     fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut u32) -> i32;
     fn MultiByteToWideChar(
         CodePage: u32, dwFlags: u32, lpMultiByteStr: *const u8, cbMultiByte: i32,
@@ -330,25 +339,7 @@ struct PROCESS_INFORMATION {
     dw_thread_id: u32,
 }
 
-static LOG_LOCK: Mutex<()> = Mutex::new(());
-static LIVE_LOG: Mutex<String> = Mutex::new(String::new());
 static CMD_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Acquire a named single-instance mutex; returns Ok(handle) or Err(()) if already running.
-pub fn acquire_single_instance_mutex(name: &str) -> Result<HANDLE, ()> {
-    let w = to_wide(name);
-    unsafe {
-        let h = CreateMutexW(std::ptr::null(), 0, w.as_ptr());
-        if h.is_null() {
-            return Err(());
-        }
-        if GetLastError() == 183 /* ERROR_ALREADY_EXISTS */ {
-            CloseHandle(h);
-            return Err(());
-        }
-        Ok(h)
-    }
-}
 
 pub fn show_error_box(title: &str, msg: &str) {
     unsafe {
@@ -359,45 +350,6 @@ pub fn show_error_box(title: &str, msg: &str) {
             0x0000_0010, /* MB_OK | MB_ICONERROR */
         );
     }
-}
-
-pub fn program_data_dir() -> PathBuf {
-    sh_folder_path(CSIDL_COMMON_APPDATA)
-        .or_else(|| std::env::var_os("ProgramData").map(PathBuf::from))
-        .unwrap_or_else(|| {
-            let sys_drv = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-            PathBuf::from(format!(r"{sys_drv}\ProgramData"))
-        })
-}
-
-pub fn log_file_path() -> PathBuf {
-    let dir = program_data_dir().join("OpenFrankenDriver");
-    if fs::create_dir_all(&dir).is_ok() {
-        dir.join("setup.log")
-    } else {
-        std::env::temp_dir().join("OpenFrankenDriver_setup.log")
-    }
-}
-
-/// Clear the in-memory live log buffer for the current session and write header lines.
-pub fn reset_session_log(header_lines: &[String]) {
-    {
-        let mut live = LIVE_LOG.lock().unwrap_or_else(|e| e.into_inner());
-        live.clear();
-    }
-    for line in header_lines {
-        log_line(line);
-    }
-}
-
-/// Return full live diagnostic log accumulated in the current session right up to this instant.
-pub fn get_live_log_text() -> String {
-    let live = LIVE_LOG.lock().unwrap_or_else(|e| e.into_inner());
-    if !live.is_empty() {
-        return live.clone();
-    }
-    drop(live);
-    fs::read_to_string(log_file_path()).unwrap_or_default()
 }
 
 /// Copy UTF-8 string to Windows Clipboard as CF_UNICODETEXT (CRLF normalized).
@@ -439,40 +391,12 @@ pub fn set_clipboard_unicode(hwnd: HWND, text: &str) -> bool {
     true
 }
 
-pub fn log_line(msg: &str) {
-    let _g = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let formatted = format!("[{secs}] {msg}");
-    {
-        let mut live = LIVE_LOG.lock().unwrap_or_else(|e| e.into_inner());
-        live.push_str(&formatted);
-        live.push_str("\r\n");
-    }
-    let path = log_file_path();
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{formatted}");
-        let _ = f.flush();
-    }
-}
-
 pub fn tick_count() -> u64 {
     unsafe { GetTickCount64() }
 }
 
 pub fn is_safe_mode() -> bool {
     unsafe { GetSystemMetrics(67 /* SM_CLEANBOOT */) != 0 }
-}
-
-pub fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-pub fn from_wide(buf: &[u16]) -> String {
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..end])
 }
 
 pub fn system_directory() -> PathBuf {
@@ -560,6 +484,13 @@ fn quote_win_arg(arg: &str) -> String {
 fn decode_console_bytes(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s).trim_matches('\0').to_string();
     }
     if bytes.len() >= 2 && bytes.len() % 2 == 0 && bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count() > bytes.len() / 4 {
         let u16s: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
@@ -658,6 +589,11 @@ where
         si.h_std_error = h_out;
     }
 
+    let creation_flags = if timeout_ms > 0 {
+        CREATE_NO_WINDOW | CREATE_SUSPENDED
+    } else {
+        CREATE_NO_WINDOW
+    };
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe {
         CreateProcessW(
@@ -666,7 +602,7 @@ where
             std::ptr::null(),
             std::ptr::null(),
             if h_out != invalid { 1 } else { 0 },
-            CREATE_NO_WINDOW,
+            creation_flags,
             std::ptr::null(),
             std::ptr::null(),
             &si,
@@ -686,7 +622,7 @@ where
         return Err(format!("{} {}", crate::i18n::tr("Не удалось запустить", "Failed to launch"), exe.display()));
     }
 
-    // Bind bounded commands to a Job Object so any child process tree is killed cleanly on timeout.
+    // Bind bounded commands to a Job Object while suspended so even fast-spawning child trees are captured.
     let h_job: HANDLE = if timeout_ms > 0 {
         #[repr(C)]
         struct JobBasicLimit {
@@ -729,6 +665,7 @@ where
                 );
                 let _ = AssignProcessToJobObject(job, pi.h_process);
             }
+            ResumeThread(pi.h_thread);
             job
         }
     } else {
@@ -830,32 +767,90 @@ pub fn reg_key_exists(path: &str, view: RegView) -> bool {
     }
 }
 
-pub fn reg_read_string(path: &str, value_name: &str, view: RegView) -> Option<String> {
-    let (root, sub) = split_reg_path(path).ok()?;
+/// Safely read a `REG_SZ` or `REG_EXPAND_SZ` registry value, distinguishing missing (`Ok(None)`)
+/// from transient/API errors (`Err(win32_code)`), retrying on `ERROR_MORE_DATA`.
+pub fn reg_read_string_checked(path: &str, value_name: &str, view: RegView) -> Result<Option<String>, i32> {
+    let (root, sub) = split_reg_path(path).map_err(|_| -1)?;
+    let w_sub = to_wide(sub);
+    let w_val = to_wide(value_name);
+    let mut h: HKEY = std::ptr::null_mut();
+    let open_rc = unsafe { RegOpenKeyExW(root, w_sub.as_ptr(), 0, KEY_READ | view.sam(), &mut h) };
+    if open_rc == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if open_rc != ERROR_SUCCESS {
+        return Err(open_rc);
+    }
+
+    let res = (|| {
+        for _ in 0..4 {
+            let mut typ: u32 = 0;
+            let mut cb: u32 = 0;
+            let rc = unsafe {
+                RegQueryValueExW(h, w_val.as_ptr(), std::ptr::null_mut(), &mut typ, std::ptr::null_mut(), &mut cb)
+            };
+            if rc == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if rc != ERROR_SUCCESS {
+                return Err(rc);
+            }
+            if typ != REG_SZ && typ != REG_EXPAND_SZ {
+                return Err(-2);
+            }
+            if cb == 0 {
+                return Ok(Some(String::new()));
+            }
+            let mut buf = vec![0u8; cb as usize + 2];
+            let rc2 = unsafe {
+                RegQueryValueExW(h, w_val.as_ptr(), std::ptr::null_mut(), &mut typ, buf.as_mut_ptr(), &mut cb)
+            };
+            if rc2 == ERROR_MORE_DATA {
+                continue;
+            }
+            if rc2 == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if rc2 != ERROR_SUCCESS {
+                return Err(rc2);
+            }
+            if typ != REG_SZ && typ != REG_EXPAND_SZ {
+                return Err(-2);
+            }
+            let u16_slice: Vec<u16> = buf[..cb as usize]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return Ok(Some(from_wide(&u16_slice)));
+        }
+        Err(ERROR_MORE_DATA)
+    })();
+
+    unsafe { RegCloseKey(h) };
+    res
+}
+
+pub fn reg_value_exists(path: &str, value_name: &str, view: RegView) -> bool {
+    let Ok((root, sub)) = split_reg_path(path) else {
+        return false;
+    };
     let w_sub = to_wide(sub);
     let w_val = to_wide(value_name);
     let mut h: HKEY = std::ptr::null_mut();
     if unsafe { RegOpenKeyExW(root, w_sub.as_ptr(), 0, KEY_READ | view.sam(), &mut h) } != ERROR_SUCCESS {
-        return None;
+        return false;
     }
     let mut typ: u32 = 0;
     let mut cb: u32 = 0;
-    let rc = unsafe { RegQueryValueExW(h, w_val.as_ptr(), std::ptr::null_mut(), &mut typ, std::ptr::null_mut(), &mut cb) };
-    if rc != ERROR_SUCCESS || cb == 0 {
-        unsafe { RegCloseKey(h) };
-        return None;
-    }
-    let mut buf = vec![0u8; cb as usize + 2];
-    let rc2 = unsafe { RegQueryValueExW(h, w_val.as_ptr(), std::ptr::null_mut(), &mut typ, buf.as_mut_ptr(), &mut cb) };
+    let rc = unsafe {
+        RegQueryValueExW(h, w_val.as_ptr(), std::ptr::null_mut(), &mut typ, std::ptr::null_mut(), &mut cb)
+    };
     unsafe { RegCloseKey(h) };
-    if rc2 != ERROR_SUCCESS {
-        return None;
-    }
-    let u16_slice: Vec<u16> = buf[..cb as usize]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    Some(from_wide(&u16_slice))
+    rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA
+}
+
+pub fn reg_read_string(path: &str, value_name: &str, view: RegView) -> Option<String> {
+    reg_read_string_checked(path, value_name, view).ok().flatten()
 }
 
 pub fn reg_read_dword(path: &str, value_name: &str, view: RegView) -> Option<u32> {
@@ -1221,38 +1216,60 @@ pub fn enum_pci_nvidia_devices(present_only: bool) -> Vec<EnumDevice> {
     out
 }
 
-unsafe fn read_dev_prop_str(devs: HANDLE, did: &SP_DEVINFO_DATA, prop: u32) -> Option<String> {
-    let mut buf = [0u16; 512];
-    let mut reg_typ = 0u32;
-    let mut req = 0u32;
-    if SetupDiGetDeviceRegistryPropertyW(
-        devs, did, prop, &mut reg_typ,
-        buf.as_mut_ptr() as *mut u8, (buf.len() * 2) as u32, &mut req,
-    ) != 0 {
-        Some(from_wide(&buf))
-    } else {
-        None
+unsafe fn query_dev_prop_bytes(devs: HANDLE, did: &SP_DEVINFO_DATA, prop: u32) -> Option<Vec<u8>> {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut cap = 1024usize;
+    for _ in 0..2 {
+        let mut buf = vec![0u8; cap];
+        let mut reg_typ = 0u32;
+        let mut req = 0u32;
+        if SetupDiGetDeviceRegistryPropertyW(
+            devs,
+            did,
+            prop,
+            &mut reg_typ,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut req,
+        ) != 0
+        {
+            let used = (req as usize).min(buf.len());
+            buf.truncate(used);
+            return Some(buf);
+        }
+        if GetLastError() == ERROR_INSUFFICIENT_BUFFER && (req as usize) > buf.len() {
+            cap = (req as usize) + 4;
+            continue;
+        }
+        return None;
     }
+    None
+}
+
+unsafe fn read_dev_prop_str(devs: HANDLE, did: &SP_DEVINFO_DATA, prop: u32) -> Option<String> {
+    let bytes = query_dev_prop_bytes(devs, did, prop)?;
+    let wides: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Some(from_wide(&wides))
 }
 
 unsafe fn read_dev_prop_multi_sz(devs: HANDLE, did: &SP_DEVINFO_DATA, prop: u32) -> Vec<String> {
-    let mut buf = [0u16; 2048];
-    let mut reg_typ = 0u32;
-    let mut req = 0u32;
-    if SetupDiGetDeviceRegistryPropertyW(
-        devs, did, prop, &mut reg_typ,
-        buf.as_mut_ptr() as *mut u8, (buf.len() * 2) as u32, &mut req,
-    ) == 0 {
+    let Some(bytes) = query_dev_prop_bytes(devs, did, prop) else {
         return Vec::new();
-    }
+    };
+    let buf: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
     let mut res = Vec::new();
     let mut start = 0usize;
-    let max_u16 = (req as usize / 2).min(buf.len());
-    while start < max_u16 {
+    while start < buf.len() {
         if buf[start] == 0 {
             break;
         }
-        let end = buf[start..max_u16].iter().position(|&c| c == 0).map(|p| start + p).unwrap_or(max_u16);
+        let end = buf[start..].iter().position(|&c| c == 0).map(|p| start + p).unwrap_or(buf.len());
         res.push(String::from_utf16_lossy(&buf[start..end]));
         start = end + 1;
     }
@@ -1420,7 +1437,8 @@ pub fn resolve_driver_store_location(inf_path_or_oem: &str) -> Option<PathBuf> {
 pub fn uninstall_msi_by_upgrade_codes(upgrade_codes: &[&str]) {
     unsafe {
         let mut prev_hwnd: HWND = std::ptr::null_mut();
-        MsiSetInternalUI(2 /* INSTALLUILEVEL_NONE */, &mut prev_hwnd);
+        let prev_ui = MsiSetInternalUI(2 /* INSTALLUILEVEL_NONE */, &mut prev_hwnd);
+        let mut targets: Vec<(String, String, [u16; 64])> = Vec::new();
         for code in upgrade_codes {
             let w_code = to_wide(code);
             let mut idx = 0u32;
@@ -1431,10 +1449,19 @@ pub fn uninstall_msi_by_upgrade_codes(upgrade_codes: &[&str]) {
                     break;
                 }
                 let prod = from_wide(&prod_buf);
-                log_line(&format!("Uninstalling old MSI product {prod} (UpgradeCode {code})"));
-                let _ = MsiConfigureProductExW(prod_buf.as_ptr(), 0, 2 /* INSTALLSTATE_ABSENT */, std::ptr::null());
+                targets.push(((*code).to_string(), prod, prod_buf));
                 idx += 1;
             }
+        }
+        for (code, prod, prod_buf) in targets {
+            log_line(&format!("Uninstalling old MSI product {prod} (UpgradeCode {code})"));
+            let rc = MsiConfigureProductExW(prod_buf.as_ptr(), 0, 2 /* INSTALLSTATE_ABSENT */, std::ptr::null());
+            if rc != 0 {
+                log_line(&format!("MsiConfigureProductExW({prod}) returned {rc}"));
+            }
+        }
+        if prev_ui != 0 {
+            let _ = MsiSetInternalUI(prev_ui, &mut prev_hwnd);
         }
     }
 }
@@ -1457,6 +1484,39 @@ pub fn read_windows_diag_info() -> (String, String, Option<u32>) {
     (format!("{build}.{ubr}"), disp, sb)
 }
 
+/// Returns `true` if at least one present PCI VEN_10DE Display GPU has an active NVIDIA driver
+/// (device Class == "Display", has a bound `driver_key`, not Problem 28/52, and not Microsoft Basic Display Adapter).
+pub fn has_active_nvidia_display_driver() -> bool {
+    for dev in enum_pci_nvidia_devices(true) {
+        if !dev.is_display_gpu {
+            continue;
+        }
+        if !dev.class_name.trim().eq_ignore_ascii_case("Display") || dev.driver_key.trim().is_empty() {
+            continue;
+        }
+        let mut st = 0u32;
+        let mut prob = 0u32;
+        let cr = unsafe { CM_Get_DevNode_Status(&mut st, &mut prob, dev.dev_inst, 0) };
+        if cr != 0 || prob == 28 || prob == 52 {
+            continue;
+        }
+        let drv_reg = format!(r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{}", dev.driver_key);
+        let inf_path = reg_read_string(&drv_reg, "InfPath", RegView::Native64)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let prov = reg_read_string(&drv_reg, "ProviderName", RegView::Native64)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if inf_path.contains("display.inf") || prov.contains("microsoft") {
+            continue;
+        }
+        if inf_path.starts_with("oem") || prov.contains("nvidia") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Query CM_Get_DevNode_Status for present PCI Display VEN_10DE GPUs (excluding Audio/USB-C functions).
 pub fn check_nvidia_gpu_devnode_status() -> Vec<(String, u32, u32)> {
     let mut res = Vec::new();
@@ -1466,8 +1526,12 @@ pub fn check_nvidia_gpu_devnode_status() -> Vec<(String, u32, u32)> {
         }
         let mut st = 0u32;
         let mut prob = 0u32;
-        let _ = unsafe { CM_Get_DevNode_Status(&mut st, &mut prob, dev.dev_inst, 0) };
-        res.push((dev.instance_id, st, prob));
+        let cr = unsafe { CM_Get_DevNode_Status(&mut st, &mut prob, dev.dev_inst, 0) };
+        if cr == 0 /* CR_SUCCESS */ {
+            res.push((dev.instance_id, st, prob));
+        } else {
+            log_line(&format!("CM_Get_DevNode_Status({}) failed with CR=0x{cr:08X}", dev.instance_id));
+        }
     }
     res
 }
@@ -1528,26 +1592,92 @@ pub fn schedule_dir_self_cleanup(dir: &Path, remove_empty_parent: bool) {
     }
 
     let cmd = sys32.join("cmd.exe");
-    let target = dir.to_string_lossy();
-    let parent_cmd = if remove_empty_parent {
-        dir.parent()
-            .map(|p| format!(" & rmdir \"{}\" 2>nul", p.to_string_lossy()))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let raw = format!(
-        "/d /s /c \"ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{target}\" 2>nul{parent_cmd}\""
-    );
-    let _ = std::process::Command::new(cmd)
+    let mut command = std::process::Command::new(cmd);
+    command
         .current_dir(&sys32)
-        .raw_arg(&raw)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+        .env("OFD_CLEANUP_DIR", dir)
+        .creation_flags(CREATE_NO_WINDOW);
+    let raw = if remove_empty_parent {
+        if let Some(parent) = dir.parent() {
+            command.env("OFD_CLEANUP_PARENT", parent);
+            r#"/d /s /c "ping -n 3 127.0.0.1 >nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul & rmdir "%OFD_CLEANUP_PARENT%" 2>nul""#
+        } else {
+            r#"/d /s /c "ping -n 3 127.0.0.1 >nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul""#
+        }
+    } else {
+        r#"/d /s /c "ping -n 3 127.0.0.1 >nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul""#
+    };
+    let _ = command.raw_arg(raw).spawn();
+}
+
+/// Immediately delete unlocked files/subdirs in `dir` and queue remaining locked entries
+/// (bottom-up: files -> subdirs -> `dir` -> empty parent) for deletion on next Windows boot via `MoveFileExW`.
+/// Use this before calling `reboot_system_now()` so OS shutdown cannot kill a delayed `cmd.exe` cleanup.
+pub fn schedule_dir_delete_on_reboot(dir: &Path, remove_empty_parent: bool) {
+    let sys32 = system_directory();
+    let _ = std::env::set_current_dir(&sys32);
+
+    fn walk_bottom_up(cur: &Path) {
+        if let Ok(entries) = fs::read_dir(cur) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if let Ok(meta) = fs::metadata(&p) {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(&p, perms);
+                    }
+                }
+                if p.is_dir() {
+                    walk_bottom_up(&p);
+                } else if fs::remove_file(&p).is_err() {
+                    let w = to_wide(&p.to_string_lossy());
+                    unsafe {
+                        let _ = MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+                    }
+                }
+            }
+        }
+        if fs::remove_dir(cur).is_err() {
+            let w = to_wide(&cur.to_string_lossy());
+            unsafe {
+                let _ = MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+        }
+    }
+
+    if dir.is_dir() {
+        walk_bottom_up(dir);
+    }
+
+    if remove_empty_parent {
+        if let Some(parent) = dir.parent() {
+            let only_target = fs::read_dir(parent)
+                .map(|it| {
+                    it.flatten().all(|e| {
+                        e.path()
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .zip(dir.file_name().and_then(|n| n.to_str()))
+                            .map(|(a, b)| a.eq_ignore_ascii_case(b))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if only_target && fs::remove_dir(parent).is_err() {
+                let w = to_wide(&parent.to_string_lossy());
+                unsafe {
+                    let _ = MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     #[test]
@@ -1568,8 +1698,10 @@ mod tests {
 
     #[test]
     fn dir_self_cleanup_removes_nested_dir_even_when_cwd_inside() {
+        static CWD_GUARD: Mutex<()> = Mutex::new(());
+        let _cwd_lock = CWD_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let orig_cwd = std::env::current_dir().ok();
-        let parent = std::env::temp_dir().join(format!("ofd cleanup space {}", std::process::id()));
+        let parent = std::env::temp_dir().join(format!("ofd cleanup & space {}", std::process::id()));
         let target = parent.join("621.40");
         let nested = target.join("Display.Driver");
         let _ = fs::remove_dir_all(&parent);
@@ -1601,5 +1733,24 @@ mod tests {
         let elapsed = t0.elapsed();
         assert!(res.2, "expected timed_out=true");
         assert!(elapsed.as_secs_f32() < 4.0, "timeout cleanup took too long: {:?}", elapsed);
+    }
+
+    #[test]
+    fn reg_read_string_checked_distinguishes_missing_and_valid() {
+        let missing = reg_read_string_checked(
+            r"HKLM\SOFTWARE\OpenFrankenDriver_DefinitelyMissing_TestKey",
+            "MissingVal",
+            RegView::Native64,
+        );
+        assert_eq!(missing, Ok(None));
+
+        let path_val = reg_read_string_checked(
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            "Path",
+            RegView::Native64,
+        )
+        .expect("System PATH read should not error")
+        .expect("System PATH value should exist");
+        assert!(!path_val.trim().is_empty());
     }
 }

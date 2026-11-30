@@ -1,154 +1,268 @@
 //! Complete driver & OpenFrankenDriver removal (Win32 NVCPL, PhysX, INF, caches, ARP, self-cleanup).
 
-use std::fs;
-use std::path::PathBuf;
-
-use crate::gpu;
 use crate::i18n::tr;
 use crate::physx_manifest;
-use crate::shortcut;
+use crate::sys_ops::{ARP_KEY_PATH, LiveWin32Ops, SystemOps};
 use crate::win32::{self, RegView};
 
-pub fn run_uninstall<F>(mut on_progress: F) -> Result<bool, String>
+pub fn run_uninstall<F>(on_progress: F) -> Result<bool, String>
+where
+    F: FnMut(u32, &str),
+{
+    run_uninstall_with_ops(&LiveWin32Ops, on_progress)
+}
+
+pub fn run_uninstall_with_ops<F>(ops: &dyn SystemOps, mut on_progress: F) -> Result<bool, String>
 where
     F: FnMut(u32, &str),
 {
     let mut reboot_required = false;
-    let sys32 = win32::system_directory();
-    let windows_inf_dir = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())).join("INF");
+    let sys32 = ops.system_directory();
+    let windows_inf_dir = ops.windows_inf_dir();
 
-    win32::log_line("=== Starting OpenFrankenDriver Uninstall ===");
+    ops.log_line("=== Starting OpenFrankenDriver Uninstall ===");
 
     // 1. Stop processes & container service
     on_progress(15, tr("[1/5] Остановка служб и Панели управления NVIDIA...", "[1/5] Stopping services and NVIDIA Control Panel..."));
-    win32::terminate_processes_by_name("nvcplui.exe");
-    win32::terminate_processes_by_name("NvGpuUtilization.exe");
-    win32::terminate_processes_by_name("nvidiaProfileInspector.exe");
-    win32::stop_service("NVDisplay.ContainerLocalSystem", 12_000);
-    win32::stop_service("nvsvc", 5_000);
+    ops.terminate_processes_by_name("nvcplui.exe");
+    ops.terminate_processes_by_name("NvGpuUtilization.exe");
+    ops.terminate_processes_by_name("nvidiaProfileInspector.exe");
+    ops.stop_service("NVDisplay.ContainerLocalSystem", 12_000);
+    ops.stop_service("nvsvc", 5_000);
 
     // 2. Remove Win32 Control Panel Client + shortcuts + registry
     on_progress(30, tr("[2/5] Удаление классической Панели управления NVIDIA...", "[2/5] Removing classic NVIDIA Control Panel..."));
-    remove_win32_nvcpl();
+    remove_win32_nvcpl_with_ops(ops);
 
     // 3. Remove PhysX (files, x86/x64 registry, PATH)
     on_progress(50, tr("[3/5] Удаление NVIDIA PhysX...", "[3/5] Removing NVIDIA PhysX..."));
-    physx_manifest::uninstall();
+    physx_manifest::uninstall_with_ops(ops);
 
     // 4. Uninstall all NVIDIA Display, HDAudio & PPC OEM drivers via pnputil (with 30s timeout guard)
     on_progress(75, tr("[4/5] Удаление драйверов из DriverStore (pnputil)...", "[4/5] Removing drivers from DriverStore (pnputil)..."));
     let pnputil = sys32.join("pnputil.exe");
-    let oems = gpu::find_nvidia_oem_infs(&windows_inf_dir);
+    let oems = ops.find_nvidia_oem_infs(&windows_inf_dir);
+    let mut failed_oems = Vec::new();
     for oem in oems {
-        match win32::run_hidden_timeout(&pnputil, &["/delete-driver", &oem, "/uninstall", "/force"], 30_000) {
+        match ops.run_hidden_timeout(&pnputil, &["/delete-driver", &oem, "/uninstall", "/force"], 30_000) {
             Ok((3010, _, false)) => reboot_required = true,
-            Ok((_, _, true)) => win32::log_line(&format!("Warning: pnputil /delete-driver {oem} timed out 30s")),
-            Ok((rc, out, false)) if rc != 0 => {
-                win32::log_line(&format!("Warning: pnputil /delete-driver {oem} exited {rc}: {}", out.trim()));
+            Ok((_, _, true)) => {
+                ops.log_line(&format!("Warning: pnputil /delete-driver {oem} timed out 30s"));
+                failed_oems.push(format!("{oem} (timeout 30s)"));
             }
-            Err(e) => win32::log_line(&format!("Warning: pnputil /delete-driver {oem}: {e}")),
+            Ok((rc, out, false)) if rc != 0 => {
+                ops.log_line(&format!("Warning: pnputil /delete-driver {oem} exited {rc}: {}", out.trim()));
+                failed_oems.push(format!("{oem} (rc={rc})"));
+            }
+            Err(e) => {
+                ops.log_line(&format!("Warning: pnputil /delete-driver {oem}: {e}"));
+                failed_oems.push(format!("{oem} ({e})"));
+            }
             _ => {}
         }
     }
-    let _ = win32::remove_phantom_nvidia_devices();
+    let _ = ops.remove_phantom_nvidia_devices();
 
-    // 5. Clear NGXCore, _nvtopps, caches, and ARP entry
-    on_progress(92, tr("[5/5] Очистка реестра, кэшей шейдеров и записи удаления...", "[5/5] Cleaning registry, shader caches, and ARP entry..."));
-    win32::reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
-    win32::reg_delete_tree(
-        r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_nvtopps",
-        RegView::Native64,
-    );
-    win32::reg_delete_tree(
-        r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\NvTopps",
-        RegView::Native64,
-    );
-    // Restore Windows Update driver policy ONLY if OpenFrankenDriver applied it
-    let arp_key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenFrankenDriver";
-    if win32::reg_read_dword(arp_key, "BlockWuApplied", RegView::Native64) == Some(1) {
-        crate::installer::restore_wu_driver_policy();
+    if !failed_oems.is_empty() {
+        let msg = format!(
+            "{}: {}",
+            tr("Не удалось удалить некоторые OEM-пакеты драйвера", "Failed to remove one or more driver OEM packages"),
+            failed_oems.join(", ")
+        );
+        ops.log_line(&format!("=== Uninstall Failed: {msg} ==="));
+        return Err(msg);
     }
-    win32::reg_delete_tree(arp_key, RegView::Native64);
 
-    let app_dir = win32::program_files_64().join("OpenFrankenDriver");
-    if let Ok(cur) = std::env::current_exe() {
-        if !cur.to_string_lossy().to_ascii_lowercase().starts_with(&app_dir.to_string_lossy().to_ascii_lowercase()) {
-            let _ = fs::remove_dir_all(&app_dir);
+    // 5. Clear NGXCore, plugin flags, caches, and ARP entry
+    on_progress(92, tr("[5/5] Очистка реестра, кэшей шейдеров и записи удаления...", "[5/5] Cleaning registry, shader caches, and ARP entry..."));
+    ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
+    let pkg_dir = ops.program_files_64().join("OpenFrankenDriver");
+    let pkg_meta = crate::gpu::load_package_meta(&pkg_dir);
+    for plugin_key in &pkg_meta.disable_load_services {
+        ops.reg_delete_tree(plugin_key, RegView::Native64);
+    }
+
+    // Restore Windows Update driver policy ONLY if OpenFrankenDriver applied it
+    if ops.reg_read_dword(ARP_KEY_PATH, "BlockWuApplied", RegView::Native64) == Some(1) {
+        crate::installer::restore_wu_driver_policy_with_ops(ops);
+    }
+    ops.reg_delete_tree(ARP_KEY_PATH, RegView::Native64);
+
+    let app_dir = ops.program_files_64().join("OpenFrankenDriver");
+    if let Some(cur) = ops.current_exe_path() {
+        if !is_same_or_subpath(&cur, &app_dir) {
+            let _ = ops.remove_dir_all(&app_dir);
         }
     }
 
-    if let Some(la) = win32::sh_folder_path(win32::CSIDL_LOCAL_APPDATA) {
-        let _ = fs::remove_dir_all(la.join("NVIDIA").join("DXCache"));
-        let _ = fs::remove_dir_all(la.join("NVIDIA").join("GLCache"));
+    if let Some(la) = ops.sh_folder_path(win32::CSIDL_LOCAL_APPDATA) {
+        let _ = ops.remove_dir_all(&la.join("NVIDIA").join("DXCache"));
+        let _ = ops.remove_dir_all(&la.join("NVIDIA").join("GLCache"));
         if let Some(parent) = la.parent() {
             let locallow = parent.join("LocalLow").join("NVIDIA");
-            let _ = fs::remove_dir_all(locallow.join("DXCache"));
-            let _ = fs::remove_dir_all(locallow.join("GLCache"));
-            let _ = fs::remove_dir_all(locallow.join("PerDriverVersion"));
+            let _ = ops.remove_dir_all(&locallow.join("DXCache"));
+            let _ = ops.remove_dir_all(&locallow.join("GLCache"));
+            let _ = ops.remove_dir_all(&locallow.join("PerDriverVersion"));
         }
     }
-    if let Some(ra) = win32::sh_folder_path(win32::CSIDL_APPDATA) {
-        let _ = fs::remove_dir_all(ra.join("NVIDIA").join("GLCache"));
-        let _ = fs::remove_dir_all(ra.join("NVIDIA").join("ComputeCache"));
+    if let Some(ra) = ops.sh_folder_path(win32::CSIDL_APPDATA) {
+        let _ = ops.remove_dir_all(&ra.join("NVIDIA").join("GLCache"));
+        let _ = ops.remove_dir_all(&ra.join("NVIDIA").join("ComputeCache"));
     }
 
     on_progress(100, tr("Удаление завершено.", "Uninstallation complete."));
-    win32::log_line("=== Uninstall Complete ===");
+    ops.log_line("=== Uninstall Complete ===");
     Ok(reboot_required)
 }
 
-fn remove_win32_nvcpl() {
+fn remove_win32_nvcpl_with_ops(ops: &dyn SystemOps) {
     for csidl in [win32::CSIDL_COMMON_DESKTOPDIRECTORY, win32::CSIDL_DESKTOPDIRECTORY] {
-        if let Some(d) = win32::sh_folder_path(csidl) {
-            shortcut::remove_matching_shortcuts(&d);
+        if let Some(d) = ops.sh_folder_path(csidl) {
+            ops.remove_matching_shortcuts(&d);
         }
     }
     for csidl in [win32::CSIDL_COMMON_PROGRAMS, win32::CSIDL_PROGRAMS] {
-        if let Some(p) = win32::sh_folder_path(csidl) {
+        if let Some(p) = ops.sh_folder_path(csidl) {
             let nv = p.join("NVIDIA Corporation");
-            shortcut::remove_matching_shortcuts(&nv);
-            let _ = fs::remove_dir(&nv);
+            ops.remove_matching_shortcuts(&nv);
+            let _ = ops.remove_dir(&nv);
         }
     }
 
-    let nv_root = win32::program_files_64().join("NVIDIA Corporation");
+    let nv_root = ops.program_files_64().join("NVIDIA Corporation");
     for sub in ["Control Panel Client", "Profile Inspector"] {
         let dir = nv_root.join(sub);
-        if dir.is_dir() {
-            let _ = fs::remove_dir_all(&dir);
+        if ops.path_is_dir(&dir) {
+            let _ = ops.remove_dir_all(&dir);
         }
     }
-    let _ = fs::remove_dir(&nv_root);
+    let _ = ops.remove_dir(&nv_root);
 
-    win32::reg_delete_tree(
+    ops.reg_delete_tree(
         r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\nvcplui.exe",
         RegView::Native64,
     );
-    win32::reg_delete_tree(
+    ops.reg_delete_tree(
         r"HKLM\SOFTWARE\Classes\DesktopBackground\Shell\NvControlPanel",
         RegView::Native64,
     );
-    win32::reg_delete_value(
+    ops.reg_delete_value(
         r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\NVTweak",
         "EnableNvcplUIOnDCH",
         RegView::Native64,
     );
-    win32::reg_delete_value(
+    ops.reg_delete_value(
         r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
         "EnableNvcplUIOnDCH",
         RegView::Native64,
     );
-    win32::sh_notify_assoc_changed();
+    for flag in [
+        "RemoveControlPanelClient",
+        "RemoveControlPanelClientr",
+        "ShowStoreNvcplNotification",
+        "ShowStoreNvcplUpgradeNotification",
+    ] {
+        ops.reg_delete_tree(
+            &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\{flag}"),
+            RegView::Native64,
+        );
+    }
+    ops.sh_notify_assoc_changed();
 }
 
-/// Schedule removal of `C:\Program Files\OpenFrankenDriver` if currently running from `uninstaller.exe`.
-pub fn schedule_self_cleanup_if_installed() {
+fn is_same_or_subpath(candidate: &std::path::Path, base: &std::path::Path) -> bool {
+    let cur_low = candidate
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let base_low = base
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    cur_low == base_low || cur_low.starts_with(&format!("{base_low}\\"))
+}
+
+/// When uninstaller.exe runs from `Program Files\OpenFrankenDriver`, remove it cleanly on exit (or reboot).
+pub fn schedule_self_cleanup_if_installed(on_reboot: bool) {
+    let app_dir = win32::program_files_64().join("OpenFrankenDriver");
     if let Ok(cur) = std::env::current_exe() {
-        let norm = cur.to_string_lossy().to_ascii_lowercase();
-        if norm.ends_with(r"\openfrankendriver\uninstaller.exe") {
-            if let Some(app_dir) = cur.parent() {
-                win32::schedule_dir_self_cleanup(app_dir, false);
+        if is_same_or_subpath(&cur, &app_dir) && app_dir.is_dir() {
+            if on_reboot {
+                win32::schedule_dir_delete_on_reboot(&app_dir, false);
+            } else {
+                win32::schedule_dir_self_cleanup(&app_dir, false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys_ops::VirtualOps;
+    use std::path::Path;
+
+    #[test]
+    fn partial_oem_failure_preserves_arp_wu_policy_and_app_dir() {
+        let ops = VirtualOps::new_empty();
+        ops.nv_oem_infs.borrow_mut().extend(["oem10.inf".to_string(), "oem11.inf".to_string()]);
+        ops.reg.borrow_mut().insert(
+            (ARP_KEY_PATH.to_ascii_lowercase(), "blockwuapplied".to_string(), "64"),
+            crate::sys_ops::RegVal::Dword(1),
+        );
+        ops.reg.borrow_mut().insert(
+            (r"hklm\software\policies\microsoft\windows\windowsupdate".to_string(), "excludewudriversinqualityupdate".to_string(), "64"),
+            crate::sys_ops::RegVal::Dword(1),
+        );
+        ops.seed_file(Path::new(r"C:\Program Files\OpenFrankenDriver\uninstaller.exe"), b"MZ");
+        *ops.cmd_hook.borrow_mut() = Box::new(|_exe, args, _v| {
+            if args.iter().any(|a| *a == "oem11.inf") {
+                return Ok((5, "Access denied".to_string(), false));
+            }
+            Ok((0, String::new(), false))
+        });
+
+        let err = run_uninstall_with_ops(&ops, |_, _| {}).expect_err("expected failure on oem11.inf");
+        assert!(err.contains("oem11.inf"), "err={err}");
+        assert_eq!(ops.reg_read_dword(ARP_KEY_PATH, "BlockWuApplied", RegView::Native64), Some(1));
+        assert!(ops.path_is_file(Path::new(r"C:\Program Files\OpenFrankenDriver\uninstaller.exe")));
+    }
+
+    #[test]
+    fn full_uninstall_cleans_oems_plugins_wu_snapshot_and_app_dir() {
+        let ops = VirtualOps::new_empty();
+        ops.nv_oem_infs.borrow_mut().push("oem10.inf".to_string());
+        ops.reg.borrow_mut().insert(
+            (ARP_KEY_PATH.to_ascii_lowercase(), "blockwuapplied".to_string(), "64"),
+            crate::sys_ops::RegVal::Dword(1),
+        );
+        ops.reg.borrow_mut().insert(
+            (ARP_KEY_PATH.to_ascii_lowercase(), "prevexcludewudrivers".to_string(), "64"),
+            crate::sys_ops::RegVal::Dword(u32::MAX),
+        );
+        ops.reg.borrow_mut().insert(
+            (ARP_KEY_PATH.to_ascii_lowercase(), "prevsearchorderconfig".to_string(), "64"),
+            crate::sys_ops::RegVal::Dword(1),
+        );
+        ops.reg.borrow_mut().insert(
+            (r"hklm\system\currentcontrolset\services\nvdisplay.containerlocalsystem\parameters\localsystem\_displaydriverras".to_string(), "disableload".to_string(), "64"),
+            crate::sys_ops::RegVal::Dword(1),
+        );
+        ops.seed_file(Path::new(r"C:\Program Files\OpenFrankenDriver\uninstaller.exe"), b"MZ");
+
+        let reboot = run_uninstall_with_ops(&ops, |_, _| {}).expect("uninstall should succeed");
+        assert!(!reboot);
+        assert!(!ops.reg_key_exists(ARP_KEY_PATH, RegView::Native64));
+        assert!(!ops.reg_key_exists(
+            r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_DisplayDriverRAS",
+            RegView::Native64
+        ));
+        assert!(!ops.path_is_file(Path::new(r"C:\Program Files\OpenFrankenDriver\uninstaller.exe")));
+        assert_eq!(
+            ops.reg_read_dword(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching", "SearchOrderConfig", RegView::Native64),
+            Some(1)
+        );
     }
 }

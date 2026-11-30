@@ -1,0 +1,560 @@
+#![allow(non_camel_case_types, non_snake_case, dead_code)]
+
+use std::ffi::c_void;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use super::gdi::hash2_u32;
+use super::win_ffi::*;
+use crate::gpu::{PackageMeta, SystemSummary};
+use crate::installer::{InstallOptions, InstallReport};
+use crate::slides::SlideItem;
+
+/// Shared desktop/tower/monitor coordinates shared between mascot physics and GDI+ rendering.
+#[derive(Clone, Copy)]
+pub(super) struct DeskGeometry {
+    pub(super) right_edge: f64,
+    pub(super) floor_y: f64,
+    pub(super) tw_w: f64,
+    pub(super) tw_h: f64,
+    pub(super) tw_dx: f64,
+    pub(super) tw_dy: f64,
+    pub(super) tw_x: f64,
+    pub(super) tw_y: f64,
+    pub(super) mon_x: f64,
+    pub(super) sleep_x: f64,
+    pub(super) sleep_y: f64,
+}
+
+impl DeskGeometry {
+    pub(super) fn for_sidebar(sb_w: i32, ch: i32, dpi: i32, margin_r: i32, margin_b: i32) -> Self {
+        let scale = (dpi as f64) / 96.0;
+        let right_edge = (sb_w - margin_r) as f64;
+        let floor_y = (ch - margin_b) as f64;
+        let tw_w = 28.0 * scale;
+        let tw_h = 58.0 * scale;
+        let tw_dx = 10.0 * scale;
+        let tw_dy = 6.0 * scale;
+        let tw_x = right_edge - tw_w - tw_dx - 2.0 * scale;
+        let tw_y = floor_y - tw_h;
+        let mon_x = right_edge - 109.0 * scale;
+        let sleep_x = tw_x + tw_w * 0.5 + tw_dx * 0.45;
+        let sleep_y = tw_y + tw_dy * 0.45;
+        Self { right_edge, floor_y, tw_w, tw_h, tw_dx, tw_dy, tw_x, tw_y, mon_x, sleep_x, sleep_y }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Screen {
+    Components,
+    Installing,
+    Done,
+    UninstallConfirm,
+    Uninstalling,
+    UninstallDone,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum HitId {
+    None,
+    BtnCopyLog,
+    BtnGitHub,
+    BtnWinMin,
+    BtnWinClose,
+    DisabledClose,
+    TabCrtSys,
+    TabCrtLog,
+    ChkNvcpl,
+    ChkHdaudio,
+    ChkPhysx,
+    ChkVcpp,
+    ChkNvpi,
+    ChkClean,
+    ChkBlockWu,
+    BtnInstall,
+    BtnCancel,
+    DotTrack,
+    BtnDonePrimary,
+    BtnDoneClose,
+    BtnUninstallConfirm,
+    BtnUninstallBack,
+}
+
+pub(super) struct HitRect {
+    pub(super) id: HitId,
+    pub(super) rect: RECT,
+}
+
+pub(super) struct LoadedImage {
+    pub(super) gp_img: *mut c_void,
+    pub(super) w: u32,
+    pub(super) h: u32,
+}
+
+impl Drop for LoadedImage {
+    fn drop(&mut self) {
+        if !self.gp_img.is_null() {
+            unsafe { GdipDisposeImage(self.gp_img) };
+            self.gp_img = std::ptr::null_mut();
+        }
+    }
+}
+
+pub(super) struct WorkerProgress {
+    pub(super) percent: u32,
+    pub(super) status: String,
+    pub(super) crt_lines: Vec<String>,
+    pub(super) install_res: Option<Result<InstallReport, String>>,
+    pub(super) uninstall_res: Option<Result<bool, String>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatBehavior {
+    SleepPc,
+    PcBelly,
+    WakePc,
+    HopOffPc,
+    PrepJumpPc,
+    JumpToPc,
+    BellyBliss,
+    PlayCaught,
+    RecoverBelly,
+    AmbushDrop,
+    AmbushCursor,
+    PounceCatch,
+    PounceCursor,
+    SwatCursor,
+    ChaseRun,
+    SidePounce,
+    SitWatchUp,
+    WallReach,
+    HopGrab,
+    RearBatLog,
+    Walk,
+    Loaf,
+    Groom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatchPlayMode {
+    BunnyKicks = 0,
+    PawJuggle = 1,
+    MouthShake = 2,
+    FloorRoll = 3,
+    HighToss = 4,
+    OrbitSpin = 5,
+    PounceSlam = 6,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LogShard {
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) tx: f64,
+    pub(super) ty: f64,
+    pub(super) vx: f64,
+    pub(super) vy: f64,
+    pub(super) life: f64,
+    pub(super) max_life: f64,
+    pub(super) is_bright: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HeartParticle {
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) vx: f64,
+    pub(super) vy: f64,
+    pub(super) size: f32,
+    pub(super) life: f64,
+    pub(super) tint_idx: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ShatterSlot {
+    pub(super) row: usize,
+    pub(super) col: usize,
+    pub(super) life: f64,
+}
+
+pub(super) struct CaughtRibbon {
+    pub(super) glyph_idx: usize,
+    pub(super) is_red: bool,
+    pub(super) mode: CatchPlayMode,
+    pub(super) vx: f64,
+    pub(super) vy: f64,
+    pub(super) nodes_x: [f64; 6],
+    pub(super) nodes_y: [f64; 6],
+}
+
+pub(super) struct CatState {
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) on_pc: bool,
+    pub(super) target_x: f64,
+    pub(super) dir: f64,
+    pub(super) behavior: CatBehavior,
+    pub(super) timer: f64,
+    pub(super) phase: f64,
+    pub(super) sleep_timer: f64,
+    pub(super) hop_from_x: f64,
+    pub(super) hop_from_y: f64,
+    pub(super) hop_p: f64,
+    pub(super) paw_lift: f64,
+    pub(super) rear_amt: f64,
+    pub(super) belly_roll: f64,
+    pub(super) pending_belly_t: f64,
+    pub(super) belly_t: f64,
+    pub(super) hind_step_phase: f64,
+    pub(super) step_vel: f64,
+    pub(super) walk_cycle: f64,
+    pub(super) hip_sway: f64,
+    pub(super) lean_ang: f64,
+    pub(super) active_paw: i32,
+    pub(super) paw_extend: f64,
+    pub(super) poke_flick: f64,
+    pub(super) poke_wait: f64,
+    pub(super) jump_y: f64,
+    pub(super) jump_v: f64,
+    pub(super) jump_vx: f64,
+    pub(super) hop_cooldown: f64,
+    pub(super) pc_return_cooldown: f64,
+    pub(super) wants_pc_jump: bool,
+    pub(super) low_cycle_t: f64,
+    pub(super) low_play_budget: f64,
+    pub(super) low_rest_t: f64,
+    pub(super) tease_time: f64,
+    pub(super) target_col_idx: usize,
+    pub(super) next_play_mode: usize,
+    pub(super) interesting_seq: u32,
+    pub(super) caught: Option<CaughtRibbon>,
+    pub(super) poke_times_ms: Vec<u64>,
+    pub(super) boosty_banner_t: f64,
+    pub(super) blink_t: f64,
+    pub(super) rng_state: u32,
+    pub(super) mouse_active: bool,
+    pub(super) mouse_x: f64,
+    pub(super) mouse_y: f64,
+    pub(super) mouse_speed: f64,
+    pub(super) last_move_ms: u64,
+    pub(super) bored_timeout_ms: u64,
+    pub(super) cursor_bored: bool,
+    pub(super) last_tick_ms: u64,
+    pub(super) paw_tip_x: f64,
+    pub(super) paw_tip_y: f64,
+    pub(super) paw_touching: bool,
+    pub(super) rain_init: bool,
+    pub(super) rain_y: [f64; 40],
+    pub(super) rain_speed: [f64; 40],
+    pub(super) rain_red: [bool; 40],
+    pub(super) rain_interesting: [bool; 40],
+    pub(super) rain_sway_x: [f64; 40],
+    pub(super) rain_sway_v: [f64; 40],
+    pub(super) rain_flash: [f64; 40],
+    pub(super) shards: Vec<LogShard>,
+    pub(super) shattered: Vec<ShatterSlot>,
+    pub(super) hearts: Vec<HeartParticle>,
+}
+
+impl CatState {
+    pub(super) fn new(now_ms: u64) -> Self {
+        let dg = DeskGeometry::for_sidebar(284, 580, 96, 22, 10);
+        let mut s = Self {
+            x: dg.sleep_x,
+            y: dg.sleep_y,
+            on_pc: true,
+            target_x: 110.0,
+            dir: -1.0,
+            behavior: CatBehavior::SleepPc,
+            timer: 7.5,
+            phase: 0.0,
+            sleep_timer: 7.5,
+            hop_from_x: dg.sleep_x,
+            hop_from_y: dg.sleep_y,
+            hop_p: 0.0,
+            paw_lift: 0.0,
+            rear_amt: 0.0,
+            belly_roll: 0.0,
+            pending_belly_t: 0.0,
+            belly_t: 0.0,
+            hind_step_phase: 0.0,
+            step_vel: 0.0,
+            walk_cycle: 0.0,
+            hip_sway: 0.0,
+            lean_ang: 0.0,
+            active_paw: 1,
+            paw_extend: 0.0,
+            poke_flick: 0.0,
+            poke_wait: 0.4,
+            jump_y: 0.0,
+            jump_v: 0.0,
+            jump_vx: 0.0,
+            hop_cooldown: 0.0,
+            pc_return_cooldown: 14.0,
+            wants_pc_jump: false,
+            low_cycle_t: 0.0,
+            low_play_budget: 4.8,
+            low_rest_t: 0.0,
+            tease_time: 0.0,
+            target_col_idx: 8,
+            next_play_mode: 0,
+            interesting_seq: 1,
+            caught: None,
+            poke_times_ms: Vec::new(),
+            boosty_banner_t: 0.0,
+            blink_t: 2.2,
+            rng_state: 0x9E37_79B9,
+            mouse_active: false,
+            mouse_x: 0.0,
+            mouse_y: 0.0,
+            mouse_speed: 0.0,
+            last_move_ms: now_ms,
+            bored_timeout_ms: 11_400,
+            cursor_bored: false,
+            last_tick_ms: now_ms,
+            paw_tip_x: 118.0,
+            paw_tip_y: 500.0,
+            paw_touching: false,
+            rain_init: false,
+            rain_y: [0.0; 40],
+            rain_speed: [34.0; 40],
+            rain_red: [false; 40],
+            rain_interesting: [false; 40],
+            rain_sway_x: [0.0; 40],
+            rain_sway_v: [0.0; 40],
+            rain_flash: [0.0; 40],
+            shards: Vec::new(),
+            shattered: Vec::new(),
+            hearts: Vec::new(),
+        };
+        for gx in 0..40 {
+            s.rain_speed[gx] = 32.0 + hash2_u32(gx as i32, 77) * 26.0;
+            s.rain_red[gx] = hash2_u32(gx as i32 + 5, 37) < 0.14;
+            s.rain_interesting[gx] = gx % 7 == 2;
+        }
+        s
+    }
+
+    pub(super) fn next_rand(&mut self) -> f64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng_state = x;
+        (x as f64) / (u32::MAX as f64)
+    }
+}
+
+pub(super) struct AppState {
+    pub(super) pkg_root: PathBuf,
+    pub(super) meta: PackageMeta,
+    pub(super) sys: SystemSummary,
+    pub(super) opts: InstallOptions,
+    pub(super) slides: Vec<SlideItem>,
+    pub(super) slide_imgs: Vec<Option<LoadedImage>>,
+    pub(super) slide_idx: usize,
+    pub(super) slide_visual_pos: f32,
+    pub(super) dots_track_rc: RECT,
+    pub(super) dots_first_cx: f32,
+    pub(super) dots_step_x: f32,
+    pub(super) dots_dragging: bool,
+    pub(super) dots_hover_idx: Option<usize>,
+    pub(super) screen: Screen,
+    pub(super) dpi: i32,
+    pub(super) last_work_w: i32,
+    pub(super) last_work_h: i32,
+    pub(super) hover: HitId,
+    pub(super) hits: Vec<HitRect>,
+    pub(super) progress: u32,
+    pub(super) status_text: String,
+    pub(super) install_report: Option<InstallReport>,
+    pub(super) error_text: Option<String>,
+    pub(super) uninstall_reboot: bool,
+    pub(super) uninstall_succeeded: bool,
+    pub(super) worker: Arc<Mutex<WorkerProgress>>,
+    pub(super) should_reboot_on_exit: bool,
+    pub(super) started_in_uninstall: bool,
+    pub(super) crt_tab: u8, // 0 = Система, 1 = Live MM:SS log
+    pub(super) crt_lines: Vec<String>,
+    pub(super) crt_stream: String,
+    pub(super) crt_stream_epoch: u64,
+    pub(super) crt_char_phases: Vec<u8>,
+    pub(super) crt_revealed_chars: usize,
+    pub(super) crt_wrap_cache_key: (usize, u64, i32, i32),
+    pub(super) crt_wrap_cache: Vec<Vec<(char, u8)>>,
+    pub(super) crt_blink_on: bool,
+    pub(super) install_start_ms: Option<u64>,
+    pub(super) install_end_ms: Option<u64>,
+    pub(super) copied_until_ms: u64,
+    pub(super) anim_start_ms: u64,
+    pub(super) morph_start_ms: u64,
+    pub(super) morph_from_idx: u8,
+    pub(super) morph_to_idx: u8,
+    pub(super) stage_fx_variant: u8,
+    pub(super) cat: CatState,
+}
+
+impl AppState {
+    pub(super) fn trigger_stage_morph(&mut self, from_idx: u8, to_idx: u8, now_ms: u64) {
+        self.morph_from_idx = from_idx;
+        self.morph_to_idx = to_idx;
+        self.morph_start_ms = now_ms;
+        // Randomly alternate between #01 (TNT Red Ignition) and #09 (Shrapnel Scatter + Cheek Puff)
+        self.stage_fx_variant = if self.cat.next_rand() < 0.5 { 1 } else { 9 };
+    }
+
+    pub(super) fn current_crt_phase(&self) -> u8 {
+        if matches!(self.screen, Screen::Done | Screen::UninstallDone) || self.progress >= 100 {
+            5
+        } else if self.progress >= 94 {
+            4
+        } else if self.progress >= 75 {
+            3
+        } else if self.progress >= 64 {
+            2
+        } else if self.progress >= 32 {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn push_crt_tokens(&mut self, tokens: &[String], phase: u8) {
+        if !tokens.is_empty() {
+            self.crt_stream_epoch = self.crt_stream_epoch.wrapping_add(1);
+        }
+        for tok in tokens {
+            if !self.crt_stream.is_empty() {
+                self.crt_stream.push_str(" / ");
+                self.crt_char_phases.extend_from_slice(&[phase, phase, phase]);
+            }
+            let ch_len = tok.chars().count();
+            self.crt_stream.push_str(tok);
+            self.crt_char_phases.resize(self.crt_char_phases.len() + ch_len, phase);
+        }
+        let total = self.crt_stream.chars().count();
+        if total > 8000 {
+            let drop_chars = total - 8000;
+            if let Some((byte_idx, _)) = self.crt_stream.char_indices().nth(drop_chars) {
+                self.crt_stream.drain(..byte_idx);
+                let dp = drop_chars.min(self.crt_char_phases.len());
+                self.crt_char_phases.drain(..dp);
+                self.crt_revealed_chars = self.crt_revealed_chars.saturating_sub(drop_chars);
+            }
+        }
+    }
+
+    pub(super) fn advance_crt_typewriter(&mut self) {
+        let total = self.crt_stream.chars().count();
+        if self.crt_revealed_chars < total {
+            let backlog = total - self.crt_revealed_chars;
+            // Fast char-by-char teletype (~90-300 ch/s adaptive) so characters always fly visibly without popping full words
+            let step = (backlog / 35).clamp(3, 10);
+            self.crt_revealed_chars = (self.crt_revealed_chars + step).min(total);
+        }
+    }
+
+    pub(super) fn s(&self, px: i32) -> i32 {
+        (px * self.dpi + 48) / 96
+    }
+
+    pub(super) fn estimated_install_mb(&self) -> u64 {
+        let mut total = self.meta.estimated_mb;
+        let c = &self.meta.component_sizes_mb;
+        if !self.opts.install_physx {
+            total = total.saturating_sub(c.physx);
+        }
+        if !self.opts.install_hdaudio {
+            total = total.saturating_sub(c.hdaudio);
+        }
+        if !self.opts.install_nvcpl {
+            total = total.saturating_sub(c.nvcpl);
+        }
+        if !self.opts.install_vcpp {
+            total = total.saturating_sub(c.vcpp);
+        }
+        if !self.opts.install_nvpi {
+            total = total.saturating_sub(c.nvpi);
+        }
+        total
+    }
+
+    pub(super) fn dot_index_for_x(&self, x: i32) -> usize {
+        let n = self.slides.len();
+        if n <= 1 || self.dots_step_x <= 0.5 {
+            return 0;
+        }
+        let rel = ((x as f32) - self.dots_first_cx) / self.dots_step_x;
+        (rel.round().clamp(0.0, (n - 1) as f32)) as usize
+    }
+
+    pub(super) fn dot_continuous_pos_for_x(&self, x: i32) -> f32 {
+        let n = self.slides.len();
+        if n <= 1 || self.dots_step_x <= 0.5 {
+            return 0.0;
+        }
+        (((x as f32) - self.dots_first_cx) / self.dots_step_x).clamp(0.0, (n - 1) as f32)
+    }
+
+    pub(super) fn set_slide_scrub(&mut self, hwnd: HWND, x: i32, snap_idx: bool) {
+        let n = self.slides.len();
+        if n == 0 {
+            return;
+        }
+        let pos = self.dot_continuous_pos_for_x(x);
+        let idx = self.dot_index_for_x(x).min(n - 1);
+        if !snap_idx {
+            self.slide_visual_pos = pos;
+        }
+        if idx != self.slide_idx {
+            self.slide_idx = idx;
+            unsafe {
+                SetTimer(hwnd, TIMER_SLIDE, 9000, std::ptr::null());
+            }
+        }
+    }
+
+    pub(super) fn tick_slide_pill(&mut self) {
+        if self.dots_dragging || self.slides.is_empty() {
+            return;
+        }
+        let target = self.slide_idx.min(self.slides.len() - 1) as f32;
+        let diff = target - self.slide_visual_pos;
+        if diff.abs() < 0.015 {
+            self.slide_visual_pos = target;
+        } else {
+            self.slide_visual_pos += diff * 0.28;
+        }
+    }
+}
+
+pub(super) fn load_image_from_disk_no_lock(path: &Path) -> Option<LoadedImage> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() > (u32::MAX as usize) {
+        return None;
+    }
+    unsafe {
+        let stream = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
+        if stream.is_null() {
+            return None;
+        }
+        let mut img: *mut c_void = std::ptr::null_mut();
+        let rc = GdipLoadImageFromStream(stream, &mut img);
+        // Release IStream (IUnknown::Release is vtable slot 2)
+        type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+        let vtbl = *(stream as *const *const usize);
+        let release: FnRelease = std::mem::transmute(*vtbl.add(2));
+        release(stream);
+
+        if rc != 0 || img.is_null() {
+            return None;
+        }
+        let mut w = 0u32;
+        let mut h = 0u32;
+        GdipGetImageWidth(img, &mut w);
+        GdipGetImageHeight(img, &mut h);
+        Some(LoadedImage { gp_img: img, w, h })
+    }
+}
+

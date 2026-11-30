@@ -42,6 +42,40 @@ unsafe fn vtbl_slot(obj: *mut c_void, idx: usize) -> usize {
     *vtbl.add(idx)
 }
 
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct ComPtr(*mut c_void);
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+                let release: FnRelease = std::mem::transmute(vtbl_slot(self.0, 2));
+                release(self.0);
+            }
+        }
+    }
+}
+
+fn check_hr(stage: &str, hr: i32) -> Result<(), String> {
+    if hr < 0 {
+        Err(format!("{stage} failed: 0x{hr:08X}"))
+    } else {
+        Ok(())
+    }
+}
+
 pub fn create_shortcut(
     lnk_path: &Path,
     target_path: &Path,
@@ -51,68 +85,61 @@ pub fn create_shortcut(
 ) -> Result<(), String> {
     const COINIT_APARTMENTTHREADED: u32 = 0x2;
     const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 
     unsafe {
         let hr_init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED);
-        let did_init = hr_init >= 0;
+        if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
+            return Err(format!("CoInitializeEx failed: 0x{hr_init:08X}"));
+        }
+        let _com = ComGuard {
+            should_uninit: hr_init >= 0,
+        };
 
-        let mut psl: *mut c_void = std::ptr::null_mut();
+        let mut psl_raw: *mut c_void = std::ptr::null_mut();
         let hr = CoCreateInstance(
             &CLSID_SHELL_LINK,
             std::ptr::null_mut(),
             CLSCTX_INPROC_SERVER,
             &IID_ISHELL_LINK_W,
-            &mut psl,
+            &mut psl_raw,
         );
-        if hr < 0 || psl.is_null() {
-            if did_init {
-                CoUninitialize();
-            }
+        if hr < 0 || psl_raw.is_null() {
             return Err(format!("CoCreateInstance(ShellLink) failed: 0x{hr:08X}"));
         }
+        let psl = ComPtr(psl_raw);
 
         type FnSetStr = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
         type FnSetIcon = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
         type FnQi = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
-        type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
         type FnSave = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
 
-        let set_desc: FnSetStr = std::mem::transmute(vtbl_slot(psl, 7)); // IShellLinkW::SetDescription
-        let set_work: FnSetStr = std::mem::transmute(vtbl_slot(psl, 9)); // IShellLinkW::SetWorkingDirectory
-        let set_icon: FnSetIcon = std::mem::transmute(vtbl_slot(psl, 17)); // IShellLinkW::SetIconLocation
-        let set_path: FnSetStr = std::mem::transmute(vtbl_slot(psl, 20)); // IShellLinkW::SetPath
-        let qi: FnQi = std::mem::transmute(vtbl_slot(psl, 0));
-        let release: FnRelease = std::mem::transmute(vtbl_slot(psl, 2));
+        let set_desc: FnSetStr = std::mem::transmute(vtbl_slot(psl.0, 7)); // IShellLinkW::SetDescription
+        let set_work: FnSetStr = std::mem::transmute(vtbl_slot(psl.0, 9)); // IShellLinkW::SetWorkingDirectory
+        let set_icon: FnSetIcon = std::mem::transmute(vtbl_slot(psl.0, 17)); // IShellLinkW::SetIconLocation
+        let set_path: FnSetStr = std::mem::transmute(vtbl_slot(psl.0, 20)); // IShellLinkW::SetPath
+        let qi: FnQi = std::mem::transmute(vtbl_slot(psl.0, 0));
 
         let w_target = to_wide(&target_path.to_string_lossy());
         let w_work = to_wide(&work_dir.to_string_lossy());
         let w_icon = to_wide(&icon_path.to_string_lossy());
         let w_desc = to_wide(desc);
 
-        set_path(psl, w_target.as_ptr());
-        set_work(psl, w_work.as_ptr());
-        set_desc(psl, w_desc.as_ptr());
-        set_icon(psl, w_icon.as_ptr(), 0);
+        check_hr("IShellLinkW::SetPath", set_path(psl.0, w_target.as_ptr()))?;
+        check_hr("IShellLinkW::SetWorkingDirectory", set_work(psl.0, w_work.as_ptr()))?;
+        check_hr("IShellLinkW::SetDescription", set_desc(psl.0, w_desc.as_ptr()))?;
+        check_hr("IShellLinkW::SetIconLocation", set_icon(psl.0, w_icon.as_ptr(), 0))?;
 
-        let mut ppf: *mut c_void = std::ptr::null_mut();
-        let hr_qi = qi(psl, &IID_IPERSIST_FILE, &mut ppf);
-        let mut hr_save = hr_qi;
-        if hr_qi >= 0 && !ppf.is_null() {
-            let save: FnSave = std::mem::transmute(vtbl_slot(ppf, 6)); // IPersistFile::Save
-            let pf_release: FnRelease = std::mem::transmute(vtbl_slot(ppf, 2));
-            let _ = fs::remove_file(lnk_path);
-            let w_lnk = to_wide(&lnk_path.to_string_lossy());
-            hr_save = save(ppf, w_lnk.as_ptr(), 1);
-            pf_release(ppf);
+        let mut ppf_raw: *mut c_void = std::ptr::null_mut();
+        check_hr("IUnknown::QueryInterface(IPersistFile)", qi(psl.0, &IID_IPERSIST_FILE, &mut ppf_raw))?;
+        if ppf_raw.is_null() {
+            return Err("QueryInterface(IPersistFile) returned null".to_string());
         }
-        release(psl);
-
-        if did_init {
-            CoUninitialize();
-        }
-        if hr_save < 0 {
-            return Err(format!("IPersistFile::Save failed: 0x{hr_save:08X}"));
-        }
+        let ppf = ComPtr(ppf_raw);
+        let save: FnSave = std::mem::transmute(vtbl_slot(ppf.0, 6)); // IPersistFile::Save
+        let _ = fs::remove_file(lnk_path);
+        let w_lnk = to_wide(&lnk_path.to_string_lossy());
+        check_hr("IPersistFile::Save", save(ppf.0, w_lnk.as_ptr(), 1))?;
         win32::sh_notify_path(lnk_path);
         Ok(())
     }
@@ -137,24 +164,22 @@ fn remove_shortcuts_where<F: Fn(&str) -> bool>(dir: &Path, pred: F) {
 
 pub fn remove_nvcpl_shortcuts(dir: &Path) {
     remove_shortcuts_where(dir, |name| {
-        name.contains("NVIDIA Control")
-            || name.contains("NVCPL")
-            || name.contains("Панель")
-            || name.contains("Удалить")
-            || name.contains("Рџ")
-            || name.contains("РЈ")
+        let low = name.to_ascii_lowercase();
+        low == "nvidia control panel.lnk"
+            || low == "nvcpl.lnk"
+            || name.starts_with("Панель управления NVIDIA")
     });
 }
 
 pub fn remove_matching_shortcuts(dir: &Path) {
     remove_shortcuts_where(dir, |name| {
-        name.contains("NVIDIA Control")
-            || name.contains("Profile Inspector")
-            || name.contains("NVCPL")
-            || name.contains("Панель")
-            || name.contains("Удалить")
-            || name.contains("Рџ")
-            || name.contains("РЈ")
+        let low = name.to_ascii_lowercase();
+        low == "nvidia control panel.lnk"
+            || low == "nvcpl.lnk"
+            || low == "nvidia profile inspector.lnk"
+            || name.starts_with("Панель управления NVIDIA")
+            || name.starts_with("Удалить OpenFrankenDriver")
+            || low.starts_with("uninstall openfrankendriver")
     });
 }
 

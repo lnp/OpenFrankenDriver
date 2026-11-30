@@ -1,6 +1,7 @@
 param(
     [string]$CertName = "OpenFrankenDriver",
     [string]$Password = "1234",
+    [Alias("OutDir")]
     [string]$OutputDir = "$PSScriptRoot\..\certs"
 )
 
@@ -29,6 +30,8 @@ Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
 
 Write-Host "Registering certificate in local trusted root and trusted publisher stores..."
 certutil -addstore -f Root $cerPath | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "certutil -addstore Root failed with exit code $LASTEXITCODE (run elevated as Administrator)" }
 certutil -addstore -f TrustedPublisher $cerPath | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "certutil -addstore TrustedPublisher failed with exit code $LASTEXITCODE (run elevated as Administrator)" }
 
 Write-Host "Certificate creation and local trust registration complete!"

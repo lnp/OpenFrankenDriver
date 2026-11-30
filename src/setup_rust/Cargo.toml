@@ -7,8 +7,5 @@ edition = "2021"
 name = "setup"
 path = "src/main.rs"
 
-[profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
-strip = true
+[dependencies]
+ofd_core = { path = "../crates/ofd_core" }

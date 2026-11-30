@@ -1,40 +1,8 @@
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
-fn find_rc_exe() -> Option<PathBuf> {
-    if let Ok(p) = which_rc() {
-        return Some(p);
-    }
-    let kits_root = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-    if let Ok(entries) = fs::read_dir(kits_root) {
-        let mut versions: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.join("x64").join("rc.exe").is_file())
-            .collect();
-        versions.sort();
-        if let Some(latest) = versions.pop() {
-            return Some(latest.join("x64").join("rc.exe"));
-        }
-    }
-    None
-}
-
-fn which_rc() -> Result<PathBuf, ()> {
-    if let Ok(out) = Command::new("where").arg("rc.exe").output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if let Some(first) = s.lines().next() {
-                let p = PathBuf::from(first.trim());
-                if p.is_file() {
-                    return Ok(p);
-                }
-            }
-        }
-    }
-    Err(())
-}
+include!("../crates/ofd_core/rc_finder.rs");
 
 fn main() {
     println!("cargo:rerun-if-changed=res/setup.rc");
@@ -74,7 +42,7 @@ fn main() {
             .status()
             .expect("failed to execute rc.exe");
         if status.success() && res_out.is_file() {
-            println!("cargo:rustc-link-arg={}", res_out.display());
+            println!("cargo:rustc-link-arg-bins={}", res_out.display());
             return;
         }
     }

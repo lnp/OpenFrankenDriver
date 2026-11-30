@@ -17,7 +17,7 @@
 4. **Навязанный стек `NVIDIA App` и телеметрии:**
    Штатная поставка тащит `Display.NvApp` со встроенным Chromium (`libcef.dll`), набором контейнеров `NvContainer.*` и фоновыми службами телеметрии (`NvTelemetry`, плагин `_nvtopps`).
 
-> В OpenFrankenDriver v2 весь стек `NVI2` полностью удалён. Выбор целевого INF выполняется за миллисекунды по реальным PCI Hardware ID GPU (`gpu::select_display_inf`), а установка выполняется напрямую через `pnputil.exe` и Win32 SetupAPI за ~77–86 секунд вместе с распаковкой.
+> В OpenFrankenDriver v2 весь стек `NVI2` полностью удалён. Выбор целевого INF выполняется за миллисекунды с ранжированием специфичности PCI Hardware ID (`gpu::select_display_inf`), а установка выполняется напрямую через `pnputil.exe` и Win32 SetupAPI за ~77–86 секунд вместе с распаковкой.
 
 ---
 
@@ -27,20 +27,20 @@
 
 | Фаза / действие в официальном `.nvi` | Реализация в OpenFrankenDriver v2 (`src/setup_rust`) |
 | --- | --- |
-| `<file>` и `<addReg>` в `DisplayDriver.nvi` | Выполняются нативно Windows PnP / `pnputil /add-driver nv_dispi.inf /install` |
-| `CheckIfNvCplUIPresent` / удаление Win32 NVCPL через `nvxdapix` | Фиксация флагов `DeleteControlPanelClient` в `NVTweak` и установка `Display.NVCPL` строго в финальном шаге после PnP |
+| `<file>` и `<addReg>` в `DisplayDriver.nvi` | Выполняются нативно Windows PnP / `pnputil /add-driver <selected_inf> /install` (с резервным `/export-driver` откатом) |
+| `CheckIfNvCplUIPresent` / удаление Win32 NVCPL через `nvxdapix` | Фиксация `EnableNvcplUIOnDCH=1` в `NVTweak` и completed-триггеров `nvlddmkm\Parameters\Global\Startup\RemoveControlPanelClient* = 1`, удаление конфликтующего Store AppX и деплой `Display.NVCPL` строго в финале |
 | `_nvtopps` в `NVDisplayContainer` | Преконфигурация `DisableLoad=1` в ветке `_nvtopps` до запуска службы контейнера |
-| `NGXUpdater` (`nvngx_update.exe -forced_update`) | Прямой запуск процесса с принудительным таймаутом 4 с (без зависания установки без интернета) |
+| `NGXUpdater` (`nvngx_update.exe -forced_update`) | Прямой запуск процесса для выбранного DriverStore INF с таймаутом 4 с (без зависания без интернета) |
 | `checkDriverInterruptModeIssue` | Нативная проверка и принудительное включение режима прерываний MSI в реестре устройства (`check_and_fix_msi_interrupt_mode`) |
 | `CheckDanglingDeviceRemoval` | SetupAPI-очистка зависших виртуальных корневых устройств `ROOT\NVMODULETRACKER` и `ROOT\NVVHCI` |
-| `Confirm-install` | Опрос SetupAPI devnode (`CM_Get_DevNode_Status` строго по PCI Display GPU, без Audio/USB-C) с проверкой Code 43 / Code 52 (+ диагностика UEFI Secure Boot) и откатом OEM INF при сбое |
+| `Confirm-install` | Опрос SetupAPI devnode (`CM_Get_DevNode_Status` строго по PCI Display GPU с проверкой `CR_SUCCESS`) с обязательной диагностикой Code 43 / Code 52 (+ UEFI Secure Boot) и откатом к резервному OEM INF при сбое |
 | `HDAudio.nvi` | Прямая установка `HDAudio\nvhda.inf` через `pnputil /add-driver` (таймаут 60 с) |
-| `PhysX.nvi` + legacy MSI | Декларативная генерация `PhysX\physx_manifest.json` на этапе сборки и нативное развёртывание файлов и ключей реестра x86/x64 с очисткой старых MSI по UpgradeCode |
+| `PhysX.nvi` + legacy MSI | Декларативная генерация `PhysX\physx_manifest.json` на этапе сборки и нативное развёртывание файлов, безопасное обновление `PATH` и ключей реестра x86/x64 с буферизованным удалением старых MSI |
 
 ---
 
 ## 3. Порядок шагов при сборке и запуске v2
 
-1. `scripts/build.py` применяет патч `nv_dispi.inf`, запускает **Phase Guard** по официальным `.nvi`, строит `physx_manifest.json`, пересобирает и подписывает `nv_disp.cat`, компилирует `src/setup_rust` и `src/sfx_rust`, удаляет `NVI2` и блоат-пакеты и упаковывает всё в единый подписанный `.exe`.
-2. При запуске `src/sfx_rust` в многопоточном режиме (`sevenz-turbo`) проверяет мьютексы единого экземпляра, распаковывает архив в `%SystemDrive%\NVIDIA\OpenFrankenDriver\<ver>` и передаёт управление подписанному `setup.exe`.
+1. `scripts/build.py` применяет патч `nv_dispi.inf`, чистит `CopyINF` и телеметрию по всем `Display.Driver/*.inf`, запускает **Phase Guard**, строит `physx_manifest.json`, пересобирает и подписывает `nv_disp.cat`, компилирует `src/setup_rust` и `src/sfx_rust`, удаляет `NVI2` и блоат-пакеты и упаковывает всё в единый подписанный `.exe`.
+2. При запуске `src/sfx_rust` в многопоточном режиме (`sevenz-turbo`) удерживает `Local\OpenFrankenDriver_SFXMutex` до захвата `Local\OpenFrankenDriver_SetupMutex`, распаковывает архив в `%SystemDrive%\NVIDIA\OpenFrankenDriver\<ver>` с маркером `.ofd_sfx_unpack` и передаёт управление подписанному `setup.exe`.
 3. Все действия установщика протоколируются в `%ProgramData%\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`).

@@ -16,100 +16,16 @@ use std::time::Instant;
 
 use sevenz_turbo::{ArchiveEntry, ArchiveLimits, ArchiveReader, NtTime, Password, ReadAt};
 
-type HWND = *mut c_void;
-type HINSTANCE = *mut c_void;
-type HICON = *mut c_void;
-type HCURSOR = *mut c_void;
-type HBRUSH = *mut c_void;
-type HDC = *mut c_void;
-type HBITMAP = *mut c_void;
-type HGDIOBJ = *mut c_void;
-type HFONT = *mut c_void;
-type HPEN = *mut c_void;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct RECT {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-impl RECT {
-    fn w(self) -> i32 {
-        self.right - self.left
-    }
-    fn h(self) -> i32 {
-        self.bottom - self.top
-    }
-}
-
-#[repr(C)]
-struct POINT {
-    x: i32,
-    y: i32,
-}
-
-#[repr(C)]
-struct MSG {
-    hwnd: HWND,
-    message: u32,
-    wParam: usize,
-    lParam: isize,
-    time: u32,
-    pt: POINT,
-}
-
-#[repr(C)]
-struct WNDCLASSEXW {
-    cbSize: u32,
-    style: u32,
-    lpfnWndProc: Option<unsafe extern "system" fn(HWND, u32, usize, isize) -> isize>,
-    cbClsExtra: i32,
-    cbWndExtra: i32,
-    hInstance: HINSTANCE,
-    hIcon: HICON,
-    hCursor: HCURSOR,
-    hbrBackground: HBRUSH,
-    lpszMenuName: *const u16,
-    lpszClassName: *const u16,
-    hIconSm: HICON,
-}
-
-#[repr(C)]
-struct PAINTSTRUCT {
-    hdc: HDC,
-    fErase: i32,
-    rcPaint: RECT,
-    fRestore: i32,
-    fIncUpdate: i32,
-    rgbReserved: [u8; 32],
-}
-
-#[repr(C)]
-struct MONITORINFO {
-    cbSize: u32,
-    rcMonitor: RECT,
-    rcWork: RECT,
-    dwFlags: u32,
-}
-
-#[repr(C)]
-struct CREATESTRUCT {
-    lpCreateParams: *mut c_void,
-    hInstance: HINSTANCE,
-    hMenu: *mut c_void,
-    hwndParent: HWND,
-    cy: i32,
-    cx: i32,
-    y: i32,
-    x: i32,
-    style: i32,
-    lpszName: *const u16,
-    lpszClass: *const u16,
-    dwExStyle: u32,
-}
+use ofd_core::constants::{
+    has_silent_flag, OFD_MAGIC_END, OFD_MAGIC_START, SETUP_MUTEX, SFX_MUTEX, SFX_UNPACK_MARKER,
+};
+use ofd_core::gdi_shared::{
+    clamp_dpi_for_canvas, draw_close_x_glyph, draw_frame_rect, draw_text_w as draw_text,
+    fill_rect_opaque as fill_rect, get_monitor_work_area, text_width, KATA_5X7_16,
+};
+use ofd_core::i18n::{init_from_args, is_ru, tr};
+use ofd_core::retry::retry_io;
+use ofd_core::win_types::*;
 
 extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
@@ -155,9 +71,6 @@ extern "system" {
     ) -> i32;
     fn GetSystemMetrics(nIndex: i32) -> i32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
-    fn MonitorFromWindow(hwnd: HWND, dwFlags: u32) -> *mut c_void;
-    fn GetMonitorInfoW(hMonitor: *mut c_void, lpmi: *mut MONITORINFO) -> i32;
-    fn SystemParametersInfoW(uiAction: u32, uiParam: u32, pvParam: *mut c_void, fWinIni: u32) -> i32;
     fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
     fn KillTimer(hWnd: HWND, uIDEvent: usize) -> i32;
     fn PostMessageW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> i32;
@@ -170,11 +83,9 @@ extern "system" {
         lpTotalNumberOfBytes: *mut u64,
         lpTotalNumberOfFreeBytes: *mut u64,
     ) -> i32;
-    fn GetUserDefaultUILanguage() -> u16;
-    fn CreateMutexW(lpMutexAttributes: *const c_void, bInitialOwner: i32, lpName: *const u16) -> *mut c_void;
     fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> *mut c_void;
     fn CloseHandle(hObject: *mut c_void) -> i32;
-    fn GetLastError() -> u32;
+    fn SetFileAttributesW(lpFileName: *const u16, dwFileAttributes: u32) -> i32;
     fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
 
     fn CreateCompatibleDC(hdc: HDC) -> HDC;
@@ -193,13 +104,7 @@ extern "system" {
         y1: i32,
         rop: u32,
     ) -> i32;
-    fn CreateSolidBrush(color: u32) -> HBRUSH;
-    fn CreatePen(iStyle: i32, cWidth: i32, color: u32) -> HPEN;
-    fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
-    fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> i32;
-    fn LineTo(hdc: HDC, x: i32, y: i32) -> i32;
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-    fn SetTextColor(hdc: HDC, color: u32) -> u32;
     fn CreateFontW(
         cHeight: i32,
         cWidth: i32,
@@ -216,24 +121,12 @@ extern "system" {
         iPitchAndFamily: u32,
         pszFaceName: *const u16,
     ) -> HFONT;
-    fn DrawTextW(
-        hdc: HDC,
-        lpchText: *const u16,
-        cchText: i32,
-        lprc: *mut RECT,
-        format: u32,
-    ) -> i32;
-    fn GetTextExtentPoint32W(hdc: HDC, lpString: *const u16, c: i32, psizl: *mut POINT) -> i32;
     fn DwmSetWindowAttribute(
         hwnd: HWND,
         dwAttribute: u32,
         pvAttribute: *const c_void,
         cbAttribute: u32,
     ) -> i32;
-}
-
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
 const WM_CREATE: u32 = 0x0001;
@@ -262,7 +155,6 @@ const SM_CYSCREEN: i32 = 1;
 const IDC_HAND: usize = 32649;
 const IDC_ARROW: usize = 32512;
 const TRANSPARENT: i32 = 1;
-const PS_SOLID: i32 = 0;
 const DT_LEFT: u32 = 0x0000_0000;
 const DT_VCENTER: u32 = 0x0000_0004;
 const DT_SINGLELINE: u32 = 0x0000_0020;
@@ -289,35 +181,9 @@ const COL_WHITE: u32 = rgb(244, 246, 248);
 const COL_RED: u32 = rgb(166, 40, 44);
 const COL_RED_HOVER: u32 = rgb(198, 50, 55);
 
-static LANG_IS_RU: AtomicBool = AtomicBool::new(true);
-
-fn init_lang(args: &[String]) {
-    for a in args {
-        if a.eq_ignore_ascii_case("--lang=en") || a.eq_ignore_ascii_case("/lang=en") {
-            LANG_IS_RU.store(false, Ordering::Relaxed);
-            return;
-        }
-        if a.eq_ignore_ascii_case("--lang=ru") || a.eq_ignore_ascii_case("/lang=ru") {
-            LANG_IS_RU.store(true, Ordering::Relaxed);
-            return;
-        }
-    }
-    let primary = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
-    LANG_IS_RU.store(primary == 0x19, Ordering::Relaxed);
-}
-
-#[inline]
-fn tr(ru: &'static str, en: &'static str) -> &'static str {
-    if LANG_IS_RU.load(Ordering::Relaxed) { ru } else { en }
-}
-
 fn expand_system_drive(raw: &str) -> String {
     let sys_drv = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
     raw.replace("%SystemDrive%", &sys_drv).replace("%systemdrive%", &sys_drv)
-}
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 struct SfxMeta {
@@ -439,33 +305,42 @@ fn inspect_sfx_exe(exe_path: &Path) -> Result<SfxMeta, String> {
         .saturating_add(next_offset)
         .saturating_add(next_size);
     let max_avail = file_len - archive_offset;
-    let archive_len = declared_len.min(max_avail);
+    if declared_len > max_avail {
+        return Err(tr(
+            "Файл установщика повреждён или скачан не полностью (усечён 7z-архив).",
+            "Installer executable is corrupted or incomplete (truncated 7z archive).",
+        ).to_string());
+    }
+    let archive_len = declared_len;
 
     // Optional SFX config block between PE end and 7z signature: `;!@OFD@!1\n...\n;!@OFD_END@!`
     let mut version = parse_version_from_exe_name(exe_path);
     let sys_drv = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-    let mut install_dir = PathBuf::from(format!(r"{sys_drv}\NVIDIA\OpenFrankenDriver\{version}"));
+    let mut explicit_dir: Option<PathBuf> = None;
 
     let meta_slice = &overlay[..rel_7z];
-    if let Ok(meta_txt) = std::str::from_utf8(meta_slice) {
-        if let Some(start) = meta_txt.find(";!@OFD@!1") {
-            let sub = &meta_txt[start..];
-            let body = sub.split(";!@OFD_END@!").next().unwrap_or(sub);
-            for line in body.lines() {
-                let line = line.trim();
-                if let Some(v) = line.strip_prefix("version=") {
-                    if !v.trim().is_empty() {
-                        version = v.trim().to_string();
-                    }
-                } else if let Some(d) = line.strip_prefix("install_dir=") {
-                    let expanded = expand_system_drive(d.trim());
-                    if !expanded.is_empty() {
-                        install_dir = PathBuf::from(expanded);
-                    }
+    let meta_txt = String::from_utf8_lossy(meta_slice);
+    let start_tag = std::str::from_utf8(OFD_MAGIC_START).unwrap_or(";!@OFD@!1");
+    let end_tag = std::str::from_utf8(OFD_MAGIC_END).unwrap_or(";!@OFD_END@!");
+    if let Some(start) = meta_txt.find(start_tag) {
+        let sub = &meta_txt[start..];
+        let body = sub.split(end_tag).next().unwrap_or(sub);
+        for line in body.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("version=") {
+                if !v.trim().is_empty() {
+                    version = v.trim().to_string();
+                }
+            } else if let Some(d) = line.strip_prefix("install_dir=") {
+                let expanded = expand_system_drive(d.trim());
+                if !expanded.is_empty() {
+                    explicit_dir = Some(PathBuf::from(expanded));
                 }
             }
         }
     }
+    let install_dir = explicit_dir
+        .unwrap_or_else(|| PathBuf::from(format!(r"{sys_drv}\NVIDIA\OpenFrankenDriver\{version}")));
 
     Ok(SfxMeta {
         version,
@@ -507,12 +382,35 @@ impl ReadAt for SliceReadAt {
     }
 }
 
+fn is_windows_reserved_component(part: &str) -> bool {
+    if part.contains(':')
+        || part.ends_with(' ')
+        || part.ends_with('.')
+        || part.chars().any(|ch| (ch as u32) < 0x20 || matches!(ch, '<' | '>' | '|' | '?' | '*'))
+    {
+        return true;
+    }
+    let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
 fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf, String> {
     let norm = entry_name.replace('\\', "/");
     let mut out = dest.to_path_buf();
     for c in Path::new(&norm).components() {
         match c {
-            Component::Normal(p) => out.push(p),
+            Component::Normal(p) => {
+                let s = p.to_string_lossy();
+                if is_windows_reserved_component(&s) {
+                    return Err(format!("{}: {entry_name}", tr("Небезопасное имя файла в архиве", "Unsafe archive filename")));
+                }
+                out.push(p);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(format!("{}: {entry_name}", tr("Небезопасный путь в архиве", "Unsafe archive entry path")));
@@ -526,13 +424,33 @@ fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf, String> {
 }
 
 fn clear_readonly_if_exists(path: &Path) {
-    if let Ok(meta) = fs::metadata(path) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
+    if path.exists() {
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+        let w = to_wide(&path.to_string_lossy());
+        unsafe {
+            let _ = SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+        }
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
         }
     }
+}
+
+fn write_all_retry(out: &mut File, buf: &[u8]) -> io::Result<()> {
+    let mut written = 0usize;
+    while written < buf.len() {
+        match retry_io(|| out.write(&buf[written..])) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")),
+            Ok(k) => written += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn nt_to_system_time(nt: NtTime) -> Option<std::time::SystemTime> {
@@ -565,24 +483,11 @@ struct UiShared {
     total_bytes: AtomicU64,
     cancel: AtomicBool,
     done: AtomicBool,
+    succeeded: AtomicBool,
 }
 
 fn log_sfx_line(msg: &str) {
-    let prog_data = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let sys_drv = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-            PathBuf::from(format!(r"{sys_drv}\ProgramData"))
-        });
-    let primary = prog_data.join("OpenFrankenDriver");
-    let log_path = if fs::create_dir_all(&primary).is_ok() {
-        primary.join("setup.log")
-    } else {
-        std::env::temp_dir().join("OpenFrankenDriver_setup.log")
-    };
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(f, "[SFX] {msg}");
-    }
+    ofd_core::logging::log_line(&format!("[SFX] {msg}"));
 }
 
 fn check_free_disk_space(target_dir: &Path, required_bytes: u64) -> Result<(), String> {
@@ -599,7 +504,7 @@ fn check_free_disk_space(target_dir: &Path, required_bytes: u64) -> Result<(), S
     if ok != 0 && avail < required_bytes {
         let need_mb = (required_bytes / (1024 * 1024)).max(1);
         let avail_mb = avail / (1024 * 1024);
-        return Err(if LANG_IS_RU.load(Ordering::Relaxed) {
+        return Err(if is_ru() {
             format!(
                 "Недостаточно свободного места на диске для распаковки {}.\nТребуется: ~{} МБ (с запасом), доступно: {} МБ.",
                 probe.display(), need_mb, avail_mb
@@ -620,21 +525,13 @@ fn acquire_sfx_single_instance() -> Result<*mut c_void, String> {
         "OpenFrankenDriver extractor or setup is already running.",
     );
     unsafe {
-        let setup_m = OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, to_wide(r"Local\OpenFrankenDriver_SetupMutex").as_ptr());
+        let setup_m = OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, to_wide(SETUP_MUTEX).as_ptr());
         if !setup_m.is_null() {
             CloseHandle(setup_m);
             return Err(err_msg.to_string());
         }
-        let sfx_m = CreateMutexW(std::ptr::null(), 0, to_wide(r"Local\OpenFrankenDriver_SFXMutex").as_ptr());
-        if sfx_m.is_null() {
-            return Err("CreateMutexW failed".to_string());
-        }
-        if GetLastError() == 183 /* ERROR_ALREADY_EXISTS */ {
-            CloseHandle(sfx_m);
-            return Err(err_msg.to_string());
-        }
-        Ok(sfx_m)
     }
+    ofd_core::logging::acquire_single_instance_mutex(SFX_MUTEX).map_err(|()| err_msg.to_string())
 }
 
 fn extract_archive(
@@ -667,6 +564,12 @@ fn extract_archive(
     let required = total.saturating_add(256 * 1024 * 1024);
     check_free_disk_space(&meta.install_dir, required)?;
 
+    let existed_before = meta.install_dir.exists();
+    let dir_empty = existed_before
+        && fs::read_dir(&meta.install_dir)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+    let already_sfx_owned = meta.install_dir.join(SFX_UNPACK_MARKER).is_file();
     fs::create_dir_all(&meta.install_dir).map_err(|e| {
         format!(
             "{} {}: {e}",
@@ -674,6 +577,9 @@ fn extract_archive(
             meta.install_dir.display()
         )
     })?;
+    if !existed_before || dir_empty || already_sfx_owned {
+        let _ = fs::write(meta.install_dir.join(SFX_UNPACK_MARKER), b"1\n");
+    }
 
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     created_dirs.insert(meta.install_dir.clone());
@@ -691,7 +597,7 @@ fn extract_archive(
 
         if entry.is_directory() {
             if created_dirs.insert(dest_path.clone()) {
-                fs::create_dir_all(&dest_path)?;
+                retry_io(|| fs::create_dir_all(&dest_path))?;
             }
             return Ok(true);
         }
@@ -716,12 +622,15 @@ fn extract_archive(
         }
         if let Some(parent) = dest_path.parent() {
             if created_dirs.insert(parent.to_path_buf()) {
-                fs::create_dir_all(parent)?;
+                retry_io(|| fs::create_dir_all(parent))?;
             }
         }
         clear_readonly_if_exists(&dest_path);
 
-        let mut out = File::create(&dest_path)?;
+        let mut out = retry_io(|| {
+            clear_readonly_if_exists(&dest_path);
+            File::create(&dest_path)
+        })?;
         loop {
             if shared.cancel.load(Ordering::Relaxed) {
                 cancelled = true;
@@ -731,7 +640,7 @@ fn extract_archive(
             if n == 0 {
                 break;
             }
-            out.write_all(&copy_buf[..n])?;
+            write_all_retry(&mut out, &copy_buf[..n])?;
             shared.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
         }
         out.flush()?;
@@ -757,11 +666,39 @@ struct AppState {
     shared: Arc<UiShared>,
 }
 
-/// Remove a half-extracted temporary package directory if cancelled or failed mid-way.
+/// Remove an SFX-owned temporary package directory (and empty parent) if cancelled, failed, or finished.
+/// Deletes the `.ofd_sfx_unpack` marker LAST so a partial/locked cleanup never revokes ownership.
 fn cleanup_partial_unpack_dir(dir: &Path) {
-    let norm = dir.to_string_lossy().to_ascii_lowercase();
-    if norm.contains(r"\nvidia\openfrankendriver\") && dir.is_dir() {
-        let _ = fs::remove_dir_all(dir);
+    let marker = dir.join(SFX_UNPACK_MARKER);
+    if !dir.is_dir() || !marker.is_file() {
+        return;
+    }
+    let mut all_ok = true;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p == marker {
+                continue;
+            }
+            if p.is_dir() {
+                if fs::remove_dir_all(&p).is_err() {
+                    all_ok = false;
+                }
+            } else {
+                clear_readonly_if_exists(&p);
+                if fs::remove_file(&p).is_err() {
+                    all_ok = false;
+                }
+            }
+        }
+    }
+    if all_ok {
+        clear_readonly_if_exists(&marker);
+        if fs::remove_file(&marker).is_ok() && fs::remove_dir(dir).is_ok() {
+            if let Some(parent) = dir.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
     }
 }
 
@@ -769,12 +706,6 @@ impl AppState {
     fn s(&self, px: i32) -> i32 {
         (px * self.dpi + 48) / 96
     }
-}
-
-unsafe fn fill_rect(hdc: HDC, rc: RECT, color: u32) {
-    let br = CreateSolidBrush(color);
-    FillRect(hdc, &rc, br);
-    DeleteObject(br as HGDIOBJ);
 }
 
 unsafe fn make_font(st: &AppState, pt: i32, weight: i32, mono: bool) -> HFONT {
@@ -797,56 +728,6 @@ unsafe fn make_font(st: &AppState, pt: i32, weight: i32, mono: bool) -> HFONT {
         0,
         wide.as_ptr(),
     )
-}
-
-unsafe fn text_width(hdc: HDC, font: HFONT, text: &str) -> i32 {
-    let old = SelectObject(hdc, font as HGDIOBJ);
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let mut sz = POINT { x: 0, y: 0 };
-    if !wide.is_empty() {
-        GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut sz);
-    }
-    SelectObject(hdc, old);
-    sz.x
-}
-
-unsafe fn draw_text(
-    hdc: HDC,
-    text: &str,
-    mut rc: RECT,
-    font: HFONT,
-    color: u32,
-    flags: u32,
-) {
-    let old = SelectObject(hdc, font as HGDIOBJ);
-    SetTextColor(hdc, color);
-    let wide = to_wide(text);
-    DrawTextW(hdc, wide.as_ptr(), -1, &mut rc, flags);
-    SelectObject(hdc, old);
-}
-
-// Mirrored 5x7 matrix katakana glyphs (matches main installer aesthetic, zero font dependency)
-const KATA_5X7: [[u8; 7]; 8] = [
-    [0b11111, 0b10000, 0b10010, 0b00010, 0b00010, 0b00100, 0b01000],
-    [0b00010, 0b00110, 0b01010, 0b10010, 0b00010, 0b00010, 0b00010],
-    [0b00100, 0b11111, 0b10001, 0b10000, 0b10000, 0b01000, 0b00110],
-    [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b11111],
-    [0b00100, 0b11111, 0b10100, 0b10100, 0b10100, 0b10010, 0b01001],
-    [0b00100, 0b11111, 0b00100, 0b11111, 0b00100, 0b00110, 0b01100],
-    [0b11111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-    [0b01010, 0b11111, 0b01010, 0b01010, 0b01000, 0b00100, 0b00010],
-];
-
-unsafe fn draw_frame_rect(hdc: HDC, rc: RECT, color: u32) {
-    let pen = CreatePen(PS_SOLID, 1, color);
-    let old_p = SelectObject(hdc, pen as HGDIOBJ);
-    MoveToEx(hdc, rc.left, rc.top, std::ptr::null_mut());
-    LineTo(hdc, rc.right - 1, rc.top);
-    LineTo(hdc, rc.right - 1, rc.bottom - 1);
-    LineTo(hdc, rc.left, rc.bottom - 1);
-    LineTo(hdc, rc.left, rc.top);
-    SelectObject(hdc, old_p);
-    DeleteObject(pen as HGDIOBJ);
 }
 
 unsafe fn render_sfx_03e(hdc: HDC, cw: i32, ch: i32, st: &mut AppState) {
@@ -874,7 +755,7 @@ unsafe fn render_sfx_03e(hdc: HDC, cw: i32, ch: i32, st: &mut AppState) {
                 2 => rgb(25, 42, 22),
                 _ => rgb(19, 31, 18),
             };
-            let g = KATA_5X7[((i as usize) * 3 + (k as usize) + (t * 3.0) as usize) % KATA_5X7.len()];
+            let g = KATA_5X7_16[((i as usize) * 3 + (k as usize) + (t * 3.0) as usize) % 8];
             for (r, &row_bits) in g.iter().enumerate() {
                 for c_i in 0..5 {
                     if (row_bits >> (4 - c_i)) & 1 != 0 {
@@ -915,19 +796,7 @@ unsafe fn render_sfx_03e(hdc: HDC, cw: i32, ch: i32, st: &mut AppState) {
         close_rc,
         if st.hover_close { COL_RED_HOVER } else { COL_RED },
     );
-    {
-        let xp = CreatePen(PS_SOLID, st.s(2).max(1), COL_WHITE);
-        let old_xp = SelectObject(hdc, xp as HGDIOBJ);
-        let mx = (close_rc.left + close_rc.right) / 2;
-        let my = (close_rc.top + close_rc.bottom) / 2;
-        let d = st.s(4);
-        MoveToEx(hdc, mx - d, my - d, std::ptr::null_mut());
-        LineTo(hdc, mx + d + 1, my + d + 1);
-        MoveToEx(hdc, mx + d, my - d, std::ptr::null_mut());
-        LineTo(hdc, mx - d - 1, my + d + 1);
-        SelectObject(hdc, old_xp);
-        DeleteObject(xp as HGDIOBJ);
-    }
+    draw_close_x_glyph(hdc, close_rc, st.s(4), st.s(2), COL_WHITE);
 
     let f_path = make_font(st, 10, FW_BOLD, true);
     let f_log = make_font(st, 9, FW_NORMAL, true);
@@ -1105,37 +974,8 @@ fn pt_in_rect(rc: RECT, x: i32, y: i32) -> bool {
     x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
 }
 
-unsafe fn get_monitor_work_area(hwnd: HWND) -> RECT {
-    if !hwnd.is_null() {
-        let hmon = MonitorFromWindow(hwnd, 2);
-        if !hmon.is_null() {
-            let mut mi: MONITORINFO = std::mem::zeroed();
-            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(hmon, &mut mi) != 0 && mi.rcWork.w() > 0 && mi.rcWork.h() > 0 {
-                return mi.rcWork;
-            }
-        }
-    }
-    let mut work = RECT::default();
-    if SystemParametersInfoW(0x0030, 0, &mut work as *mut RECT as *mut c_void, 0) != 0
-        && work.w() > 0
-        && work.h() > 0
-    {
-        return work;
-    }
-    RECT {
-        left: 0,
-        top: 0,
-        right: GetSystemMetrics(SM_CXSCREEN).max(640),
-        bottom: GetSystemMetrics(SM_CYSCREEN).max(480),
-    }
-}
-
 fn clamp_dpi_to_work(raw_dpi: i32, work_rc: RECT) -> i32 {
-    let raw = if raw_dpi > 0 { raw_dpi } else { 96 };
-    let max_w = (work_rc.w().max(320) * 94 * 96) / (100 * 520);
-    let max_h = (work_rc.h().max(180) * 94 * 96) / (100 * 156);
-    raw.min(max_w.min(max_h).max(68)).max(68)
+    clamp_dpi_for_canvas(raw_dpi, work_rc, 520, 156, 68)
 }
 
 unsafe fn recenter_and_fit_window(hwnd: HWND, st: &mut AppState, raw_hint: i32, force_center: bool) {
@@ -1248,7 +1088,7 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam as i16) as i32;
             let y = ((lparam >> 16) as i16) as i32;
             if pt_in_rect(st.close_rect, x, y) {
-                st.shared.cancel.store(true, Ordering::Relaxed);
+                st.shared.cancel.store(true, Ordering::Release);
                 DestroyWindow(hwnd);
                 return 0;
             }
@@ -1256,7 +1096,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             InvalidateRect(hwnd, std::ptr::null(), 0);
-            if st.shared.done.load(Ordering::Relaxed) {
+            if st.shared.done.load(Ordering::Acquire) {
                 AllowSetForegroundWindow(0xFFFF_FFFF);
                 DestroyWindow(hwnd);
             }
@@ -1275,7 +1115,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_CLOSE => {
-            st.shared.cancel.store(true, Ordering::Relaxed);
+            st.shared.cancel.store(true, Ordering::Release);
             DestroyWindow(hwnd);
             0
         }
@@ -1297,6 +1137,7 @@ fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>)
         total_bytes: AtomicU64::new(1),
         cancel: AtomicBool::new(false),
         done: AtomicBool::new(false),
+        succeeded: AtomicBool::new(false),
     });
 
     let state = Box::new(AppState {
@@ -1377,10 +1218,15 @@ fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>)
             archive_len: meta.archive_len,
         };
         let handle = std::thread::spawn(move || {
-            if let Err(e) = extract_archive(&exe_path, &meta_bg, &shared_bg) {
-                log_sfx_line(&format!("Extract failed: {e}"));
-                if let Ok(mut err_g) = shared_bg.error.lock() {
-                    *err_g = Some(e);
+            match extract_archive(&exe_path, &meta_bg, &shared_bg) {
+                Ok(()) => {
+                    shared_bg.succeeded.store(true, Ordering::Release);
+                }
+                Err(e) => {
+                    log_sfx_line(&format!("Extract failed: {e}"));
+                    if let Ok(mut err_g) = shared_bg.error.lock() {
+                        *err_g = Some(e);
+                    }
                 }
             }
             shared_bg.done.store(true, Ordering::Release);
@@ -1397,8 +1243,9 @@ fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>)
         handle
     };
 
-    if shared.cancel.load(Ordering::Relaxed) {
-        let _ = bg_handle.join();
+    let _ = bg_handle.join();
+
+    if shared.cancel.load(Ordering::Acquire) {
         cleanup_partial_unpack_dir(&meta.install_dir);
         return 1;
     }
@@ -1406,7 +1253,6 @@ fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>)
         if let Some(ref err) = *guard {
             let err_msg = err.clone();
             drop(guard);
-            let _ = bg_handle.join();
             cleanup_partial_unpack_dir(&meta.install_dir);
             unsafe {
                 MessageBoxW(
@@ -1429,13 +1275,36 @@ fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>)
         .args(&forwarded_args)
         .spawn()
     {
-        Ok(child) => {
+        Ok(mut child) => {
             unsafe {
                 AllowSetForegroundWindow(child.id());
+            }
+            // Hold _sfx_mutex alive up to 15s until setup.exe acquires OpenFrankenDriver_SetupMutex (or exits),
+            // eliminating the single-instance race window between SFX exit and setup startup.
+            let setup_mutex_w = to_wide(SETUP_MUTEX);
+            for _ in 0..600 {
+                unsafe {
+                    let h = OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, setup_mutex_w.as_ptr());
+                    if !h.is_null() {
+                        CloseHandle(h);
+                        break;
+                    }
+                }
+                if let Ok(Some(st)) = child.try_wait() {
+                    if !st.success() {
+                        let code = st.code().unwrap_or(1);
+                        log_sfx_line(&format!("setup.exe exited early with code {code} before acquiring SETUP_MUTEX"));
+                        cleanup_partial_unpack_dir(&meta.install_dir);
+                        return code;
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
             }
             0
         }
         Err(e) => {
+            cleanup_partial_unpack_dir(&meta.install_dir);
             unsafe {
                 MessageBoxW(
                     std::ptr::null_mut(),
@@ -1456,13 +1325,9 @@ fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>)
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    init_lang(&args);
+    init_from_args(&args);
 
-    let is_silent = args.iter().any(|a| {
-        a.eq_ignore_ascii_case("--silent")
-            || a.eq_ignore_ascii_case("-s")
-            || a.eq_ignore_ascii_case("/silent")
-    });
+    let is_silent = has_silent_flag(&args);
 
     let _sfx_mutex = match acquire_sfx_single_instance() {
         Ok(h) => h,
@@ -1485,6 +1350,7 @@ fn main() {
     let exe_path = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
+            log_sfx_line(&format!("current_exe failed: {e}"));
             if !is_silent {
                 unsafe {
                     MessageBoxW(
@@ -1502,6 +1368,7 @@ fn main() {
     let meta = match inspect_sfx_exe(&exe_path) {
         Ok(m) => m,
         Err(e) => {
+            log_sfx_line(&format!("inspect_sfx_exe failed: {e}"));
             if !is_silent {
                 unsafe {
                     MessageBoxW(
@@ -1525,6 +1392,7 @@ fn main() {
             total_bytes: AtomicU64::new(1),
             cancel: AtomicBool::new(false),
             done: AtomicBool::new(false),
+            succeeded: AtomicBool::new(false),
         });
         if let Err(e) = extract_archive(&exe_path, &meta, &shared) {
             log_sfx_line(&format!("Silent extract failed: {e}"));
@@ -1538,8 +1406,12 @@ fn main() {
             .status()
         {
             Ok(st) => st.code().unwrap_or(0),
-            Err(_) => 1,
+            Err(e) => {
+                log_sfx_line(&format!("Silent setup.exe launch failed: {e}"));
+                1
+            }
         };
+        cleanup_partial_unpack_dir(&meta.install_dir);
         std::process::exit(code);
     }
 
@@ -1609,6 +1481,41 @@ mod tests {
     }
 
     #[test]
+    fn safe_join_blocks_reserved_names_and_ads_and_rejects_truncated_7z() {
+        let base = Path::new(r"C:\Temp\ofd_test");
+        assert!(safe_join(base, "Display.Driver/foo.txt:ads").is_err());
+        assert!(safe_join(base, "CON").is_err());
+        assert!(safe_join(base, "Display.Driver/NUL.txt").is_err());
+        assert!(safe_join(base, "bad_trailing.").is_err());
+        assert!(safe_join(base, "Display.Driver/nv_dispi.inf").is_ok());
+
+        let dir = std::env::temp_dir().join(format!("ofd_trunc_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut pe = vec![0u8; 512];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0x70u16.to_le_bytes());
+        let sec = 0x80 + 24 + 0x70;
+        pe[sec + 16..sec + 20].copy_from_slice(&256u32.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&256u32.to_le_bytes());
+        let m = decode_7z_magic();
+        let mut trunc_7z = [0u8; 40];
+        trunc_7z[0..6].copy_from_slice(&m);
+        trunc_7z[12..20].copy_from_slice(&1000u64.to_le_bytes());
+        trunc_7z[20..28].copy_from_slice(&500u64.to_le_bytes());
+        let trunc_exe = dir.join("trunc.exe");
+        let mut all = pe;
+        all.extend_from_slice(&trunc_7z);
+        fs::write(&trunc_exe, all).unwrap();
+        assert!(inspect_sfx_exe(&trunc_exe).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore]
     fn render_sfx_03e_screenshot() {
         #[repr(C)]
@@ -1657,6 +1564,7 @@ mod tests {
             total_bytes: AtomicU64::new(645 * 1024 * 1024),
             cancel: AtomicBool::new(false),
             done: AtomicBool::new(false),
+            succeeded: AtomicBool::new(false),
         });
         let mut st = AppState {
             install_dir_str: r"C:\NVIDIA\OpenFrankenDriver\621.40".to_string(),
@@ -1765,11 +1673,34 @@ mod tests {
     #[test]
     #[ignore]
     fn verify_real_monolithic_exe_extracts() {
-        let exe = Path::new(r"C:\drivers\OpenFrankenDriver_v2_Beta_621.40.exe");
+        let exe = std::env::var_os("OFD_TEST_EXE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| {
+                let mut cands: Vec<PathBuf> = Vec::new();
+                for dir in [Path::new(r"C:\drivers"), Path::new(".."), Path::new("../..")] {
+                    if let Ok(rd) = fs::read_dir(dir) {
+                        for ent in rd.flatten() {
+                            let p = ent.path();
+                            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                                if name.starts_with("OpenFrankenDriver_v2_Beta_") && name.ends_with(".exe") {
+                                    cands.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                cands.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+                cands.pop().unwrap_or_else(|| PathBuf::from(r"C:\drivers\OpenFrankenDriver_v2_Beta_621.40.exe"))
+            });
         assert!(exe.is_file(), "Monolithic exe missing: {}", exe.display());
-        let meta = inspect_sfx_exe(exe).expect("inspect_sfx_exe failed on signed monolithic exe");
-        assert_eq!(meta.version, "621.40");
-        assert_eq!(meta.install_dir, PathBuf::from(r"C:\NVIDIA\OpenFrankenDriver\621.40"));
+        let meta = inspect_sfx_exe(&exe).expect("inspect_sfx_exe failed on signed monolithic exe");
+        assert!(!meta.version.is_empty(), "empty OFD metadata version");
+        assert!(
+            meta.install_dir.to_string_lossy().ends_with(&format!(r"\NVIDIA\OpenFrankenDriver\{}", meta.version)),
+            "unexpected install_dir: {}",
+            meta.install_dir.display()
+        );
 
         let out_dir = std::env::temp_dir().join("ofd_verify_turbo_extract");
         let _ = fs::remove_dir_all(&out_dir);
@@ -1781,6 +1712,7 @@ mod tests {
             total_bytes: AtomicU64::new(1),
             cancel: AtomicBool::new(false),
             done: AtomicBool::new(false),
+            succeeded: AtomicBool::new(false),
         });
         let extract_meta = SfxMeta {
             version: meta.version.clone(),
@@ -1790,14 +1722,14 @@ mod tests {
         };
 
         let t0 = std::time::Instant::now();
-        extract_archive(exe, &extract_meta, &shared).expect("sevenz-turbo full extraction failed");
+        extract_archive(&exe, &extract_meta, &shared).expect("sevenz-turbo full extraction failed");
         let elapsed = t0.elapsed().as_secs_f64();
 
         assert!(out_dir.join("setup.exe").is_file(), "setup.exe missing after extract");
         assert!(out_dir.join("Display.Driver").join("nv_dispi.inf").is_file(), "nv_dispi.inf missing");
         assert!(out_dir.join("PhysX").join("physx_manifest.json").is_file(), "physx_manifest.json missing");
         let pkg_meta = fs::read_to_string(out_dir.join("Showcase").join("package_meta.json")).expect("package_meta.json");
-        assert!(pkg_meta.contains("621.40"), "package_meta.json unexpected: {pkg_meta}");
+        assert!(pkg_meta.contains(&meta.version), "package_meta.json missing version {}: {pkg_meta}", meta.version);
 
         let bytes_done = shared.bytes_done.load(Ordering::Relaxed);
         let total_bytes = shared.total_bytes.load(Ordering::Relaxed);

@@ -1,0 +1,812 @@
+//! Abstraction layer for OS side-effects (Registry, SetupAPI, Processes, Services, Filesystem).
+//! Enables `--dry-run` simulation and isolated unit tests of `installer` / `uninstaller` / `physx_manifest`.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::gpu::{self, PackageMeta};
+use crate::shortcut;
+use crate::win32::{self, RegView};
+
+pub use ofd_core::constants::ARP_KEY_PATH;
+
+pub trait SystemOps {
+    fn reg_key_exists(&self, full_path: &str, view: RegView) -> bool;
+    fn reg_value_exists(&self, full_path: &str, value_name: &str, view: RegView) -> bool;
+    fn reg_read_string(&self, full_path: &str, value_name: &str, view: RegView) -> Option<String>;
+    fn reg_read_string_checked(&self, full_path: &str, value_name: &str, view: RegView) -> Result<Option<String>, i32>;
+    fn reg_read_dword(&self, full_path: &str, value_name: &str, view: RegView) -> Option<u32>;
+    fn reg_set_dword(&self, full_path: &str, value_name: &str, val: u32, view: RegView) -> Result<(), String>;
+    fn reg_ensure_key(&self, full_path: &str, view: RegView) -> Result<(), String>;
+    fn reg_set_string(&self, full_path: &str, value_name: &str, val: &str, view: RegView) -> Result<(), String>;
+    fn reg_set_expand_string(&self, full_path: &str, value_name: &str, val: &str, view: RegView) -> Result<(), String>;
+    fn reg_set_multi_sz(&self, full_path: &str, value_name: &str, items: &[&str], view: RegView) -> Result<(), String>;
+    fn reg_delete_value(&self, full_path: &str, value_name: &str, view: RegView);
+    fn reg_delete_tree(&self, full_path: &str, view: RegView);
+    fn reg_enum_subkeys(&self, full_path: &str, view: RegView) -> Vec<String>;
+    fn broadcast_env_change(&self);
+
+    fn is_safe_mode(&self) -> bool;
+    fn read_windows_diag_info(&self) -> (String, String, Option<u32>);
+    fn run_hidden_timeout_with_ticks(
+        &self,
+        exe: &Path,
+        args: &[&str],
+        timeout_ms: u32,
+        on_tick: &mut dyn FnMut(u64),
+    ) -> Result<(i32, String, bool), String>;
+    fn run_hidden_timeout(&self, exe: &Path, args: &[&str], timeout_ms: u32) -> Result<(i32, String, bool), String> {
+        self.run_hidden_timeout_with_ticks(exe, args, timeout_ms, &mut |_| {})
+    }
+    fn terminate_processes_by_name(&self, exe_name: &str);
+    fn stop_service(&self, service_name: &str, timeout_ms: u64);
+    fn start_service(&self, service_name: &str, timeout_ms: u64) -> bool;
+
+    fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)>;
+    fn has_active_nvidia_display_driver(&self) -> bool;
+    fn check_and_fix_msi_interrupt_mode(&self) -> bool;
+    fn remove_phantom_nvidia_devices(&self) -> usize;
+    fn remove_dangling_root_devices(&self, prefixes: &[&str]) -> usize;
+    fn resolve_driver_store_location(&self, inf_path: &str) -> Option<PathBuf>;
+    fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]);
+
+    fn select_display_inf(&self, display_dir: &Path, hwids: &[String], mutant_hwids: &[String]) -> PathBuf;
+    fn snapshot_oem_infs(&self, windows_inf_dir: &Path) -> BTreeSet<String>;
+    fn find_nvidia_oem_infs(&self, windows_inf_dir: &Path) -> Vec<String>;
+    fn find_nvidia_display_oem_infs(&self, windows_inf_dir: &Path) -> Vec<String>;
+
+    fn sh_folder_path(&self, csidl: i32) -> Option<PathBuf>;
+    fn program_files_64(&self) -> PathBuf;
+    fn program_files_x86(&self) -> PathBuf;
+    fn program_data_dir(&self) -> PathBuf;
+    fn system_directory(&self) -> PathBuf;
+    fn syswow_directory(&self) -> PathBuf;
+    fn windows_inf_dir(&self) -> PathBuf;
+    fn temp_dir(&self) -> PathBuf;
+    fn current_exe_path(&self) -> Option<PathBuf>;
+
+    fn path_is_file(&self, p: &Path) -> bool;
+    fn path_is_dir(&self, p: &Path) -> bool;
+    fn create_dir_all(&self, p: &Path) -> Result<(), String>;
+    fn copy_file(&self, src: &Path, dst: &Path) -> Result<u64, String>;
+    fn read_to_string(&self, p: &Path) -> Result<String, String>;
+    fn remove_file(&self, p: &Path) -> Result<(), String>;
+    fn remove_dir(&self, p: &Path) -> Result<(), String>;
+    fn remove_dir_all(&self, p: &Path) -> Result<(), String>;
+    fn list_dir_paths(&self, p: &Path) -> Vec<PathBuf>;
+    fn dir_entries_mtime(&self, p: &Path) -> Vec<(PathBuf, std::time::SystemTime)>;
+
+    fn create_shortcut(&self, lnk: &Path, target: &Path, work: &Path, icon: &Path, desc: &str) -> Result<(), String>;
+    fn remove_matching_shortcuts(&self, dir: &Path);
+    fn remove_nvcpl_shortcuts(&self, dir: &Path);
+    fn sh_notify_assoc_changed(&self);
+    fn log_line(&self, msg: &str);
+    fn log_file_path(&self) -> PathBuf;
+    fn pid(&self) -> u32;
+}
+
+pub struct LiveWin32Ops;
+
+impl SystemOps for LiveWin32Ops {
+    fn reg_key_exists(&self, full_path: &str, view: RegView) -> bool {
+        win32::reg_key_exists(full_path, view)
+    }
+    fn reg_value_exists(&self, full_path: &str, value_name: &str, view: RegView) -> bool {
+        win32::reg_value_exists(full_path, value_name, view)
+    }
+    fn reg_read_string(&self, full_path: &str, value_name: &str, view: RegView) -> Option<String> {
+        win32::reg_read_string(full_path, value_name, view)
+    }
+    fn reg_read_string_checked(&self, full_path: &str, value_name: &str, view: RegView) -> Result<Option<String>, i32> {
+        win32::reg_read_string_checked(full_path, value_name, view)
+    }
+    fn reg_read_dword(&self, full_path: &str, value_name: &str, view: RegView) -> Option<u32> {
+        win32::reg_read_dword(full_path, value_name, view)
+    }
+    fn reg_set_dword(&self, full_path: &str, value_name: &str, val: u32, view: RegView) -> Result<(), String> {
+        win32::reg_set_dword(full_path, value_name, val, view)
+    }
+    fn reg_ensure_key(&self, full_path: &str, view: RegView) -> Result<(), String> {
+        win32::reg_ensure_key(full_path, view)
+    }
+    fn reg_set_string(&self, full_path: &str, value_name: &str, val: &str, view: RegView) -> Result<(), String> {
+        win32::reg_set_string(full_path, value_name, val, view)
+    }
+    fn reg_set_expand_string(&self, full_path: &str, value_name: &str, val: &str, view: RegView) -> Result<(), String> {
+        win32::reg_set_expand_string(full_path, value_name, val, view)
+    }
+    fn reg_set_multi_sz(&self, full_path: &str, value_name: &str, items: &[&str], view: RegView) -> Result<(), String> {
+        win32::reg_set_multi_sz(full_path, value_name, items, view)
+    }
+    fn reg_delete_value(&self, full_path: &str, value_name: &str, view: RegView) {
+        win32::reg_delete_value(full_path, value_name, view);
+    }
+    fn reg_delete_tree(&self, full_path: &str, view: RegView) {
+        win32::reg_delete_tree(full_path, view);
+    }
+    fn reg_enum_subkeys(&self, full_path: &str, view: RegView) -> Vec<String> {
+        win32::reg_enum_subkeys(full_path, view)
+    }
+    fn broadcast_env_change(&self) {
+        win32::broadcast_env_change();
+    }
+
+    fn is_safe_mode(&self) -> bool {
+        win32::is_safe_mode()
+    }
+    fn read_windows_diag_info(&self) -> (String, String, Option<u32>) {
+        win32::read_windows_diag_info()
+    }
+    fn run_hidden_timeout_with_ticks(
+        &self,
+        exe: &Path,
+        args: &[&str],
+        timeout_ms: u32,
+        on_tick: &mut dyn FnMut(u64),
+    ) -> Result<(i32, String, bool), String> {
+        win32::run_hidden_timeout_with_ticks(exe, args, timeout_ms, on_tick)
+    }
+    fn terminate_processes_by_name(&self, exe_name: &str) {
+        win32::terminate_processes_by_name(exe_name);
+    }
+    fn stop_service(&self, service_name: &str, timeout_ms: u64) {
+        win32::stop_service(service_name, timeout_ms);
+    }
+    fn start_service(&self, service_name: &str, timeout_ms: u64) -> bool {
+        win32::start_service(service_name, timeout_ms)
+    }
+
+    fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)> {
+        win32::check_nvidia_gpu_devnode_status()
+    }
+    fn has_active_nvidia_display_driver(&self) -> bool {
+        win32::has_active_nvidia_display_driver()
+    }
+    fn check_and_fix_msi_interrupt_mode(&self) -> bool {
+        win32::check_and_fix_msi_interrupt_mode()
+    }
+    fn remove_phantom_nvidia_devices(&self) -> usize {
+        win32::remove_phantom_nvidia_devices()
+    }
+    fn remove_dangling_root_devices(&self, prefixes: &[&str]) -> usize {
+        win32::remove_dangling_root_devices(prefixes)
+    }
+    fn resolve_driver_store_location(&self, inf_path: &str) -> Option<PathBuf> {
+        win32::resolve_driver_store_location(inf_path)
+    }
+    fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]) {
+        win32::uninstall_msi_by_upgrade_codes(codes);
+    }
+
+    fn select_display_inf(&self, display_dir: &Path, hwids: &[String], mutant_hwids: &[String]) -> PathBuf {
+        gpu::select_display_inf(display_dir, hwids, mutant_hwids)
+    }
+    fn snapshot_oem_infs(&self, windows_inf_dir: &Path) -> BTreeSet<String> {
+        gpu::snapshot_oem_infs(windows_inf_dir)
+    }
+    fn find_nvidia_oem_infs(&self, windows_inf_dir: &Path) -> Vec<String> {
+        gpu::find_nvidia_oem_infs(windows_inf_dir)
+    }
+    fn find_nvidia_display_oem_infs(&self, windows_inf_dir: &Path) -> Vec<String> {
+        gpu::find_nvidia_display_oem_infs(windows_inf_dir)
+    }
+
+    fn sh_folder_path(&self, csidl: i32) -> Option<PathBuf> {
+        win32::sh_folder_path(csidl)
+    }
+    fn program_files_64(&self) -> PathBuf {
+        win32::program_files_64()
+    }
+    fn program_files_x86(&self) -> PathBuf {
+        win32::program_files_x86()
+    }
+    fn program_data_dir(&self) -> PathBuf {
+        win32::program_data_dir()
+    }
+    fn system_directory(&self) -> PathBuf {
+        win32::system_directory()
+    }
+    fn syswow_directory(&self) -> PathBuf {
+        win32::syswow_directory()
+    }
+    fn windows_inf_dir(&self) -> PathBuf {
+        PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string())).join("INF")
+    }
+    fn temp_dir(&self) -> PathBuf {
+        std::env::temp_dir()
+    }
+    fn current_exe_path(&self) -> Option<PathBuf> {
+        std::env::current_exe().ok()
+    }
+
+    fn path_is_file(&self, p: &Path) -> bool {
+        p.is_file()
+    }
+    fn path_is_dir(&self, p: &Path) -> bool {
+        p.is_dir()
+    }
+    fn create_dir_all(&self, p: &Path) -> Result<(), String> {
+        fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))
+    }
+    fn copy_file(&self, src: &Path, dst: &Path) -> Result<u64, String> {
+        ofd_core::retry::retry_io(|| fs::copy(src, dst))
+            .map_err(|e| format!("{} -> {}: {e}", src.display(), dst.display()))
+    }
+    fn read_to_string(&self, p: &Path) -> Result<String, String> {
+        fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
+    }
+    fn remove_file(&self, p: &Path) -> Result<(), String> {
+        fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))
+    }
+    fn remove_dir(&self, p: &Path) -> Result<(), String> {
+        fs::remove_dir(p).map_err(|e| format!("{}: {e}", p.display()))
+    }
+    fn remove_dir_all(&self, p: &Path) -> Result<(), String> {
+        fs::remove_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))
+    }
+    fn list_dir_paths(&self, p: &Path) -> Vec<PathBuf> {
+        fs::read_dir(p)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect()
+    }
+    fn dir_entries_mtime(&self, p: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
+        fs::read_dir(p)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| {
+                let mt = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                (e.path(), mt)
+            })
+            .collect()
+    }
+
+    fn create_shortcut(&self, lnk: &Path, target: &Path, work: &Path, icon: &Path, desc: &str) -> Result<(), String> {
+        shortcut::create_shortcut(lnk, target, work, icon, desc)
+    }
+    fn remove_matching_shortcuts(&self, dir: &Path) {
+        shortcut::remove_matching_shortcuts(dir);
+    }
+    fn remove_nvcpl_shortcuts(&self, dir: &Path) {
+        shortcut::remove_nvcpl_shortcuts(dir);
+    }
+    fn sh_notify_assoc_changed(&self) {
+        win32::sh_notify_assoc_changed();
+    }
+    fn log_line(&self, msg: &str) {
+        win32::log_line(msg);
+    }
+    fn log_file_path(&self) -> PathBuf {
+        win32::log_file_path()
+    }
+    fn pid(&self) -> u32 {
+        std::process::id()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegVal {
+    Dword(u32),
+    Str(String),
+    Expand(String),
+    Multi(Vec<String>),
+}
+
+fn norm_path(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn reg_view_tag(v: RegView) -> &'static str {
+    match v {
+        RegView::Native64 => "64",
+        RegView::Wow32 => "32",
+    }
+}
+
+/// Virtual SystemOps used for `--dry-run` simulation and `#[cfg(test)]` installer/uninstaller tests.
+pub struct VirtualOps {
+    pub read_through_root: Option<PathBuf>,
+    pub safe_mode: bool,
+    pub diag_info: (String, String, Option<u32>),
+    pub reg: RefCell<BTreeMap<(String, String, &'static str), RegVal>>,
+    pub ensured_keys: RefCell<BTreeSet<(String, &'static str)>>,
+    pub files: RefCell<BTreeMap<String, Vec<u8>>>,
+    pub dirs: RefCell<BTreeSet<String>>,
+    pub removed_read_through: RefCell<BTreeSet<String>>,
+    pub devnodes: RefCell<Vec<(String, u32, u32)>>,
+    pub active_nv_display: Cell<bool>,
+    pub oem_infs: RefCell<BTreeSet<String>>,
+    pub nv_oem_infs: RefCell<Vec<String>>,
+    pub nv_display_oems: RefCell<Vec<String>>,
+    pub driver_store_dirs: RefCell<BTreeMap<String, PathBuf>>,
+    pub msi_interrupt_reboot: Cell<bool>,
+    pub trace: RefCell<Vec<String>>,
+    pub cmd_hook: RefCell<Box<dyn FnMut(&Path, &[&str], &VirtualOps) -> Result<(i32, String, bool), String>>>,
+    pub cur_exe: PathBuf,
+}
+
+impl VirtualOps {
+    pub fn new_empty() -> Self {
+        let mut dirs = BTreeSet::new();
+        for d in [
+            r"c:\windows\system32",
+            r"c:\windows\syswow64",
+            r"c:\windows\inf",
+            r"c:\program files",
+            r"c:\program files (x86)",
+            r"c:\programdata",
+            r"c:\temp",
+            r"c:\users\default\appdata\local",
+            r"c:\users\default\appdata\roaming",
+        ] {
+            dirs.insert(d.to_string());
+        }
+        let mut files = BTreeMap::new();
+        for tool in [
+            r"c:\windows\system32\certutil.exe",
+            r"c:\windows\system32\pnputil.exe",
+            r"c:\windows\system32\windowspowershell\v1.0\powershell.exe",
+        ] {
+            files.insert(tool.to_string(), b"MZ".to_vec());
+        }
+        Self {
+            read_through_root: None,
+            safe_mode: false,
+            diag_info: ("26300.1".to_string(), "26H2".to_string(), Some(0)),
+            reg: RefCell::new(BTreeMap::new()),
+            ensured_keys: RefCell::new(BTreeSet::new()),
+            files: RefCell::new(files),
+            dirs: RefCell::new(dirs),
+            removed_read_through: RefCell::new(BTreeSet::new()),
+            devnodes: RefCell::new(vec![(r"PCI\VEN_10DE&DEV_249D\1".to_string(), 0x0180_200A, 0)]),
+            active_nv_display: Cell::new(true),
+            oem_infs: RefCell::new(BTreeSet::new()),
+            nv_oem_infs: RefCell::new(Vec::new()),
+            nv_display_oems: RefCell::new(Vec::new()),
+            driver_store_dirs: RefCell::new(BTreeMap::new()),
+            msi_interrupt_reboot: Cell::new(false),
+            trace: RefCell::new(Vec::new()),
+            cmd_hook: RefCell::new(Box::new(|exe, args, v| {
+                let exe_l = exe.to_string_lossy().to_ascii_lowercase();
+                if exe_l.ends_with("pnputil.exe") && args.iter().any(|a| *a == "/add-driver") {
+                    if args.iter().any(|a| *a == "/install") {
+                        v.seed_file(Path::new(r"C:\Windows\System32\nvinfo.pb"), b"pb");
+                        v.seed_file(Path::new(r"C:\Windows\System32\nvapi64.dll"), b"dll");
+                    } else {
+                        v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+                        v.nv_display_oems.borrow_mut().push("oem99.inf".to_string());
+                        v.nv_oem_infs.borrow_mut().push("oem99.inf".to_string());
+                        v.driver_store_dirs.borrow_mut().insert(
+                            r"c:\windows\inf\oem99.inf".to_string(),
+                            PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_sim"),
+                        );
+                        return Ok((0, "Published Name: oem99.inf".to_string(), false));
+                    }
+                }
+                Ok((0, String::new(), false))
+            })),
+            cur_exe: PathBuf::from(r"C:\Temp\setup.exe"),
+        }
+    }
+
+    pub fn for_dry_run(pkg_root: &Path, meta: &PackageMeta) -> Self {
+        let mut ops = Self::new_empty();
+        ops.read_through_root = Some(pkg_root.to_path_buf());
+        let (_b, _d, sb) = win32::read_windows_diag_info();
+        ops.safe_mode = win32::is_safe_mode();
+        ops.diag_info = (_b, _d, sb);
+        ops.cur_exe = pkg_root.join("setup.exe");
+        ops.seed_file(&ops.cur_exe.clone(), b"MZ");
+        ops.seed_file(&pkg_root.join("Showcase").join("package_meta.json"), meta.driver_version.as_bytes());
+        ops
+    }
+
+    pub fn seed_file(&self, p: &Path, data: &[u8]) {
+        let key = norm_path(p);
+        self.removed_read_through.borrow_mut().remove(&key);
+        if let Some(parent) = p.parent() {
+            self.seed_dir(parent);
+        }
+        self.files.borrow_mut().insert(key, data.to_vec());
+    }
+
+    pub fn seed_dir(&self, p: &Path) {
+        let mut cur = Some(p);
+        while let Some(d) = cur {
+            let np = norm_path(d);
+            if np.is_empty() || np.ends_with(':') {
+                break;
+            }
+            self.removed_read_through.borrow_mut().remove(&np);
+            self.dirs.borrow_mut().insert(np);
+            cur = d.parent();
+        }
+    }
+
+    fn is_under_read_through(&self, p: &Path) -> bool {
+        let Some(ref root) = self.read_through_root else {
+            return false;
+        };
+        let np = norm_path(p);
+        let nr = norm_path(root);
+        np == nr || np.starts_with(&format!("{nr}\\"))
+    }
+}
+
+impl SystemOps for VirtualOps {
+    fn reg_key_exists(&self, full_path: &str, view: RegView) -> bool {
+        let kp = full_path.to_ascii_lowercase();
+        let vw = reg_view_tag(view);
+        self.ensured_keys
+            .borrow()
+            .iter()
+            .any(|(k, v)| *v == vw && (*k == kp || k.starts_with(&format!("{kp}\\"))))
+            || self
+                .reg
+                .borrow()
+                .keys()
+                .any(|(k, _, v)| *v == vw && (*k == kp || k.starts_with(&format!("{kp}\\"))))
+    }
+    fn reg_value_exists(&self, full_path: &str, value_name: &str, view: RegView) -> bool {
+        self.reg
+            .borrow()
+            .contains_key(&(full_path.to_ascii_lowercase(), value_name.to_ascii_lowercase(), reg_view_tag(view)))
+    }
+    fn reg_read_string(&self, full_path: &str, value_name: &str, view: RegView) -> Option<String> {
+        match self.reg.borrow().get(&(
+            full_path.to_ascii_lowercase(),
+            value_name.to_ascii_lowercase(),
+            reg_view_tag(view),
+        )) {
+            Some(RegVal::Str(s)) | Some(RegVal::Expand(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+    fn reg_read_string_checked(&self, full_path: &str, value_name: &str, view: RegView) -> Result<Option<String>, i32> {
+        Ok(self.reg_read_string(full_path, value_name, view))
+    }
+    fn reg_read_dword(&self, full_path: &str, value_name: &str, view: RegView) -> Option<u32> {
+        match self.reg.borrow().get(&(
+            full_path.to_ascii_lowercase(),
+            value_name.to_ascii_lowercase(),
+            reg_view_tag(view),
+        )) {
+            Some(RegVal::Dword(d)) => Some(*d),
+            _ => None,
+        }
+    }
+    fn reg_set_dword(&self, full_path: &str, value_name: &str, val: u32, view: RegView) -> Result<(), String> {
+        self.trace.borrow_mut().push(format!("REG_SET_DWORD[{}] {}\\{} = {}", reg_view_tag(view), full_path, value_name, val));
+        self.reg.borrow_mut().insert(
+            (full_path.to_ascii_lowercase(), value_name.to_ascii_lowercase(), reg_view_tag(view)),
+            RegVal::Dword(val),
+        );
+        Ok(())
+    }
+    fn reg_ensure_key(&self, full_path: &str, view: RegView) -> Result<(), String> {
+        self.trace.borrow_mut().push(format!("REG_ENSURE[{}] {}", reg_view_tag(view), full_path));
+        self.ensured_keys
+            .borrow_mut()
+            .insert((full_path.to_ascii_lowercase(), reg_view_tag(view)));
+        Ok(())
+    }
+    fn reg_set_string(&self, full_path: &str, value_name: &str, val: &str, view: RegView) -> Result<(), String> {
+        self.trace.borrow_mut().push(format!("REG_SET_SZ[{}] {}\\{} = {}", reg_view_tag(view), full_path, value_name, val));
+        self.reg.borrow_mut().insert(
+            (full_path.to_ascii_lowercase(), value_name.to_ascii_lowercase(), reg_view_tag(view)),
+            RegVal::Str(val.to_string()),
+        );
+        Ok(())
+    }
+    fn reg_set_expand_string(&self, full_path: &str, value_name: &str, val: &str, view: RegView) -> Result<(), String> {
+        self.trace.borrow_mut().push(format!("REG_SET_EXPAND[{}] {}\\{} = {}", reg_view_tag(view), full_path, value_name, val));
+        self.reg.borrow_mut().insert(
+            (full_path.to_ascii_lowercase(), value_name.to_ascii_lowercase(), reg_view_tag(view)),
+            RegVal::Expand(val.to_string()),
+        );
+        Ok(())
+    }
+    fn reg_set_multi_sz(&self, full_path: &str, value_name: &str, items: &[&str], view: RegView) -> Result<(), String> {
+        let vec_s: Vec<String> = items.iter().map(|s| (*s).to_string()).collect();
+        self.trace.borrow_mut().push(format!("REG_SET_MULTI[{}] {}\\{} = {:?}", reg_view_tag(view), full_path, value_name, vec_s));
+        self.reg.borrow_mut().insert(
+            (full_path.to_ascii_lowercase(), value_name.to_ascii_lowercase(), reg_view_tag(view)),
+            RegVal::Multi(vec_s),
+        );
+        Ok(())
+    }
+    fn reg_delete_value(&self, full_path: &str, value_name: &str, view: RegView) {
+        self.trace.borrow_mut().push(format!("REG_DEL_VAL[{}] {}\\{}", reg_view_tag(view), full_path, value_name));
+        self.reg.borrow_mut().remove(&(
+            full_path.to_ascii_lowercase(),
+            value_name.to_ascii_lowercase(),
+            reg_view_tag(view),
+        ));
+    }
+    fn reg_delete_tree(&self, full_path: &str, view: RegView) {
+        self.trace.borrow_mut().push(format!("REG_DEL_TREE[{}] {}", reg_view_tag(view), full_path));
+        let prefix = full_path.to_ascii_lowercase();
+        let pref = format!("{prefix}\\");
+        let vw = reg_view_tag(view);
+        self.reg.borrow_mut().retain(|(k, _, v), _| {
+            !(*v == vw && (*k == prefix || k.starts_with(&pref)))
+        });
+        self.ensured_keys.borrow_mut().retain(|(k, v)| {
+            !(*v == vw && (*k == prefix || k.starts_with(&pref)))
+        });
+    }
+    fn reg_enum_subkeys(&self, full_path: &str, view: RegView) -> Vec<String> {
+        let prefix = format!("{}\\", full_path.to_ascii_lowercase());
+        let vw = reg_view_tag(view);
+        let mut out = BTreeSet::new();
+        for (k, _, v) in self.reg.borrow().keys() {
+            if *v == vw && k.starts_with(&prefix) {
+                if let Some(sub) = k[prefix.len()..].split('\\').next() {
+                    if !sub.is_empty() {
+                        out.insert(sub.to_string());
+                    }
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+    fn broadcast_env_change(&self) {
+        self.trace.borrow_mut().push("BROADCAST_ENV_CHANGE".to_string());
+    }
+
+    fn is_safe_mode(&self) -> bool {
+        self.safe_mode
+    }
+    fn read_windows_diag_info(&self) -> (String, String, Option<u32>) {
+        self.diag_info.clone()
+    }
+    fn run_hidden_timeout_with_ticks(
+        &self,
+        exe: &Path,
+        args: &[&str],
+        _timeout_ms: u32,
+        _on_tick: &mut dyn FnMut(u64),
+    ) -> Result<(i32, String, bool), String> {
+        self.trace.borrow_mut().push(format!("RUN {} {:?}", exe.display(), args));
+        let mut hook = self.cmd_hook.borrow_mut();
+        hook(exe, args, self)
+    }
+    fn terminate_processes_by_name(&self, exe_name: &str) {
+        self.trace.borrow_mut().push(format!("KILL_PROC {exe_name}"));
+    }
+    fn stop_service(&self, service_name: &str, _timeout_ms: u64) {
+        self.trace.borrow_mut().push(format!("SVC_STOP {service_name}"));
+    }
+    fn start_service(&self, service_name: &str, _timeout_ms: u64) -> bool {
+        self.trace.borrow_mut().push(format!("SVC_START {service_name}"));
+        true
+    }
+
+    fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)> {
+        self.devnodes.borrow().clone()
+    }
+    fn has_active_nvidia_display_driver(&self) -> bool {
+        self.active_nv_display.get()
+    }
+    fn check_and_fix_msi_interrupt_mode(&self) -> bool {
+        self.trace.borrow_mut().push("MSI_CHECK_FIX".to_string());
+        self.msi_interrupt_reboot.get()
+    }
+    fn remove_phantom_nvidia_devices(&self) -> usize {
+        self.trace.borrow_mut().push("RM_PHANTOMS".to_string());
+        0
+    }
+    fn remove_dangling_root_devices(&self, prefixes: &[&str]) -> usize {
+        self.trace.borrow_mut().push(format!("RM_ROOT_DEVS {:?}", prefixes));
+        0
+    }
+    fn resolve_driver_store_location(&self, inf_path: &str) -> Option<PathBuf> {
+        self.driver_store_dirs.borrow().get(&inf_path.to_ascii_lowercase()).cloned()
+    }
+    fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]) {
+        self.trace.borrow_mut().push(format!("UNINSTALL_MSI {:?}", codes));
+    }
+
+    fn select_display_inf(&self, display_dir: &Path, hwids: &[String], mutant_hwids: &[String]) -> PathBuf {
+        if self.is_under_read_through(display_dir) {
+            gpu::select_display_inf(display_dir, hwids, mutant_hwids)
+        } else {
+            display_dir.join("nv_dispi.inf")
+        }
+    }
+    fn snapshot_oem_infs(&self, _windows_inf_dir: &Path) -> BTreeSet<String> {
+        self.oem_infs.borrow().clone()
+    }
+    fn find_nvidia_oem_infs(&self, _windows_inf_dir: &Path) -> Vec<String> {
+        self.nv_oem_infs.borrow().clone()
+    }
+    fn find_nvidia_display_oem_infs(&self, _windows_inf_dir: &Path) -> Vec<String> {
+        self.nv_display_oems.borrow().clone()
+    }
+
+    fn sh_folder_path(&self, csidl: i32) -> Option<PathBuf> {
+        match csidl {
+            win32::CSIDL_COMMON_DESKTOPDIRECTORY => Some(PathBuf::from(r"C:\Users\Public\Desktop")),
+            win32::CSIDL_COMMON_PROGRAMS => Some(PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs")),
+            win32::CSIDL_LOCAL_APPDATA => Some(PathBuf::from(r"C:\Users\Default\AppData\Local")),
+            win32::CSIDL_APPDATA => Some(PathBuf::from(r"C:\Users\Default\AppData\Roaming")),
+            win32::CSIDL_DESKTOPDIRECTORY => Some(PathBuf::from(r"C:\Users\Default\Desktop")),
+            win32::CSIDL_PROGRAMS => Some(PathBuf::from(r"C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu\Programs")),
+            _ => None,
+        }
+    }
+    fn program_files_64(&self) -> PathBuf {
+        PathBuf::from(r"C:\Program Files")
+    }
+    fn program_files_x86(&self) -> PathBuf {
+        PathBuf::from(r"C:\Program Files (x86)")
+    }
+    fn program_data_dir(&self) -> PathBuf {
+        PathBuf::from(r"C:\ProgramData")
+    }
+    fn system_directory(&self) -> PathBuf {
+        PathBuf::from(r"C:\Windows\System32")
+    }
+    fn syswow_directory(&self) -> PathBuf {
+        PathBuf::from(r"C:\Windows\SysWOW64")
+    }
+    fn windows_inf_dir(&self) -> PathBuf {
+        PathBuf::from(r"C:\Windows\INF")
+    }
+    fn temp_dir(&self) -> PathBuf {
+        PathBuf::from(r"C:\Temp")
+    }
+    fn current_exe_path(&self) -> Option<PathBuf> {
+        Some(self.cur_exe.clone())
+    }
+
+    fn path_is_file(&self, p: &Path) -> bool {
+        let np = norm_path(p);
+        if self.files.borrow().contains_key(&np) {
+            return true;
+        }
+        if self.removed_read_through.borrow().iter().any(|r| np == *r || np.starts_with(&format!("{r}\\"))) {
+            return false;
+        }
+        self.is_under_read_through(p) && p.is_file()
+    }
+    fn path_is_dir(&self, p: &Path) -> bool {
+        let np = norm_path(p);
+        if self.dirs.borrow().contains(&np) {
+            return true;
+        }
+        if self.removed_read_through.borrow().iter().any(|r| np == *r || np.starts_with(&format!("{r}\\"))) {
+            return false;
+        }
+        self.is_under_read_through(p) && p.is_dir()
+    }
+    fn create_dir_all(&self, p: &Path) -> Result<(), String> {
+        self.trace.borrow_mut().push(format!("MKDIR {}", p.display()));
+        self.seed_dir(p);
+        Ok(())
+    }
+    fn copy_file(&self, src: &Path, dst: &Path) -> Result<u64, String> {
+        self.trace.borrow_mut().push(format!("COPY {} -> {}", src.display(), dst.display()));
+        let data = if let Some(b) = self.files.borrow().get(&norm_path(src)) {
+            b.clone()
+        } else if self.path_is_file(src) && self.is_under_read_through(src) {
+            fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?
+        } else {
+            return Err(format!("Virtual source missing: {}", src.display()));
+        };
+        let len = data.len() as u64;
+        self.seed_file(dst, &data);
+        Ok(len)
+    }
+    fn read_to_string(&self, p: &Path) -> Result<String, String> {
+        if let Some(b) = self.files.borrow().get(&norm_path(p)) {
+            return String::from_utf8(b.clone()).map_err(|e| e.to_string());
+        }
+        if self.path_is_file(p) && self.is_under_read_through(p) {
+            return fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+        }
+        Err(format!("Virtual file missing: {}", p.display()))
+    }
+    fn remove_file(&self, p: &Path) -> Result<(), String> {
+        self.trace.borrow_mut().push(format!("RM_FILE {}", p.display()));
+        let np = norm_path(p);
+        self.files.borrow_mut().remove(&np);
+        if self.is_under_read_through(p) {
+            self.removed_read_through.borrow_mut().insert(np);
+        }
+        Ok(())
+    }
+    fn remove_dir(&self, p: &Path) -> Result<(), String> {
+        self.trace.borrow_mut().push(format!("RMDIR {}", p.display()));
+        let np = norm_path(p);
+        let pref = format!("{np}\\");
+        let has_children = self.files.borrow().keys().any(|k| k.starts_with(&pref))
+            || self.dirs.borrow().iter().any(|d| d.starts_with(&pref));
+        if has_children {
+            return Err(format!("Directory not empty: {}", p.display()));
+        }
+        self.dirs.borrow_mut().remove(&np);
+        if self.is_under_read_through(p) {
+            self.removed_read_through.borrow_mut().insert(np);
+        }
+        Ok(())
+    }
+    fn remove_dir_all(&self, p: &Path) -> Result<(), String> {
+        self.trace.borrow_mut().push(format!("RM_TREE {}", p.display()));
+        let np = norm_path(p);
+        let pref = format!("{np}\\");
+        self.files.borrow_mut().retain(|k, _| *k != np && !k.starts_with(&pref));
+        self.dirs.borrow_mut().retain(|k| *k != np && !k.starts_with(&pref));
+        if self.is_under_read_through(p) {
+            self.removed_read_through.borrow_mut().insert(np);
+        }
+        Ok(())
+    }
+    fn list_dir_paths(&self, p: &Path) -> Vec<PathBuf> {
+        let np = norm_path(p);
+        let pref = format!("{np}\\");
+        let mut out = BTreeSet::new();
+        for k in self.files.borrow().keys() {
+            if let Some(rest) = k.strip_prefix(&pref) {
+                if let Some(name) = rest.split('\\').next() {
+                    out.insert(p.join(name));
+                }
+            }
+        }
+        for d in self.dirs.borrow().iter() {
+            if let Some(rest) = d.strip_prefix(&pref) {
+                if let Some(name) = rest.split('\\').next() {
+                    out.insert(p.join(name));
+                }
+            }
+        }
+        if self.is_under_read_through(p) {
+            if let Ok(rd) = fs::read_dir(p) {
+                for ent in rd.flatten() {
+                    out.insert(ent.path());
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+    fn dir_entries_mtime(&self, p: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
+        self.list_dir_paths(p)
+            .into_iter()
+            .map(|x| (x, std::time::SystemTime::UNIX_EPOCH))
+            .collect()
+    }
+
+    fn create_shortcut(&self, lnk: &Path, target: &Path, _work: &Path, _icon: &Path, _desc: &str) -> Result<(), String> {
+        self.trace.borrow_mut().push(format!("LNK {} -> {}", lnk.display(), target.display()));
+        self.seed_file(lnk, b"LNK");
+        Ok(())
+    }
+    fn remove_matching_shortcuts(&self, dir: &Path) {
+        self.trace.borrow_mut().push(format!("RM_LNKS_ALL {}", dir.display()));
+    }
+    fn remove_nvcpl_shortcuts(&self, dir: &Path) {
+        self.trace.borrow_mut().push(format!("RM_LNKS_NVCPL {}", dir.display()));
+    }
+    fn sh_notify_assoc_changed(&self) {
+        self.trace.borrow_mut().push("SH_NOTIFY_ASSOC".to_string());
+    }
+    fn log_line(&self, msg: &str) {
+        self.trace.borrow_mut().push(format!("LOG: {msg}"));
+    }
+    fn log_file_path(&self) -> PathBuf {
+        PathBuf::from(r"C:\ProgramData\OpenFrankenDriver\setup.log")
+    }
+    fn pid(&self) -> u32 {
+        9999
+    }
+}

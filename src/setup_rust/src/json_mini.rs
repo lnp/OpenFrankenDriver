@@ -144,6 +144,9 @@ impl<'a> Parser<'a> {
                                 if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
                                     self.pos += 2;
                                     let low = self.read_hex4()?;
+                                    if !(0xDC00..=0xDFFF).contains(&low) {
+                                        return Err("invalid low surrogate".to_string());
+                                    }
                                     let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                                     out.push(char::from_u32(cp).ok_or("invalid unicode surrogate")?);
                                 } else {
@@ -265,5 +268,12 @@ mod tests {
         let arr = v.get("arr").unwrap().as_arr().unwrap();
         assert_eq!(arr[1].as_str(), Some("b\"c"));
         assert_eq!(arr[2].as_str(), Some("A"));
+    }
+
+    #[test]
+    fn rejects_invalid_low_surrogate_without_panic() {
+        let raw = r#"{"bad":"\uD800\u0041"}"#;
+        let err = parse(raw).expect_err("expected error on invalid low surrogate");
+        assert!(err.contains("low surrogate"), "unexpected error: {err}");
     }
 }
