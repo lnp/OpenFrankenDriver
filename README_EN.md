@@ -83,8 +83,8 @@ NVIDIA's stock installer carries a 2000s-era COM legacy stack bundled with moder
 
 > **CLI & Logs:**
 > - Unattended install: `OpenFrankenDriver_v2_Beta_621.40.exe --silent` (`--clean`, `--nvpi`, and `--no-wu-block` are also supported; UI language auto-detects Windows locale or can be forced via `--lang=en` / `--lang=ru`).
-> - Uninstall: **Settings -> Installed apps -> OpenFrankenDriver**, or `"C:\Program Files\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` for silent uninstall).
-> - Installer logs: `C:\ProgramData\OpenFrankenDriver\setup.log` (fallback `%TEMP%\OpenFrankenDriver_setup.log`). See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+> - Uninstall: **Settings -> Installed apps -> OpenFrankenDriver**, or `"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` for silent uninstall).
+> - Installer logs: `%ProgramData%\OpenFrankenDriver\setup.log` (fallback `%TEMP%\OpenFrankenDriver_setup.log`). See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ---
 

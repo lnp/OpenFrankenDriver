@@ -11,8 +11,8 @@ OpenFrankenDriver v2 — полностью нативный пакет уста
                  |
                  v
      [1] scripts/inject.py (INF)
-         - Удаление NVPCF
-         - Динамический маппинг SectionXXX для [17134] и [26200]
+         - Автодетекция кодировки (UTF-16LE / latin1) и удаление NVPCF
+         - Динамический маппинг SectionXXX для всех [NVIDIA_Devices.NTamd64.10.0...*] + FALLBACK_DONORS
          - Внедрение 70+ конфигураций из data/devices.json
          - Инъекция HKR,,RM1457588,%REG_DWORD%,1 (обход Error 43)
                  |
@@ -22,7 +22,8 @@ OpenFrankenDriver v2 — полностью нативный пакет уста
          - Генерация декларативного PhysX/physx_manifest.json
          - Распаковка автономной Win32 NVCPL из NVCPL\*.appx
          - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK + чистка Display.Driver (NvTelemetry64, _nvtopps, _DisplayDriverRAS, nvprofileupdaterplugin, WSL2 .so)
-         - Сборка и RFC3161-подпись nv_disp.cat (CatalogVersion=2, SHA256)
+         - Сборка и RFC3161-подпись nv_disp.cat (CatalogVersion=2, SHA256, try/finally очистка временных файлов)
+         - Pre-pack Smoke Check (INF SourceDisksFiles, CopyFiles, CatalogFile у всех Display.Driver/*.inf, витрина игр)
                  |
                  v
      [3] Компиляция Rust-бинарников (static CRT)
@@ -37,11 +38,9 @@ OpenFrankenDriver v2 — полностью нативный пакет уста
 NVIDIA меняет внутренние номера секций (`Section005`, `Section011` и т.д.) между версиями драйверов и ветками ОС.
 
 1. В [`data/devices.json`](../data/devices.json) хранятся эталонные донорские Hardware ID (`section_templates`) и 70+ целевых ID мутантов.
-2. Скрипт сканирует оригинальный `nv_dispi.inf` на наличие донорских ID в секциях:
-   - `[NVIDIA_Devices.NTamd64.10.0...17134]` (Windows 10 / 11 до 24H2)
-   - `[NVIDIA_Devices.NTamd64.10.0...26200]` (Windows 11 24H2 и новее)
+2. Скрипт динамически находит все таблицы `[NVIDIA_Devices.NTamd64.10.0...*]` в оригинальном `nv_dispi.inf` (`17134`, `26200` и будущие билды Windows) и ищет донорские ID с резервной таблицей `FALLBACK_DONORS` на случай переименования или вывода старых SKU.
 3. Автоматически перенаправляет записи мутантов на актуальные `SectionXXX` конкретного выпуска и добавляет `HKR,,RM1457588,%REG_DWORD%,1` только в задействованные `nv_miscBase_addreg__XX`.
-4. Удаляет ссылки на ноутбучный контроллер питания платформы `nvpcf.inf`.
+4. Удаляет ссылки на ноутбучный контроллер питания платформы `nvpcf.inf` и сохраняет исходную кодировку INF (UTF-16LE или `latin1`).
 
 ---
 
@@ -57,9 +56,10 @@ NVIDIA меняет внутренние номера секций (`Section005`
 
 [`src/sfx_rust`](../src/sfx_rust) полностью заменяет проприетарный `7zSD`-распаковщик NVIDIA (`PackageLauncher.exe`):
 
-- **Многопоточная распаковка:** Использует крейт `sevenz-turbo` для параллельного декодирования блоков `LZMA2` (распаковка ~969 МБ занимает ~5 секунд против 30+ секунд у однопоточного стаба).
-- **Метаданные OFD:** Читает маркер `;!@OFD@!1` (версия драйвера и каталог распаковки `C:\NVIDIA\OpenFrankenDriver\<ver>`), не модифицирует PE-таблицы ресурсов и сохраняет полную совместимость с цифровой подписью Authenticode.
-- **Чистый Win32 UI + CLI:** Отрисовывается через нативный Win32 GDI/GDI+ с поддержкой DPI-масштабирования; при передаче `--silent` / `-s` / `/silent` выполняет тихую распаковку и пробрасывает аргументы в `setup.exe`.
+- **Многопоточная распаковка:** Использует крейт `sevenz-turbo` для параллельного декодирования блоков `LZMA2` (распаковка ~840 МБ занимает ~5–9 секунд против 30+ секунд у однопоточного стаба).
+- **Метаданные OFD:** Читает маркер `;!@OFD@!1` (версия драйвера и каталог распаковки `%SystemDrive%\NVIDIA\OpenFrankenDriver\<ver>` с динамическим раскрытием системного диска), не модифицирует PE-таблицы ресурсов и сохраняет полную совместимость с цифровой подписью Authenticode.
+- **Защита от параллельного запуска:** Перед распаковкой проверяет `Local\OpenFrankenDriver_SetupMutex` и удерживает `Local\OpenFrankenDriver_SFXMutex`, логирует ошибки в `%ProgramData%\OpenFrankenDriver\setup.log`.
+- **Чистый Win32 UI + CLI:** Отрисовывается через нативный Win32 GDI/GDI+ с поддержкой DPI-масштабирования и автоопределением языка RU/EN (`--lang=ru|en`); при передаче `--silent` / `-s` / `/silent` выполняет тихую распаковку и пробрасывает аргументы в `setup.exe`.
 
 ---
 
@@ -69,26 +69,28 @@ NVIDIA меняет внутренние номера секций (`Section005`
 
 | Модуль | Ответственность |
 | --- | --- |
-| [`main.rs`](../src/setup_rust/src/main.rs) | Точка входа, Single-Instance Mutex, локализация (`--lang=ru|en`), разбор CLI-ключей (`--silent`, `--clean`, `--nvpi`, `--no-wu-block`, `--uninstall`) |
-| [`i18n.rs`](../src/setup_rust/src/i18n.rs) | Автоопределение языка интерфейса (`GetUserDefaultUILanguage`) и перевод строк RU/EN |
-| [`installer.rs`](../src/setup_rust/src/installer.rs) | 10-шаговый пайплайн установки и безопасная чистка OEM INF после stage нового пакета |
-| [`gpu.rs`](../src/setup_rust/src/gpu.rs) | Выбор подходящего INF через Hardware ID видеокарты (`select_display_inf`), обнаружение OEM INF и системных параметров |
+| [`main.rs`](../src/setup_rust/src/main.rs) | Точка входа, `Local\OpenFrankenDriver_SetupMutex`, локализация (`--lang=ru|en`), разбор CLI-ключей (`--silent`, `--clean`, `--nvpi`, `--no-wu-block`, `--uninstall`) |
+| [`i18n.rs`](../src/setup_rust/src/i18n.rs) | Автоопределение языка интерфейса (`GetUserDefaultUILanguage`, `0x19` = RU) и перевод строк RU/EN |
+| [`installer.rs`](../src/setup_rust/src/installer.rs) | 10-шаговый атомарный пайплайн установки: stage -> пост-stage очистка (Upgrade / Clean Install) -> `/install` с откатом OEM INF при сбое и симметричным управлением WU |
+| [`uninstaller.rs`](../src/setup_rust/src/uninstaller.rs) | Полное удаление Display/Audio/PPC/Virtual Audio (`nvvad.cat`), Win32 NVCPL, PhysX, кэшей и откат политики Windows Update |
+| [`gpu.rs`](../src/setup_rust/src/gpu.rs) | Отделение PCI Display GPU (`is_display_gpu`) от Audio/USB-C, строгий поиск HWID без комментариев, проверка `CatalogFile = nv_disp.cat`, структурная фильтрация `oem*.inf` и разбор `oem<digits>.inf` из вывода `pnputil` |
 | [`physx_manifest.rs`](../src/setup_rust/src/physx_manifest.rs) | Декларативная установка и удаление PhysX-библиотек и веток реестра `x86`/`x64` из `physx_manifest.json` |
-| [`win32.rs`](../src/setup_rust/src/win32.rs) | Работа с реестром (`RegView::Native64`/`Wow32`), SetupAPI (проверка статуса devnode, чистка фантомных/зависших устройств, включение MSI-прерываний), службы и логирование в `C:\ProgramData\OpenFrankenDriver\setup.log` |
+| [`win32.rs`](../src/setup_rust/src/win32.rs) | Работа с реестром (`RegView::Native64`/`Wow32`), SetupAPI (проверка статуса devnode Display GPU, чистка фантомных/зависших устройств, MSI-прерывания), ограниченные по времени команды с **Win32 Job Object** (`TerminateJobObject`), службы и логирование в `%ProgramData%\OpenFrankenDriver\setup.log` |
 | [`shortcut.rs`](../src/setup_rust/src/shortcut.rs) | Создание и очистка `.lnk`-ярлыков через COM `IShellLinkW` |
-| [`slides.rs`](../src/setup_rust/src/slides.rs) | Загрузка и перемешивание витрины 17 игр из `Showcase\showcase.json` |
-| [`ui.rs`](../src/setup_rust/src/ui.rs) | Окно мастера установки (Win32 GDI+, кастомные контролы, живой лог и витрина игр) |
+| [`slides.rs`](../src/setup_rust/src/slides.rs) | Загрузка, EN/RU локализация (`title_en`/`quote_en`) и перемешивание витрины 17 игр из `Showcase\showcase.json` |
+| [`ui.rs`](../src/setup_rust/src/ui.rs) | Окно мастера установки (Win32 GDI+, кастомные контролы, двуязычные пиксельные анимации стадий `ЭТАП`/`STAGE`, живой лог и витрина игр) |
 
 ### Порядок шагов установки (`installer::run_install`)
 
-1. Проверка безопасного режима Windows (блокировка при Safe Mode), остановка `nvcplui.exe`, `NvGpuUtilization.exe` и `nvidiaProfileInspector.exe`, а в режиме **Чистой установки** — предварительная зачистка служб `NVDisplayContainer`/`NVIDIA App`/`NvTelemetry`, папок и реестра NVIDIA (старые `oem*.inf` в `DriverStore` не трогаются до успешного stage нового INF).
-2. Установка `FrankenDriver\FrankenDriver.cer` в системные хранилища сертификатов (`Root`, `CA`, `TrustedPublisher`; ошибка `Root` или `TrustedPublisher` останавливает установку с точной диагностикой).
-3. Предварительная настройка политик до запуска PnP: `DisableLoad=1` для плагинов контейнера (`_nvtopps`, `_DisplayDriverRAS`, `NvProfileUpdaterPlugin`), защита от перезаписи через Windows Update (`ExcludeWUDriversInQualityUpdate=1`, `SearchOrderConfig=0`) и флаги `NVTweak` (`EnableNvcplUIOnDCH`, подавление `DeleteControlPanelClient`).
-4. Удаление конфликтующих Store AppX-пакетов `NVIDIAControlPanel` и старого MSI-пакета PhysX.
-5. Сначала проверка/staging видеодрайвера в DriverStore (`pnputil /add-driver <inf>`), затем чистка старых OEM INF (`Clean Install` удаляет Display/Audio/PPC; обычное обновление удаляет прежние Display OEM INF для защиты от перепривязки на WHQL) и финальная установка `pnputil /add-driver <inf> /install` (при ошибке — автоматический откат добавленного OEM INF).
-7. Обновление `NGXCore` (`nvngx_update.exe -forced_update` с жёстким таймаутом 4 секунды), проверка режима прерываний MSI, удаление зависших корневых устройств (`ROOT\NVMODULETRACKER`, `ROOT\NVVHCI`) и подтверждение рабочего статуса устройства (с немедленным откатом OEM INF при обнаружении Error 43 / Code 52).
-8. Установка `HDAudio\nvhda.inf`, USB-C контроллера `PPC\nvppc.inf` (только при наличии VirtualLink RTX 20xx на шине PCI), декларативное развёртывание `PhysX` через `physx_manifest.json`, опциональная установка **NVIDIA Profile Inspector v3.0.2.1** и при необходимости **VC++ Redistributable 2015–2022 (`x64`/`x86`)**.
-9. Копирование `C:\Program Files\OpenFrankenDriver\uninstaller.exe` и регистрация в «Установленных приложениях» Windows (`HKLM\...\Uninstall\OpenFrankenDriver`).
+1. Проверка безопасного режима Windows (блокировка при Safe Mode) и неразрушающая остановка активных процессов/служб (`stop_processes_and_services_pre_stage`), очистка временных шейдерных/GL-кэшей (старые компоненты `PhysX`, `NVCPL`, реестр и `oem*.inf` в `DriverStore` до проверки нового пакета не удаляются).
+2. Установка `FrankenDriver\FrankenDriver.cer` в системные хранилища сертификатов (`Root`, `CA`, `TrustedPublisher`; ошибка `Root` или `TrustedPublisher` останавливает установку).
+3. Предварительная настройка политик до запуска PnP: `DisableLoad=1` для плагинов контейнера (`_nvtopps`, `_DisplayDriverRAS`, `NvProfileUpdaterPlugin`), установка или симметричное снятие (`restore_wu_driver_policy`) блокировки обновлений драйвера Windows Update (`ExcludeWUDriversInQualityUpdate=1`, `SearchOrderConfig=0`) и флаги `NVTweak`.
+4. Удаление конфликтующих Store AppX-пакетов `NVIDIAControlPanel` (с 12-секундным таймаутом и Job Object).
+5. Проверка/staging видеодрайвера в `DriverStore` (`pnputil /add-driver <inf>`, лимит 120 с) с сохранением `oem<digits>.inf` при переустановке той же версии; только после успешного stage — удаление старых `oem*.inf` (`Clean Install` удаляет Display/Audio/PPC/`nvvad`; обычное обновление — только старые Display OEM INF), в `Clean Install` — очистка `PhysX`/`NVCPL`/реестра NVIDIA/ARP и фантомных устройств, затем установка `pnputil /add-driver <inf> /install` (лимит 600 с, при сбое — автоматический откат добавленного OEM INF).
+6. Обновление `NGXCore` (`nvngx_update.exe -forced_update`, таймаут 4 с), проверка режима прерываний MSI, удаление зависших корневых устройств (`ROOT\NVMODULETRACKER`, `ROOT\NVVHCI`) и подтверждение статуса Display GPU в Диспетчере устройств (с откатом OEM INF при Code 43 / Code 52 и отдельной диагностикой UEFI Secure Boot).
+7. Установка USB-C контроллера `PPC\nvppc.inf` (только при наличии PCI ID VirtualLink RTX 20xx) и аудиодрайвера `HDAudio\nvhda.inf` (таймаут 60 с).
+8. Декларативное развёртывание `PhysX` через `physx_manifest.json` и опциональная установка **NVIDIA Profile Inspector v3.0.2.1**.
+9. Тихая установка недостающих **VC++ Redistributable 2015–2022 (`x64`/`x86`)** (таймаут 180 с на пакет), копирование `%ProgramFiles%\OpenFrankenDriver\uninstaller.exe` и регистрация в «Установленных приложениях» Windows (`BlockWuApplied`).
 10. Деплой автономной Win32 Панели управления NVIDIA (`nvcplui.exe`, `nvcpluir.dll`, `nvImage.dll`, `NvGpuUtilization.exe`, `EULA.txt`) строго в финале установки, регистрация контекстного меню рабочего стола, ярлыков и запуск `NVDisplay.ContainerLocalSystem`.
 
 ---

@@ -83,8 +83,8 @@
 
 > **CLI и логи:**
 > - Тихая установка: `OpenFrankenDriver_v2_Beta_621.40.exe --silent` (также поддерживаются `--clean`, `--nvpi`, `--no-wu-block`; язык интерфейса выбирается автоматически по Windows или задаётся `--lang=ru` / `--lang=en`).
-> - Удаление: **Параметры -> Установленные приложения -> OpenFrankenDriver** или `"C:\Program Files\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` для тихого удаления).
-> - Лог установки: `C:\ProgramData\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`). Подробнее — в [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+> - Удаление: **Параметры -> Установленные приложения -> OpenFrankenDriver** или `"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` для тихого удаления).
+> - Лог установки: `%ProgramData%\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`). Подробнее — в [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ---
 
