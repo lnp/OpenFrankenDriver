@@ -33,7 +33,7 @@
 | `NGXUpdater` (`nvngx_update.exe -forced_update`) | Прямой запуск процесса с принудительным таймаутом 4 с (без зависания установки без интернета) |
 | `checkDriverInterruptModeIssue` | Нативная проверка и принудительное включение режима прерываний MSI в реестре устройства (`check_and_fix_msi_interrupt_mode`) |
 | `CheckDanglingDeviceRemoval` | SetupAPI-очистка зависших виртуальных корневых устройств `ROOT\NVMODULETRACKER` и `ROOT\NVVHCI` |
-| `Confirm-install` | Опрос SetupAPI devnode (`CM_Get_DevNode_Status` / ConfigManager error code) с проверкой инициализации GPU и откатом OEM INF при критическом сбое |
+| `Confirm-install` | Опрос SetupAPI devnode (`CM_Get_DevNode_Status` строго по PCI Display GPU, без Audio/USB-C) с проверкой Code 43 / Code 52 (+ диагностика UEFI Secure Boot) и откатом OEM INF при сбое |
 | `HDAudio.nvi` | Прямая установка `HDAudio\nvhda.inf` через `pnputil /add-driver` (таймаут 60 с) |
 | `PhysX.nvi` + legacy MSI | Декларативная генерация `PhysX\physx_manifest.json` на этапе сборки и нативное развёртывание файлов и ключей реестра x86/x64 с очисткой старых MSI по UpgradeCode |
 
@@ -42,5 +42,5 @@
 ## 3. Порядок шагов при сборке и запуске v2
 
 1. `scripts/build.py` применяет патч `nv_dispi.inf`, запускает **Phase Guard** по официальным `.nvi`, строит `physx_manifest.json`, пересобирает и подписывает `nv_disp.cat`, компилирует `src/setup_rust` и `src/sfx_rust`, удаляет `NVI2` и блоат-пакеты и упаковывает всё в единый подписанный `.exe`.
-2. При запуске `src/sfx_rust` в многопоточном режиме (`sevenz-turbo`) распаковывает архив в `C:\NVIDIA\OpenFrankenDriver\<ver>` и передаёт управление подписанному `setup.exe`.
-3. Все действия установщика протоколируются в `C:\ProgramData\OpenFrankenDriver\setup.log`.
+2. При запуске `src/sfx_rust` в многопоточном режиме (`sevenz-turbo`) проверяет мьютексы единого экземпляра, распаковывает архив в `%SystemDrive%\NVIDIA\OpenFrankenDriver\<ver>` и передаёт управление подписанному `setup.exe`.
+3. Все действия установщика протоколируются в `%ProgramData%\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`).
