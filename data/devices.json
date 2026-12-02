@@ -7,11 +7,7 @@
         "PCI\\VEN_10DE&DEV_1E07",
         "PCI\\VEN_10DE&DEV_1E84",
         "PCI\\VEN_10DE&DEV_1F08"
-      ],
-      "fallback_sections": {
-        "17134": "Section001",
-        "26200": "Section002"
-      }
+      ]
     },
     "turing_tu116": {
       "donor": "PCI\\VEN_10DE&DEV_2182",
@@ -19,22 +15,14 @@
         "PCI\\VEN_10DE&DEV_2184",
         "PCI\\VEN_10DE&DEV_2187",
         "PCI\\VEN_10DE&DEV_1F91"
-      ],
-      "fallback_sections": {
-        "17134": "Section015",
-        "26200": "Section016"
-      }
+      ]
     },
     "turing_quadro": {
       "donor": "PCI\\VEN_10DE&DEV_1F36&SUBSYS_10501028",
       "fallbacks": [
         "PCI\\VEN_10DE&DEV_1F08",
         "PCI\\VEN_10DE&DEV_1F02"
-      ],
-      "fallback_sections": {
-        "17134": "Section017",
-        "26200": "Section018"
-      }
+      ]
     },
     "ampere_ga10x": {
       "donor": "PCI\\VEN_10DE&DEV_2204",
@@ -42,89 +30,56 @@
         "PCI\\VEN_10DE&DEV_2206",
         "PCI\\VEN_10DE&DEV_2208",
         "PCI\\VEN_10DE&DEV_2216"
-      ],
-      "fallback_sections": {
-        "17134": "Section040",
-        "26200": "Section041"
-      }
+      ]
     },
     "ampere_workstation": {
       "donor": "PCI\\VEN_10DE&DEV_2230&SUBSYS_145910DE",
       "fallbacks": [
         "PCI\\VEN_10DE&DEV_2484",
         "PCI\\VEN_10DE&DEV_2488"
-      ],
-      "fallback_sections": {
-        "17134": "Section046",
-        "26200": "Section047"
-      }
+      ]
     },
     "ampere_ga107": {
       "donor": "PCI\\VEN_10DE&DEV_2507",
       "fallbacks": [
         "PCI\\VEN_10DE&DEV_2504",
         "PCI\\VEN_10DE&DEV_2582"
-      ],
-      "fallback_sections": {
-        "17134": "Section056",
-        "26200": "Section057"
-      }
+      ]
     },
     "ada_ad102_laptop": {
       "donor": "PCI\\VEN_10DE&DEV_2689",
       "fallbacks": [
         "PCI\\VEN_10DE&DEV_2684",
         "PCI\\VEN_10DE&DEV_2704"
-      ],
-      "fallback_sections": {
-        "17134": "Section058",
-        "26200": "Section059"
-      }
+      ]
     },
     "ada_ad10x": {
       "donor": "PCI\\VEN_10DE&DEV_2684",
       "fallbacks": [
         "PCI\\VEN_10DE&DEV_2704",
         "PCI\\VEN_10DE&DEV_2782"
-      ],
-      "fallback_sections": {
-        "17134": "Section060",
-        "26200": "Section061"
-      }
+      ]
     },
     "ada_workstation_4000": {
       "donor": "PCI\\VEN_10DE&DEV_27B0&SUBSYS_16FA10DE",
       "fallbacks": [
         "PCI\\VEN_10DE&DEV_2782",
         "PCI\\VEN_10DE&DEV_2786"
-      ],
-      "fallback_sections": {
-        "17134": "Section062",
-        "26200": "Section063"
-      }
+      ]
     },
     "ada_workstation_5000": {
       "donor": "PCI\\VEN_10DE&DEV_26B1&SUBSYS_16A110DE",
       "fallbacks": [
         "PCI\\VEN_10DE&DEV_2684",
         "PCI\\VEN_10DE&DEV_2704"
-      ],
-      "fallback_sections": {
-        "17134": "Section064",
-        "26200": "Section065"
-      }
+      ]
     },
     "blackwell_gb20x": {
       "donor": "PCI\\VEN_10DE&DEV_2B85",
       "fallbacks": [
         "PCI\\VEN_10DE&DEV_2B87",
-        "PCI\\VEN_10DE&DEV_2C02",
-        "PCI\\VEN_10DE&DEV_2684"
-      ],
-      "fallback_sections": {
-        "17134": "Section094",
-        "26200": "Section095"
-      }
+        "PCI\\VEN_10DE&DEV_2C02"
+      ]
     }
   },
   "devices": [

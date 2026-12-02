@@ -9,7 +9,7 @@
 <br>
 
 **Открытый нативный драйвер NVIDIA с установщиком на Rust для мобильно-десктопных видеокарт-мутантов**  
-*(RTX 4070m, RTX 4060m, RTX 3070m, RTX 3060m, RTX 2060m, GTX 1660m и ещё 64 конфигурации на чипах AD106/GA104/GA106/TU106)*
+*(RTX 4070m, RTX 4060m, RTX 3070m, RTX 3060m, RTX 2060m, GTX 1660m <!--OFD:OTHER_GPUS-->и ещё 64 конфигурации<!--/OFD:OTHER_GPUS--> на чипах GB20x/AD106/GA104/GA106/TU106)*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![NVIDIA Driver Version](https://img.shields.io/badge/NVIDIA-621.40%20WHQL-76B900?logo=nvidia)](https://www.nvidia.com)
@@ -18,9 +18,11 @@
 
 <br>
 
-<a href="https://disk.yandex.ru/d/hukdz2y3uE8GzQ"><img src="assets/btn_download_ru.svg" alt="Скачать OpenFrankenDriver 621.40 v2 Beta (Яндекс Диск, ~809 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty.svg" alt="Поддержать проект на Boosty" height="48"></a>
+<a href="https://disk.yandex.ru/d/decIjzpdq90lGg"><img src="assets/btn_download_ru.svg" alt="Скачать OpenFrankenDriver 621.40 v2 Beta (Яндекс Диск, ~809 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty.svg" alt="Поддержать проект на Boosty" height="48"></a>
 <br>
-<a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_ru.svg" alt="Скачать OpenFrankenDriver 621.47 WHQL (v1.1.1) — Яндекс.Диск" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) на GitHub" height="48"></a>
+<a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_ru.svg" alt="Скачать OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Яндекс.Диск" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) на GitHub" height="48"></a>
+<br>
+<sub><em><b>v1 Stable</b> — проверенный классический установщик NVI2 &nbsp;•&nbsp; <b>v2 Beta</b> — новый быстрый установщик на Rust в активном тестировании</em></sub>
 
 <br><br>
 
@@ -42,7 +44,7 @@
         <img src="assets/tag_g1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; Нативный Win32 на Rust: без NVI2, IE/MSHTML и CEF<br>
         <img src="assets/tag_g2.svg" height="16" align="absmiddle" alt="02 /">&nbsp; Без NvApp и телеметрии (_nvtopps DisableLoad=1)<br>
         <img src="assets/tag_g3.svg" height="16" align="absmiddle" alt="03 /">&nbsp; Win32-панель nvcplui.exe без Store и интернета<br>
-        <img src="assets/tag_g4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; 70 карт (RM1457588=1), PhysX, HDAudio, NVPI, 17 игр<br>
+        <img src="assets/tag_g4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; <!--OFD:KPI_LINE_RU-->70 карт (RM1457588=1), PhysX, HDAudio, NVPI, 17 игр<!--/OFD:KPI_LINE_RU--><br>
         <img src="assets/tag_g5.svg" height="16" align="absmiddle" alt="05 /">&nbsp; Нетронутый nvlddmkm.sys (EAC/Vanguard) + --uninstall
       </td>
     </tr>
@@ -74,7 +76,7 @@
 
 ## Быстрая установка
 
-1. **Скачайте установщик** по кнопке в шапке или по прямой ссылке: [Яндекс Диск (~809 МиБ / 849 МБ)](https://disk.yandex.ru/d/hukdz2y3uE8GzQ).
+1. **Скачайте установщик** по кнопке в шапке или по прямой ссылке: [Яндекс Диск (~809 МиБ / 848 МБ)](https://disk.yandex.ru/d/decIjzpdq90lGg).
 2. *(При упорной Ошибке 43 или переходе со старых/битых сборок)* Удалите предыдущий драйвер через **DDU (Display Driver Uninstaller)** в безопасном режиме Windows.
 3. Запустите `OpenFrankenDriver_v2_Beta_621.40.exe` *(при срабатывании Windows SmartScreen нажмите «Подробнее» -> «Выполнить в любом случае» — пакет подписан локальным сертификатом проекта; отключать проверку подписи драйверов Windows и включать `testsigning` не нужно)*.
 4. Распаковка займёт **~5–9 секунд**, после чего откроется окно установщика:
@@ -84,7 +86,7 @@
 5. Через **~1.5 минуты** видеокарта заработает без Ошибки 43, а классическая **Панель управления NVIDIA** появится в контекстном меню рабочего стола, на рабочем столе и в меню «Пуск». Временная папка распаковки удаляется автоматически после завершения установки.
 
 > **CLI и логи:**
-> - Тихая установка: `OpenFrankenDriver_v2_Beta_621.40.exe --silent` (также `/s`, `/q`, `--clean`, `--nvpi`, `--no-nvpi`, `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--lang=ru|en`, `--verify`, `--version`, `--help`; возвращает код `3010`, если требуется перезагрузка).
+> - Тихая установка: `OpenFrankenDriver_v2_Beta_621.40.exe --silent` (также `/s`, `/q`, `--clean`, `--nvpi`, `--no-nvpi`, `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=ru|en`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>`; возвращает код `3010`, если требуется перезагрузка).
 > - Проверка и автоматизация (`setup.exe`): `--dry-run` (симуляция в виртуальной ФС/реестре без изменений ОС), `--validate-package`, `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
 > - Удаление: **Параметры -> Установленные приложения -> OpenFrankenDriver** или `"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` для тихого удаления).
 > - Лог установки: `%ProgramData%\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`, либо кнопка **`Copy log`** в окне установщика). Подробнее — в [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
@@ -106,44 +108,18 @@
 
    Скрипт автоматически:
    - Распакует официальный драйвер и удалит конфликтующие `CopyINF` (`nvpcf.inf`, `nvppc.inf`) из `Display.Driver\*.inf`;
-   - Внедрит **70 конфигураций видеокарт-мутантов** из [`data/devices.json`](data/devices.json) с динамическим маппингом INF-секций (5- и 6-значные OS-секции `17134` / `26200` и старше) и фиксом Ошибки 43 (`RM1457588=1`);
+   - Внедрит <!--OFD:MUTANT_GPUS_RU-->**70 конфигураций видеокарт-мутантов**<!--/OFD:MUTANT_GPUS_RU--> из [`data/devices.json`](data/devices.json) с динамическим маппингом INF-секций (5- и 6-значные OS-секции `17134` / `26200` и старше) и фиксом Ошибки 43 (`RM1457588=1`);
    - Выполнит **Phase Guard** официальных `.nvi`-фаз и соберёт декларативный `PhysX\physx_manifest.json`;
    - Извлечёт автономную Win32 Панель управления (`nvcplui.exe`) из `Display.Driver\NVCPL\*.appx|*.msix|*.msixbundle`;
-   - Вырежет NVI2-остатки (`DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), скрытую телеметрию (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`), ноутбучные OEM INF (по умолчанию; `--keep-oem-infs` сохраняет их) и **~610 МБ** Linux/WSL2-библиотек (`*.so`, `nvidia-smi` ELF) внутри `Display.Driver` с чисткой INF-ссылок (флаг `--keep-wsl` оставляет WSL2);
+   - Вырежет NVI2-остатки (`DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), скрытую телеметрию (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`), ноутбучные OEM INF (по умолчанию; `--keep-oem-infs` сохраняет их) и **~610–640 МБ** Linux/WSL2-библиотек (`*.so`, `nvidia-smi` ELF) внутри `Display.Driver` с чисткой INF-ссылок (флаг `--keep-wsl` оставляет WSL2);
    - Пересоберёт и подпишет каталог безопасности `nv_disp.cat` (`CatalogVersion=2`, `SHA256`) со штампом времени RFC3161 (или чисто офлайн без TSA при `--offline`);
-   - Скомпилирует и подпишет [`src/setup_rust`](src/setup_rust) с запечённым V12+ ASCII/Braille Showcase (`data/showcase_v12.bin`, быстрый DIBSection-рендерер, кеш `build_cache/engine/<hash>/` + `--prebuilt-engine`), обрежет `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, добавит NVPI, пройдёт **Smoke Check** (вкл. проверку INF через WDK `infverif.exe` и висячих секций `AddReg`/`Services`/`RegisterDlls`), соберёт SFX-стаб [`src/sfx_rust`](src/sfx_rust) и проверит финальный `.exe` через `signtool verify /pa`.
+   - Скомпилирует и подпишет [`src/setup_rust`](src/setup_rust) с запечённым V12+ ASCII/Braille Showcase (<!--OFD:SC_COUNT-->17<!--/OFD:SC_COUNT--> игр, `data/showcase_v12.bin`, быстрый DIBSection-рендерер, кеш `build_cache/engine/<hash>/` + `--prebuilt-engine`), обрежет `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, добавит NVPI, пройдёт **Smoke Check** (вкл. проверку INF через WDK `infverif.exe` и висячих секций `AddReg`/`Services`/`RegisterDlls`), соберёт SFX-стаб [`src/sfx_rust`](src/sfx_rust) и проверит финальный `.exe` через `signtool verify /pa`.
 
 ---
 
-### Способ 2: Ручная сборка шаг за шагом
+### Способ 2: Полный релиз и ручная сборка
 
-> Для воспроизведения полного пакета без пропусков рекомендуется [`scripts/build.py`](scripts/build.py), так как ручная сборка требует генерации `nv_disp.cdf`, `physx_manifest.json`, `Showcase` и подписи всех артефактов. Ниже приведены ключевые команды этапов (подробности в [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md)):
-
-1. **Распаковка исходного пакета NVIDIA**:
-   ```cmd
-   7z x "драйвер.exe" -obuild_work -y
-   ```
-2. **Патчинг `Display.Driver\nv_dispi.inf`**:
-   ```cmd
-   python scripts/inject.py build_work/Display.Driver/nv_dispi.inf
-   ```
-3. **Сертификат и Win32 Панель управления (`Display.NVCPL`)**:
-   - Сгенерируйте сертификат (`powershell -ExecutionPolicy Bypass -File scripts/create_cert.ps1`) и скопируйте `.cer` в `build_work/FrankenDriver/FrankenDriver.cer`;
-   - Извлеките `nvcplui.exe`, `nvcpluir.dll`, `NvGpuUtilization.exe`, `nvImage.dll`, `EULA.txt` из `build_work/Display.Driver/NVCPL/*.appx` в `build_work/Display.NVCPL/`, затем удалите `Display.Driver/NVCPL`.
-4. **Генерация и подпись каталога безопасности (`build_work\Display.Driver\nv_disp.cat`)**:
-   Разверните сжатые `.dl_` / `.ex_` / `.sy_` в `build_work\Display.Driver` через `expand`, создайте `nv_disp.cdf` (`[CatalogHeader]` `CatalogVersion=2` + `<HASH>tag=relpath` для всех файлов `Display.Driver`), соберите и подпишите каталог, затем удалите `nv_disp.cdf` и временные файлы:
-   ```cmd
-   pushd build_work\Display.Driver
-   makecat -v nv_disp.cdf
-   signtool sign /f ..\..\certs\OpenFrankenDriver.pfx /p 1234 /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 nv_disp.cat
-   popd
-   ```
-5. **Сборка нативных Rust-бинарников и монолитного `.exe`**:
-   ```cmd
-   set RUSTFLAGS=-C target-feature=+crt-static
-   cargo build --release --manifest-path src/Cargo.toml -p open_franken_setup -p open_franken_sfx
-   ```
-   Подпишите `setup.exe`, подготовьте `PhysX\physx_manifest.json`, `NVProfileInspector`, `Showcase` и `package_meta.json` (см. [`scripts/beta_builder.py`](scripts/beta_builder.py)), упакуйте рабочую папку в `payload.7z` (`-m0=LZMA2:d24 -mf=off -mx=4 -ms=on -mmt=16`), допишите к `sfx_stub.exe` блок метаданных (`;!@OFD@!1` ... `version=<ver>` ... `install_dir=...` ... `;!@OFD_END@!`), приклейте `payload.7z` и подпишите итоговый `.exe` (подробнее — в [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) и [ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+Для полного релизного прогона (пересборка бинарников без `--prebuilt-engine`, обновление документации/SVG и проверка пакета) используйте [`scripts/release.py`](scripts/release.py), а пошаговые команды каждого этапа (`inject.py`, `makecat`, `signtool`, сборка Rust и упаковка `payload.7z`) вынесены в единый справочник [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) и [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 

@@ -34,10 +34,10 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     draw_text(
         hdc,
         tr("Нативная быстрая установка без NVI2, телеметрии и NVIDIA App", "Fast native SetupAPI install — zero NVI2, telemetry, or NVIDIA App"),
-        RECT { left, top: st.s(78), right, bottom: st.s(98) },
+        RECT { left, top: st.s(76), right, bottom: st.s(94) },
         f_sub,
         COL_MUTED,
-        DT_LEFT | DT_SINGLELINE,
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
     let mut y = st.s(98);
@@ -52,42 +52,63 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     );
     y += rh + gap;
 
+    let missing_msg = tr("Компонент отсутствует в этом пакете", "Component is not present in this package");
     draw_checkbox_row(
-        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkNvcpl, st.opts.install_nvcpl, false, false,
+        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkNvcpl,
+        st.avail.nvcpl && st.opts.install_nvcpl, !st.avail.nvcpl, false,
         tr("Классическая Панель управления (nvcplui.exe)", "Classic NVIDIA Control Panel (nvcplui.exe)"),
-        tr("Автономная Win32-панель без Microsoft Store + ярлыки и контекстное меню", "Standalone Win32 panel without Microsoft Store + shortcuts & context menu"),
+        if st.avail.nvcpl {
+            tr("Автономная Win32-панель без Microsoft Store + ярлыки и контекстное меню", "Standalone Win32 panel without Microsoft Store + shortcuts & context menu")
+        } else {
+            missing_msg
+        },
         f_row_t, f_row_s,
     );
     y += rh + gap;
 
-    draw_checkbox_row(
-        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkHdaudio, st.opts.install_hdaudio, false, false,
-        &format!("{} ({})", tr("Аудиодрайвер NVIDIA HD Audio", "NVIDIA HD Audio Driver"), st.meta.hdaudio_version),
-        &format!(
+    let hda_sub = if st.avail.hdaudio {
+        format!(
             "{} (~{} {})",
             tr("Вывод звука через HDMI и DisplayPort", "HDMI / DisplayPort digital audio driver"),
             st.meta.component_sizes_mb.hdaudio,
             tr("МБ", "MB")
-        ),
+        )
+    } else {
+        missing_msg.to_string()
+    };
+    draw_checkbox_row(
+        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkHdaudio,
+        st.avail.hdaudio && st.opts.install_hdaudio, !st.avail.hdaudio, false,
+        &format!("{} ({})", tr("Аудиодрайвер NVIDIA HD Audio", "NVIDIA HD Audio Driver"), st.meta.hdaudio_version),
+        &hda_sub,
         f_row_t, f_row_s,
     );
     y += rh + gap;
 
     draw_checkbox_row(
-        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkPhysx, st.opts.install_physx, false, false,
+        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkPhysx,
+        st.avail.physx && st.opts.install_physx, !st.avail.physx, false,
         &format!("NVIDIA PhysX ({})", st.meta.physx_version),
-        tr("Игровой физический движок (32+64 реестр, снос старого MSI)", "Physics engine runtime (x86+x64 registry, cleans legacy MSI)"),
+        if st.avail.physx {
+            tr("Игровой физический движок (32+64 реестр, снос старого MSI)", "Physics engine runtime (x86+x64 registry, cleans legacy MSI)")
+        } else {
+            missing_msg
+        },
         f_row_t, f_row_s,
     );
     y += rh + gap;
 
+    let vc_disabled = !st.avail.vcpp;
     let vc_sub = if st.sys.vc_x64_ok && st.sys.vc_x86_ok {
         tr("Уже установлен в системе (пропуск при установке)", "Already installed on system (will be skipped)")
+    } else if !st.avail.vcpp {
+        missing_msg
     } else {
         tr("Установит отсутствующие библиотеки VC++ x64 / x86 тихо", "Silently installs missing VC++ x64 / x86 redistributables")
     };
     draw_checkbox_row(
-        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkVcpp, st.opts.install_vcpp, false, false,
+        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkVcpp,
+        !vc_disabled && st.opts.install_vcpp, vc_disabled, false,
         &format!("Visual C++ Runtime 2015–2022 ({})", st.meta.vcpp_version),
         vc_sub,
         f_row_t, f_row_s,
@@ -95,9 +116,14 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     y += rh + gap;
 
     draw_checkbox_row(
-        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkNvpi, st.opts.install_nvpi, false, false,
+        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkNvpi,
+        st.avail.nvpi && st.opts.install_nvpi, !st.avail.nvpi, false,
         &format!("NVIDIA Profile Inspector (v{})", st.meta.nvpi_version),
-        tr("Продвинутая настройка профилей игр и скрытых флагов (ярлык в Пуск -> NVIDIA)", "Advanced per-game profiles & hidden flags (Start Menu -> NVIDIA)"),
+        if st.avail.nvpi {
+            tr("Продвинутая настройка профилей игр и скрытых флагов (ярлык в Пуск -> NVIDIA)", "Advanced per-game profiles & hidden flags (Start Menu -> NVIDIA)")
+        } else {
+            missing_msg
+        },
         f_row_t, f_row_s,
     );
     y += rh + st.s(11);
@@ -127,10 +153,6 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     let bw_inst = btn_width(hdc, f_btn, inst_lbl, 146, st);
     draw_button(hdc, st, RECT { left: right - bw_inst, top: btn_y1, right, bottom: btn_y2 }, HitId::BtnInstall, inst_lbl, true, false, f_btn);
     draw_button(hdc, st, RECT { left: right - bw_inst - st.s(10) - bw_cancel, top: btn_y1, right: right - bw_inst - st.s(10), bottom: btn_y2 }, HitId::BtnCancel, cancel_lbl, false, false, f_btn);
-
-    for f in [f_h1, f_sub, f_row_t, f_row_s, f_btn] {
-        DeleteObject(f as HGDIOBJ);
-    }
 }
 
 pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i32, cw: i32, ch: i32) {
@@ -213,12 +235,10 @@ pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i3
             SelectObject(hdc, old_f);
             let single_h = st.s(px + 8);
             if calc.h() <= single_h || px == 15 {
-                DeleteObject(chosen_font as HGDIOBJ);
                 chosen_font = cand;
                 title_h = calc.h().min(st.s(54));
                 break;
             }
-            DeleteObject(cand as HGDIOBJ);
         }
 
         // Measure quote height cleanly
@@ -257,7 +277,6 @@ pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i3
             COL_TEXT,
             DT_LEFT | DT_WORDBREAK,
         );
-        DeleteObject(chosen_font as HGDIOBJ);
 
         let q_top = title_top + title_h + st.s(5);
         draw_text(
@@ -354,10 +373,29 @@ pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i3
     if fw > 0 {
         fill_rect(hdc, RECT { left: track.left, top: track.top, right: track.left + fw, bottom: track.bottom }, COL_GREEN);
     }
+}
 
-    for f in [f_quote, f_author, f_stat] {
-        DeleteObject(f as HGDIOBJ);
-    }
+unsafe fn paint_error_card(
+    hdc: HDC,
+    st: &mut AppState,
+    left: i32,
+    right: i32,
+    ch: i32,
+    title: &str,
+    err: &str,
+    f_h1: HFONT,
+    f_txt: HFONT,
+    f_small: HFONT,
+    f_btn: HFONT,
+) {
+    draw_text(hdc, title, RECT { left, top: st.s(48), right, bottom: st.s(78) }, f_h1, COL_RED_HOVER, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let box_rc = RECT { left, top: st.s(92), right, bottom: ch - st.s(94) };
+    draw_square_box(hdc, box_rc, COL_CARD, COL_RED_HOVER);
+    draw_text(hdc, err, RECT { left: box_rc.left + st.s(16), top: box_rc.top + st.s(16), right: box_rc.right - st.s(16), bottom: box_rc.bottom - st.s(16) }, f_txt, COL_TEXT, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    draw_text(hdc, &format!("{}: {}", tr("Лог сохранён", "Log saved"), win32::log_file_path().display()), RECT { left, top: ch - st.s(82), right, bottom: ch - st.s(62) }, f_small, COL_MUTED, DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+    let close_lbl = tr("Закрыть", "Close");
+    let bw_close = btn_width(hdc, f_btn, close_lbl, 130, st);
+    draw_button(hdc, st, RECT { left: right - bw_close, top: ch - st.s(54), right, bottom: ch - st.s(18) }, HitId::BtnDoneClose, close_lbl, false, false, f_btn);
 }
 
 pub(super) unsafe fn paint_screen_done(hdc: HDC, st: &mut AppState, x0: i32, cw: i32, ch: i32) {
@@ -370,14 +408,7 @@ pub(super) unsafe fn paint_screen_done(hdc: HDC, st: &mut AppState, x0: i32, cw:
     let f_btn = make_font(st, 13, FW_BOLD, false);
 
     if let Some(err) = st.error_text.clone() {
-        draw_text(hdc, tr("Установка прервана с ошибкой", "Installation Failed"), RECT { left, top: st.s(48), right, bottom: st.s(78) }, f_h1, COL_RED_HOVER, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let box_rc = RECT { left, top: st.s(92), right, bottom: ch - st.s(94) };
-        draw_square_box(hdc, box_rc, COL_CARD, COL_RED_HOVER);
-        draw_text(hdc, &err, RECT { left: box_rc.left + st.s(16), top: box_rc.top + st.s(16), right: box_rc.right - st.s(16), bottom: box_rc.bottom - st.s(16) }, f_txt, COL_TEXT, DT_LEFT | DT_WORDBREAK);
-        draw_text(hdc, &format!("{}: {}", tr("Лог сохранён", "Log saved"), win32::log_file_path().display()), RECT { left, top: ch - st.s(82), right, bottom: ch - st.s(62) }, f_small, COL_MUTED, DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
-        let close_lbl = tr("Закрыть", "Close");
-        let bw_close = btn_width(hdc, f_btn, close_lbl, 130, st);
-        draw_button(hdc, st, RECT { left: right - bw_close, top: ch - st.s(54), right, bottom: ch - st.s(18) }, HitId::BtnDoneClose, close_lbl, false, false, f_btn);
+        paint_error_card(hdc, st, left, right, ch, tr("Установка прервана с ошибкой", "Installation Failed"), &err, f_h1, f_txt, f_small, f_btn);
     } else if let Some(rep) = st.install_report.clone() {
         let heading = if rep.reboot_required {
             tr("Установка завершена (нужна перезагрузка)", "Installation Complete (Reboot Required)")
@@ -399,7 +430,7 @@ pub(super) unsafe fn paint_screen_done(hdc: HDC, st: &mut AppState, x0: i32, cw:
                 summary.push_str(&format!("  • {w}\r\n"));
             }
         }
-        draw_text(hdc, &summary, RECT { left: box_rc.left + st.s(16), top: box_rc.top + st.s(16), right: box_rc.right - st.s(16), bottom: box_rc.bottom - st.s(16) }, f_txt, COL_TEXT, DT_LEFT | DT_WORDBREAK);
+        draw_text(hdc, &summary, RECT { left: box_rc.left + st.s(16), top: box_rc.top + st.s(16), right: box_rc.right - st.s(16), bottom: box_rc.bottom - st.s(16) }, f_txt, COL_TEXT, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         draw_text(hdc, &format!("{}: {}", tr("Лог сохранён", "Log saved"), rep.log_path.display()), RECT { left, top: ch - st.s(82), right, bottom: ch - st.s(62) }, f_small, COL_MUTED, DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
 
         if rep.reboot_required {
@@ -414,10 +445,6 @@ pub(super) unsafe fn paint_screen_done(hdc: HDC, st: &mut AppState, x0: i32, cw:
             let bw_done = btn_width(hdc, f_btn, done_lbl, 146, st);
             draw_button(hdc, st, RECT { left: right - bw_done, top: ch - st.s(54), right, bottom: ch - st.s(18) }, HitId::BtnDonePrimary, done_lbl, true, false, f_btn);
         }
-    }
-
-    for f in [f_h1, f_txt, f_small, f_btn] {
-        DeleteObject(f as HGDIOBJ);
     }
 }
 
@@ -436,16 +463,16 @@ pub(super) unsafe fn paint_screen_uninstall_confirm(hdc: HDC, st: &mut AppState,
     let msg = tr(
         "Будут полностью удалены:\r\n\
       • Видеодрайвер NVIDIA и аудиодрайвер HD Audio из DriverStore (pnputil)\r\n\
-      • Классическая Панель управления NVIDIA (Win32) и ярлыки\r\n\
+      • Классическая Панель управления NVIDIA (Win32), Profile Inspector и ярлыки\r\n\
       • NVIDIA PhysX (файлы, 32+64 ветки реестра и переменная PATH)\r\n\
-      • Настройки NGXCore, nvtopps, кэши шейдеров (DXCache / GLCache / ComputeCache)\r\n\
-      • Запись OpenFrankenDriver в «Программах и компонентах» Windows",
+      • Настройки NGXCore, nvtopps, кэши шейдеров и сертификат FrankenDriver\r\n\
+      • Восстановлена политика Windows Update и удалена запись OpenFrankenDriver из Программ Windows",
         "The following components will be completely removed:\r\n\
       • NVIDIA Display Driver & HD Audio from DriverStore (pnputil)\r\n\
-      • Classic NVIDIA Control Panel (Win32) and shortcuts\r\n\
+      • Classic NVIDIA Control Panel (Win32), Profile Inspector, and shortcuts\r\n\
       • NVIDIA PhysX (files, x86+x64 registry keys, and system PATH)\r\n\
-      • NGXCore, plugin settings, and shader caches (DXCache / GLCache / ComputeCache)\r\n\
-      • OpenFrankenDriver entry in Windows Installed Apps",
+      • NGXCore, plugin settings, shader caches, and the FrankenDriver certificate\r\n\
+      • Windows Update driver policy will be restored and the OpenFrankenDriver ARP entry removed",
     );
     draw_text(hdc, msg, RECT { left: box_rc.left + st.s(18), top: box_rc.top + st.s(18), right: box_rc.right - st.s(18), bottom: box_rc.bottom - st.s(18) }, f_txt, COL_TEXT, DT_LEFT | DT_WORDBREAK);
 
@@ -455,10 +482,6 @@ pub(super) unsafe fn paint_screen_uninstall_confirm(hdc: HDC, st: &mut AppState,
     let bw_back = btn_width(hdc, f_btn, back_lbl, 110, st);
     draw_button(hdc, st, RECT { left: right - bw_del, top: ch - st.s(54), right, bottom: ch - st.s(18) }, HitId::BtnUninstallConfirm, del_lbl, false, true, f_btn);
     draw_button(hdc, st, RECT { left: right - bw_del - st.s(10) - bw_back, top: ch - st.s(54), right: right - bw_del - st.s(10), bottom: ch - st.s(18) }, HitId::BtnUninstallBack, back_lbl, false, false, f_btn);
-
-    for f in [f_h1, f_txt, f_btn] {
-        DeleteObject(f as HGDIOBJ);
-    }
 }
 
 pub(super) unsafe fn paint_screen_uninstalling(hdc: HDC, st: &mut AppState, x0: i32, cw: i32, ch: i32) {
@@ -468,7 +491,7 @@ pub(super) unsafe fn paint_screen_uninstalling(hdc: HDC, st: &mut AppState, x0: 
     let f_stat = make_font(st, 13, FW_SEMIBOLD, false);
 
     draw_text(hdc, tr("Удаление драйвера...", "Uninstalling Driver..."), RECT { left, top: st.s(48), right, bottom: st.s(78) }, f_h1, COL_TEXT, DT_LEFT | DT_SINGLELINE);
-    draw_text(hdc, &st.status_text, RECT { left, top: st.s(180), right: right - st.s(60), bottom: st.s(204) }, f_stat, COL_TEXT, DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, &st.status_text, RECT { left, top: st.s(180), right: right - st.s(60), bottom: st.s(204) }, f_stat, COL_TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
     draw_text(hdc, &format!("{}%", st.progress), RECT { left: right - st.s(56), top: st.s(180), right, bottom: st.s(204) }, f_stat, COL_GREEN, DT_RIGHT | DT_SINGLELINE);
 
     let track = RECT { left, top: st.s(212), right, bottom: st.s(226) };
@@ -479,8 +502,6 @@ pub(super) unsafe fn paint_screen_uninstalling(hdc: HDC, st: &mut AppState, x0: 
     }
 
     let _ = ch;
-    DeleteObject(f_h1 as HGDIOBJ);
-    DeleteObject(f_stat as HGDIOBJ);
 }
 
 pub(super) unsafe fn paint_screen_uninstall_done(hdc: HDC, st: &mut AppState, x0: i32, cw: i32, ch: i32) {
@@ -492,49 +513,7 @@ pub(super) unsafe fn paint_screen_uninstall_done(hdc: HDC, st: &mut AppState, x0
     let f_btn = make_font(st, 13, FW_BOLD, false);
 
     if let Some(err) = st.error_text.clone() {
-        draw_text(
-            hdc,
-            tr("Удаление прервано с ошибкой", "Uninstallation Failed"),
-            RECT { left, top: st.s(48), right, bottom: st.s(78) },
-            f_h1,
-            COL_RED_HOVER,
-            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-        let box_rc = RECT { left, top: st.s(92), right, bottom: ch - st.s(94) };
-        draw_square_box(hdc, box_rc, COL_CARD, COL_RED_HOVER);
-        draw_text(
-            hdc,
-            &err,
-            RECT {
-                left: box_rc.left + st.s(16),
-                top: box_rc.top + st.s(16),
-                right: box_rc.right - st.s(16),
-                bottom: box_rc.bottom - st.s(16),
-            },
-            f_txt,
-            COL_TEXT,
-            DT_LEFT | DT_WORDBREAK,
-        );
-        draw_text(
-            hdc,
-            &format!("{}: {}", tr("Лог сохранён", "Log saved"), win32::log_file_path().display()),
-            RECT { left, top: ch - st.s(82), right, bottom: ch - st.s(62) },
-            f_small,
-            COL_MUTED,
-            DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS,
-        );
-        let close_lbl = tr("Закрыть", "Close");
-        let bw_close = btn_width(hdc, f_btn, close_lbl, 130, st);
-        draw_button(
-            hdc,
-            st,
-            RECT { left: right - bw_close, top: ch - st.s(54), right, bottom: ch - st.s(18) },
-            HitId::BtnDoneClose,
-            close_lbl,
-            false,
-            false,
-            f_btn,
-        );
+        paint_error_card(hdc, st, left, right, ch, tr("Удаление прервано с ошибкой", "Uninstallation Failed"), &err, f_h1, f_txt, f_small, f_btn);
     } else {
         draw_text(hdc, tr("Удаление завершено", "Uninstallation Complete"), RECT { left, top: st.s(48), right, bottom: st.s(78) }, f_h1, COL_GREEN, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         let info = if st.uninstall_reboot {
@@ -549,6 +528,7 @@ pub(super) unsafe fn paint_screen_uninstall_done(hdc: HDC, st: &mut AppState, x0
             )
         };
         draw_text(hdc, info, RECT { left, top: st.s(96), right, bottom: st.s(166) }, f_txt, COL_TEXT, DT_LEFT | DT_WORDBREAK);
+        draw_text(hdc, &format!("{}: {}", tr("Лог сохранён", "Log saved"), win32::log_file_path().display()), RECT { left, top: ch - st.s(82), right, bottom: ch - st.s(62) }, f_small, COL_MUTED, DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
 
         if st.uninstall_reboot {
             let reb_lbl = tr("Перезагрузить сейчас", "Reboot Now");
@@ -562,10 +542,6 @@ pub(super) unsafe fn paint_screen_uninstall_done(hdc: HDC, st: &mut AppState, x0
             let bw_done = btn_width(hdc, f_btn, done_lbl, 146, st);
             draw_button(hdc, st, RECT { left: right - bw_done, top: ch - st.s(54), right, bottom: ch - st.s(18) }, HitId::BtnDoneClose, done_lbl, true, false, f_btn);
         }
-    }
-
-    for f in [f_h1, f_txt, f_small, f_btn] {
-        DeleteObject(f as HGDIOBJ);
     }
 }
 

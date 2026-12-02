@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::gpu::PackageMeta;
 use crate::i18n::tr;
-use crate::sys_ops::{LiveWin32Ops, SystemOps};
+use crate::sys_ops::SystemOps;
 use crate::win32::{self, RegView};
 
 pub(super) fn remove_store_nvcpl_if_present(
@@ -29,29 +29,68 @@ pub(super) fn remove_store_nvcpl_if_present(
     if has_pfn {
         ops.reg_delete_value(pfn_key, pfn_name, RegView::Native64);
     }
+    let pkg_prefix_low = pkg_prefix.to_ascii_lowercase();
+    let has_appx_reg = !pkg_prefix_low.is_empty()
+        && [
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\InboxApplications",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Staged",
+            r"HKCU\SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+        ]
+        .iter()
+        .any(|k| {
+            ops.reg_enum_subkeys(k, RegView::Native64)
+                .into_iter()
+                .any(|sub| sub.to_ascii_lowercase().contains(&pkg_prefix_low))
+        });
+    if !has_pfn && !has_appx_reg {
+        return "AppX NVCPL: none";
+    }
     let ps = sys32.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
     if ops.path_is_file(&ps) && !pkg_prefix.is_empty() {
         let ps_cmd = format!(
-            "$removed = $false; \
+            "$removed = $false; $errs = @(); \
              try {{ \
                $pkgs = @(Get-AppxPackage -AllUsers -Name '*{pkg_prefix}*' -ErrorAction Stop); \
                if ($pkgs.Count -gt 0) {{ $pkgs | Remove-AppxPackage -AllUsers -ErrorAction Stop; $removed = $true }} \
-             }} catch {{}}; \
+             }} catch {{ $errs += $_.Exception.Message }}; \
              try {{ \
                $prov = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object {{ $_.DisplayName -like '*{pkg_prefix}*' -or $_.PackageName -like '*{pkg_prefix}*' }}); \
                if ($prov.Count -gt 0) {{ $prov | Remove-AppxProvisionedPackage -Online -ErrorAction Stop | Out-Null; $removed = $true }} \
-             }} catch {{}}; \
-             if ($removed) {{ Write-Output 'REMOVED' }}"
+             }} catch {{ $errs += $_.Exception.Message }}; \
+             if ($removed) {{ Write-Output 'REMOVED' }} \
+             foreach ($e in $errs) {{ Write-Output ('ERR:' + $e) }}"
         );
         match ops.run_hidden_timeout(
             &ps,
             &["-NoProfile", "-NonInteractive", "-Command", &ps_cmd],
-            15_000,
+            60_000,
         ) {
-            Ok((0, out, false)) if out.contains("REMOVED") => return "AppX NVCPL: removed",
-            Ok((_, _, true)) => return "AppX NVCPL: timeout 15s",
-            Ok((rc, _, false)) if rc != 0 => return "AppX NVCPL: warn",
-            _ => {}
+            Ok((0, out, false)) => {
+                let mut had_err = false;
+                for line in out.lines().filter(|l| l.trim_start().starts_with("ERR:")) {
+                    ops.log_line(&format!("WARNING: AppX NVCPL cleanup note: {}", line.trim()));
+                    had_err = true;
+                }
+                if out.contains("REMOVED") {
+                    return "AppX NVCPL: removed";
+                }
+                if had_err {
+                    return "AppX NVCPL: warn";
+                }
+            }
+            Ok((_, _, true)) => {
+                ops.log_line("WARNING: Store NVCPL removal timed out (60s)");
+                return "AppX NVCPL: timeout 60s";
+            }
+            Ok((rc, out, false)) => {
+                ops.log_line(&format!("WARNING: Store NVCPL removal exited rc={rc}: {}", out.trim()));
+                return "AppX NVCPL: warn";
+            }
+            Err(e) => {
+                ops.log_line(&format!("WARNING: Store NVCPL removal launch failed: {e}"));
+                return "AppX NVCPL: warn";
+            }
         }
     }
     if has_pfn {
@@ -108,15 +147,6 @@ fn deploy_nvcpl_files(
     Ok(())
 }
 
-#[allow(dead_code)]
-pub fn install_win32_nvcpl<G: FnMut(&str)>(
-    pkg_root: &Path,
-    meta: &PackageMeta,
-    on_crt: &mut G,
-) -> Result<(), String> {
-    install_win32_nvcpl_with_ops(&LiveWin32Ops, pkg_root, meta, on_crt)
-}
-
 pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
     ops: &dyn SystemOps,
     pkg_root: &Path,
@@ -132,11 +162,11 @@ pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
 
     ops.terminate_processes_by_name("nvcplui.exe");
     ops.terminate_processes_by_name("NvGpuUtilization.exe");
-    ops.stop_service("NVDisplay.ContainerLocalSystem", 8_000);
+    ops.stop_service("NVDisplay.ContainerLocalSystem", 18_000);
+    ops.terminate_processes_by_name("nvcontainer.exe");
 
     ops.create_dir_all(&dst_dir)
         .map_err(|e| format!("{} {}: {e}", tr("Не удалось создать", "Failed to create"), dst_dir.display()))?;
-    apply_nvcpl_policy_flags_with_ops(ops, &meta.nvcpl_reg_startup_flags)?;
     let nvcpl_refs: Vec<&str> = meta.nvcpl_files.iter().map(|s| s.as_str()).collect();
     deploy_nvcpl_files(ops, &src_dir, &dst_dir, &nvcpl_refs, &meta.nvcpl_required_files, "copied")?;
     on_crt(&format!("NVCPL.CPY:{}_FILES", nvcpl_refs.len()));
@@ -155,12 +185,31 @@ pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
     ops.reg_set_string(&format!(r"{ctx_key}\command"), "", &format!("\"{exe_str}\""), RegView::Native64)?;
     on_crt("NVCPL.REG:AppPaths+CtxMenu");
 
-    let mut svc_ok = ops.start_service("NVDisplay.ContainerLocalSystem", 25_000);
-    if !svc_ok {
-        ops.log_line("NVDisplay.ContainerLocalSystem not yet running; retrying...");
-        std::thread::sleep(std::time::Duration::from_millis(1_500));
-        svc_ok = ops.start_service("NVDisplay.ContainerLocalSystem", 15_000);
+    on_crt("APPX.SCAN:NVIDIAControlPanel");
+    let appx_msg = remove_store_nvcpl_if_present(ops, &ops.system_directory(), &meta.nvcpl_store_pfn);
+    on_crt(appx_msg);
+
+    let container_svc_key = r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem";
+    if ops.reg_read_dword(container_svc_key, "Start", RegView::Native64) == Some(4) {
+        if let Err(e) = ops.reg_set_dword(container_svc_key, "Start", 2, RegView::Native64) {
+            ops.log_line(&format!("WARNING: could not reset NVDisplay.ContainerLocalSystem Start=2: {e}"));
+        } else {
+            ops.log_line("Re-enabled NVDisplay.ContainerLocalSystem (Start=2 / Auto) before start.");
+        }
     }
+
+    let svc_ok = if ops.has_active_nvidia_display_driver() {
+        let mut ok = ops.start_service("NVDisplay.ContainerLocalSystem", 25_000);
+        if !ok {
+            ops.log_line("NVDisplay.ContainerLocalSystem not yet running; retrying...");
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            ok = ops.start_service("NVDisplay.ContainerLocalSystem", 15_000);
+        }
+        ok
+    } else {
+        ops.log_line("No active NVIDIA display driver (reboot pending or headless); attempting short container start.");
+        ops.start_service("NVDisplay.ContainerLocalSystem", 3_000)
+    };
     ops.log_line(&format!("SVC.START NVDisplay.ContainerLocalSystem running={svc_ok}"));
     on_crt(if svc_ok { "SVC.START:NVDisplayContainer[OK]" } else { "SVC.START:NVDisplayContainer[WARN]" });
 

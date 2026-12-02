@@ -45,10 +45,47 @@ def parse_physx_nvi(nvi_path, profile=None):
         if "upgradecode" in pname and pval.startswith("{"):
             nvi_upgrade_codes.append(pval)
 
+    def _iter_phase_elements(parent_el):
+        for child in parent_el:
+            if child.tag == "if":
+                if child.attrib:
+                    attrs = " ".join(f"{k}={v!r}" for k, v in sorted(child.attrib.items()))
+                    print(f"[i] PhysX.nvi flattening conditional <if {attrs}> block.")
+                yield from _iter_phase_elements(child)
+            else:
+                yield child
+
     phases = root.find("phases")
     if phases is not None:
-        for st in phases.findall("standard"):
+        expected_children = {
+            "copyFiles": {"copyFile"},
+            "addRegistries": {"addRegistry"},
+            "addRegistries64": {"addRegistry"},
+            "AddEnvSettings": {"addPath"},
+        }
+        ignored_phases = {"confirm-install", "uninstalloldmsi"}
+        for st in _iter_phase_elements(phases):
             phase_name = st.attrib.get("phase", "")
+            if st.tag in ("custom", "confirm"):
+                if phase_name.strip().lower() not in ignored_phases:
+                    raise RuntimeError(
+                        f"Unsupported PhysX.nvi phase <{st.tag} phase={phase_name!r}> in {nvi_path}"
+                    )
+                continue
+            if st.tag != "standard":
+                raise RuntimeError(
+                    f"Unsupported PhysX.nvi phase element <{st.tag} phase={phase_name!r}> in {nvi_path}"
+                )
+            if phase_name not in expected_children:
+                raise RuntimeError(
+                    f"Unsupported PhysX.nvi <standard phase={phase_name!r}> in {nvi_path}"
+                )
+            allowed = expected_children[phase_name]
+            for child in st:
+                if child.tag not in allowed:
+                    raise RuntimeError(
+                        f"Unsupported element <{child.tag}> inside PhysX.nvi phase '{phase_name}'"
+                    )
             if phase_name == "copyFiles":
                 for cf in st.findall("copyFile"):
                     src = expand(cf.attrib.get("source", ""))

@@ -79,3 +79,10 @@ fn reg_read_string_checked_distinguishes_missing_and_valid() {
 
     assert_eq!(reg_read_string_checked("ПриветМир\\Key", "Val", RegView::Native64), Err(-1));
 }
+
+#[test]
+fn devinstall_params_w_matches_win64_abi_size() {
+    if cfg!(target_pointer_width = "64") {
+        assert_eq!(std::mem::size_of::<super::ffi::SP_DEVINSTALL_PARAMS_W>(), 584);
+    }
+}

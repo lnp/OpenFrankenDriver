@@ -31,7 +31,7 @@ def _ru_plural(n, one, few, many):
 
 
 def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
-    """Load SSOT data from data/*.json and optional built installer binary."""
+    """Load SSOT data from data/*.json and optional explicit built installer binary."""
     with open(os.path.join(repo_dir, "data", "devices.json"), "r", encoding="utf-8") as f:
         dev_data = json.load(f)
     devices = dev_data.get("devices")
@@ -55,6 +55,14 @@ def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
         if m:
             ver = m.group(1)
     if not ver:
+        rel_json = f"{os.path.abspath(exe_path)}.release.json" if exe_path else None
+        if rel_json and os.path.isfile(rel_json):
+            with open(rel_json, "r", encoding="utf-8") as rf:
+                rdata = json.load(rf)
+            ver = str(rdata.get("version", "")).strip()
+            if size_bytes is None:
+                size_bytes = rdata.get("size_bytes")
+    if not ver:
         readme_p = os.path.join(repo_dir, "README.md")
         if os.path.isfile(readme_p):
             with open(readme_p, "r", encoding="utf-8") as f:
@@ -63,16 +71,10 @@ def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
                     ver = m.group(1)
     ver = ver or "621.40"
 
-    resolved_exe = exe_path
-    if not resolved_exe:
-        cand = os.path.join(os.path.dirname(repo_dir), f"OpenFrankenDriver_v2_Beta_{ver}.exe")
-        if os.path.isfile(cand):
-            resolved_exe = cand
-
-    if size_bytes is None and resolved_exe and os.path.isfile(resolved_exe):
-        size_bytes = os.path.getsize(resolved_exe)
-    if (size_bytes is None or size_bytes <= 0) and resolved_exe:
-        rel_json = f"{os.path.abspath(resolved_exe)}.release.json"
+    if size_bytes is None and exe_path and os.path.isfile(exe_path):
+        size_bytes = os.path.getsize(exe_path)
+    if (size_bytes is None or size_bytes <= 0) and exe_path:
+        rel_json = f"{os.path.abspath(exe_path)}.release.json"
         if os.path.isfile(rel_json):
             with open(rel_json, "r", encoding="utf-8") as rf:
                 size_bytes = json.load(rf).get("size_bytes")
@@ -81,8 +83,18 @@ def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
         size_mib = round(size_bytes / (1024 * 1024))
         size_mb = round(size_bytes / 1_000_000)
     else:
-        size_mib = 803
-        size_mb = 842
+        readme_p = os.path.join(repo_dir, "README.md")
+        size_mib = None
+        size_mb = None
+        if os.path.isfile(readme_p):
+            with open(readme_p, "r", encoding="utf-8") as f:
+                m_sz = re.search(r"~(\d+)\s+МиБ\s*/\s*(\d+)\s+МБ", f.read())
+                if m_sz:
+                    size_mib = int(m_sz.group(1))
+                    size_mb = int(m_sz.group(2))
+        if size_mib is None or size_mb is None:
+            size_mib = 809
+            size_mb = 848
 
     return {
         "version": ver,
@@ -134,25 +146,25 @@ def render_svg_assets(ssot):
 
     btn_ru = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 406 48" width="406" height="48" role="img" aria-label="Скачать {ver} v2 Beta">\n'
-        '  <rect width="406" height="48" fill="#0E1610" stroke="#2E4C34"/>\n'
-        '  <rect width="5" height="48" fill="#76B900"/>\n'
-        '  <g transform="translate(20,12)" fill="none" stroke="#A2FF38" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
+        '  <rect width="406" height="48" fill="#0D1215" stroke="#243038"/>\n'
+        '  <rect width="5" height="48" fill="#445A4A"/>\n'
+        '  <g transform="translate(20,12)" fill="none" stroke="#6D8A73" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
         '    <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>\n'
         "  </g>\n"
-        f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="#E8F5E9">СКАЧАТЬ {ver} v2 BETA</text>\n'
-        f'  <text x="386" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="13" fill="#76B900">[{mib} МиБ]</text>\n'
+        f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="#A5B4AB">СКАЧАТЬ {ver} v2 BETA</text>\n'
+        f'  <text x="386" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="13" fill="#5E7A65">[{mib} МиБ]</text>\n'
         "</svg>"
     )
 
     btn_en = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 414 48" width="414" height="48" role="img" aria-label="Download {ver} v2 Beta">\n'
-        '  <rect width="414" height="48" fill="#0E1610" stroke="#2E4C34"/>\n'
-        '  <rect width="5" height="48" fill="#76B900"/>\n'
-        '  <g transform="translate(20,12)" fill="none" stroke="#A2FF38" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
+        '  <rect width="414" height="48" fill="#0D1215" stroke="#243038"/>\n'
+        '  <rect width="5" height="48" fill="#445A4A"/>\n'
+        '  <g transform="translate(20,12)" fill="none" stroke="#6D8A73" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
         '    <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>\n'
         "  </g>\n"
-        f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="#E8F5E9">DOWNLOAD {ver} v2 BETA</text>\n'
-        f'  <text x="394" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="13" fill="#76B900">[{mib} MiB]</text>\n'
+        f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="#A5B4AB">DOWNLOAD {ver} v2 BETA</text>\n'
+        f'  <text x="394" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="13" fill="#5E7A65">[{mib} MiB]</text>\n'
         "</svg>"
     )
 
@@ -188,8 +200,97 @@ def render_svg_assets(ssot):
     }
 
 
-def update_readme_text(text, ssot, is_ru):
-    """Synchronize version, size, GPU/showcase counts, and workspace build command in README*.md."""
+def render_v1_svg_assets(driver_ver, release_ver, mib):
+    """Render v1 Stable download SVG buttons for RU and EN READMEs."""
+    rver = release_ver if release_ver.startswith("v") else f"v{release_ver}"
+    btn_v1_ru = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 406 48" width="406" height="48" role="img" aria-label="Скачать {driver_ver} WHQL {rver} Stable (NVI2)">\n'
+        '  <rect width="406" height="48" fill="#0E1610" stroke="#2E4C34"/>\n'
+        '  <rect width="5" height="48" fill="#76B900"/>\n'
+        '  <g transform="translate(20,12)" fill="none" stroke="#A2FF38" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
+        '    <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>\n'
+        "  </g>\n"
+        f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="#E8F5E9">СКАЧАТЬ {driver_ver} {rver}</text>\n'
+        f'  <text x="386" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#76B900">[v1 STABLE • {mib} МиБ]</text>\n'
+        "</svg>"
+    )
+    btn_v1_en = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 414 48" width="414" height="48" role="img" aria-label="Download {driver_ver} WHQL {rver} Stable (NVI2)">\n'
+        '  <rect width="414" height="48" fill="#0E1610" stroke="#2E4C34"/>\n'
+        '  <rect width="5" height="48" fill="#76B900"/>\n'
+        '  <g transform="translate(20,12)" fill="none" stroke="#A2FF38" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
+        '    <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>\n'
+        "  </g>\n"
+        f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="#E8F5E9">DOWNLOAD {driver_ver} {rver}</text>\n'
+        f'  <text x="394" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#76B900">[v1 STABLE • {mib} MiB]</text>\n'
+        "</svg>"
+    )
+    return {
+        os.path.join("assets", "btn_download_v1_ru.svg"): btn_v1_ru,
+        os.path.join("assets", "btn_download_v1_en.svg"): btn_v1_en,
+    }
+
+
+def _read_current_v1_info(repo_dir):
+    """Extract existing v1 driver_ver, release_ver, and size_mib from btn_download_v1_ru.svg."""
+    dver, rver, mib = "621.47", "v1.1.1", 819
+    p = os.path.join(repo_dir, "assets", "btn_download_v1_ru.svg")
+    if os.path.isfile(p):
+        with open(p, "r", encoding="utf-8") as f:
+            txt = f.read()
+        m_txt = re.search(rf"СКАЧАТЬ\s+({VER_RX})\s+(v\d+(?:\.\d+)+)", txt)
+        if m_txt:
+            dver, rver = m_txt.group(1), m_txt.group(2)
+        m_sz = re.search(r"(\d+)\s+МиБ\]", txt)
+        if m_sz:
+            mib = int(m_sz.group(1))
+    return dver, rver, mib
+
+
+def _update_readme_v1_block(text, is_ru, driver_ver=None, release_ver=None, v1_url=None):
+    """Update only the v1 Stable download link/alt in README*.md without touching v2."""
+    out = text
+    if v1_url:
+        clean_url = v1_url.strip()
+        out = re.sub(
+            r'(<a href=")https://disk\.yandex\.ru/d/[A-Za-z0-9_-]+("><img src="assets/btn_download_v1_(?:ru|en)\.svg")',
+            rf"\g<1>{clean_url}\g<2>",
+            out,
+        )
+    if driver_ver or release_ver:
+        m_cur = re.search(
+            r'<img src="assets/btn_download_v1_(?:ru|en)\.svg" alt="(?:Скачать|Download) OpenFrankenDriver '
+            rf'({VER_RX}) WHQL \((v\d+(?:\.\d+)+)\)[^"]*"',
+            out,
+        )
+        dver = driver_ver or (m_cur.group(1) if m_cur else "621.47")
+        rver_raw = release_ver or (m_cur.group(2) if m_cur else "v1.1.1")
+        rver = rver_raw if rver_raw.startswith("v") else f"v{rver_raw}"
+        alt_txt = (
+            f"Скачать OpenFrankenDriver {dver} WHQL ({rver} Stable) — Яндекс.Диск"
+            if is_ru
+            else f"Download OpenFrankenDriver {dver} WHQL ({rver} Stable) — Yandex Disk"
+        )
+        out = re.sub(
+            r'(<img src="assets/btn_download_v1_(?:ru|en)\.svg" alt=")[^"]*(")',
+            rf"\g<1>{alt_txt}\g<2>",
+            out,
+        )
+    return out
+
+
+def _replace_marker(text, marker_name, value, fallback_rx=None):
+    """Replace content inside `<!--OFD:NAME-->...<!--/OFD:NAME-->` markers (with optional regex fallback)."""
+    pattern = re.compile(rf"(<!--OFD:{re.escape(marker_name)}-->).*?(<!--/OFD:{re.escape(marker_name)}-->)", re.DOTALL)
+    if pattern.search(text):
+        return pattern.sub(rf"\g<1>{value}\g<2>", text)
+    if fallback_rx is not None:
+        return re.sub(fallback_rx, value, text)
+    return text
+
+
+def update_readme_text(text, ssot, is_ru, download_url=None):
+    """Synchronize version, size, optional v2 download URL, GPU/showcase counts in README*.md."""
     ver = ssot["version"]
     mib = ssot["size_mib"]
     mb = ssot["size_mb"]
@@ -205,27 +306,61 @@ def update_readme_text(text, ssot, is_ru):
 
     if is_ru:
         other_w = _ru_plural(other, "конфигурация", "конфигурации", "конфигураций")
-        out = re.sub(r"и ещё \d+ конфигураци(?:я|и|й)", f"и ещё {other} {other_w}", out)
+        out = _replace_marker(out, "OTHER_GPUS", f"и ещё {other} {other_w}", r"и ещё \d+ конфигураци(?:я|и|й)")
         out = re.sub(r"\(Яндекс Диск, ~\d+ МиБ\)", f"(Яндекс Диск, ~{mib} МиБ)", out)
         out = re.sub(r"~\d+ МиБ / \d+ МБ", f"~{mib} МиБ / {mb} МБ", out)
         out = re.sub(r"alt=\"~77–86s, ~\d+ MiB, \d+ GPU\"", f"alt=\"~77–86s, ~{mib} MiB, {gpus} GPU\"", out)
-        out = re.sub(r"\d+ карт \(RM1457588=1\), PhysX, HDAudio, NVPI, \d+ игр", f"{gpus} карт (RM1457588=1), PhysX, HDAudio, NVPI, {sc} игр", out)
-        out = re.sub(r"\*\*\d+ конфигураций видеокарт-мутантов\*\*", f"**{gpus} конфигураций видеокарт-мутантов**", out)
+        out = _replace_marker(
+            out,
+            "KPI_LINE_RU",
+            f"{gpus} карт (RM1457588=1), PhysX, HDAudio, NVPI, {sc} игр",
+            r"\d+ карт \(RM1457588=1\), PhysX, HDAudio, NVPI, \d+ игр",
+        )
+        out = _replace_marker(
+            out,
+            "MUTANT_GPUS_RU",
+            f"**{gpus} конфигураций видеокарт-мутантов**",
+            r"\*\*\d+ конфигураций видеокарт-мутантов\*\*",
+        )
     else:
-        out = re.sub(r"and \d+ other AD106/GA104/GA106/TU106 configurations", f"and {other} other AD106/GA104/GA106/TU106 configurations", out)
+        out = _replace_marker(
+            out,
+            "OTHER_GPUS",
+            f"and {other} other",
+            r"and \d+ other",
+        )
         out = re.sub(r"\(Yandex Disk, ~\d+ MiB\)", f"(Yandex Disk, ~{mib} MiB)", out)
         out = re.sub(r"~\d+ MiB / \d+ MB", f"~{mib} MiB / {mb} MB", out)
         out = re.sub(r"alt=\"~77–86s, ~\d+ MiB, \d+ GPU\"", f"alt=\"~77–86s, ~{mib} MiB, {gpus} GPU\"", out)
-        out = re.sub(r"\d+ GPUs \(RM1457588=1\), PhysX, HDAudio, NVPI, \d+ games", f"{gpus} GPUs (RM1457588=1), PhysX, HDAudio, NVPI, {sc} games", out)
-        out = re.sub(r"\*\*\d+ mutant GPU entries\*\*", f"**{gpus} mutant GPU entries**", out)
-        out = re.sub(r"the \d+-game showcase", f"the {sc}-game showcase", out)
+        out = _replace_marker(
+            out,
+            "KPI_LINE_EN",
+            f"{gpus} GPUs (RM1457588=1), PhysX, HDAudio, NVPI, {sc} games",
+            r"\d+ GPUs \(RM1457588=1\), PhysX, HDAudio, NVPI, \d+ games",
+        )
+        out = _replace_marker(
+            out,
+            "MUTANT_GPUS_EN",
+            f"**{gpus} mutant GPU entries**",
+            r"\*\*\d+ mutant GPU entries\*\*",
+        )
+        if "<!--OFD:SC_COUNT-->" not in out:
+            out = re.sub(r"the \d+-game showcase", f"the {sc}-game showcase", out)
 
+    out = _replace_marker(out, "SC_COUNT", f"{sc}")
     out = re.sub(r"NVIDIA Profile Inspector v\d+(?:\.\d+)+", f"NVIDIA Profile Inspector v{nvpi}", out)
-    out = re.sub(
-        r"   cargo build --release --manifest-path src/setup_rust/Cargo\.toml\r?\n   cargo build --release --manifest-path src/sfx_rust/Cargo\.toml",
-        "   cargo build --release --manifest-path src/Cargo.toml -p open_franken_setup -p open_franken_sfx",
-        out,
-    )
+    if download_url:
+        clean_url = download_url.strip()
+        out = re.sub(
+            r'(<a href=")https://disk\.yandex\.ru/d/[A-Za-z0-9_-]+("><img src="assets/btn_download_(?:ru|en)\.svg")',
+            rf"\g<1>{clean_url}\g<2>",
+            out,
+        )
+        out = re.sub(
+            r'(\[(?:Яндекс Диск|Yandex Disk) \([^\]]+\)\]\()https://disk\.yandex\.ru/d/[A-Za-z0-9_-]+(\))',
+            rf"\g<1>{clean_url}\g<2>",
+            out,
+        )
     return out
 
 
@@ -235,19 +370,49 @@ def _normalize_eol(new_text, orig_text):
     return new_text.replace("\r\n", "\n")
 
 
-def sync_all(repo_dir=REPO_DEFAULT, version=None, exe_path=None, size_bytes=None, check=False):
+def sync_all(
+    repo_dir=REPO_DEFAULT,
+    version=None,
+    exe_path=None,
+    size_bytes=None,
+    download_url=None,
+    v1_driver_ver=None,
+    v1_ver=None,
+    v1_mib=None,
+    v1_url=None,
+    check=False,
+):
     """Synchronize (or check) all generated docs and SVG assets; returns list of changed relpaths."""
     ssot = load_ssot(repo_dir, version=version, exe_path=exe_path, size_bytes=size_bytes)
     targets = {
         os.path.join("docs", "SUPPORTED_DEVICES.md"): render_supported_devices_md(ssot),
         **render_svg_assets(ssot),
     }
+    has_v1_updates = any(x is not None for x in (v1_driver_ver, v1_ver, v1_mib, v1_url))
+    v1_dver, v1_rver, v1_cur_mib = _read_current_v1_info(repo_dir)
+    if v1_driver_ver or v1_ver or v1_mib is not None:
+        targets.update(
+            render_v1_svg_assets(
+                v1_driver_ver or v1_dver,
+                v1_ver or v1_rver,
+                v1_mib if v1_mib is not None else v1_cur_mib,
+            )
+        )
     for name, is_ru in (("README.md", True), ("README_EN.md", False)):
         p = os.path.join(repo_dir, name)
         if os.path.isfile(p):
             with open(p, "r", encoding="utf-8") as f:
                 orig = f.read()
-            targets[name] = update_readme_text(orig, ssot, is_ru=is_ru)
+            updated = update_readme_text(orig, ssot, is_ru=is_ru, download_url=download_url)
+            if has_v1_updates:
+                updated = _update_readme_v1_block(
+                    updated,
+                    is_ru=is_ru,
+                    driver_ver=v1_driver_ver,
+                    release_ver=v1_ver,
+                    v1_url=v1_url,
+                )
+            targets[name] = updated
 
     changed = []
     for rel, desired in targets.items():
@@ -272,10 +437,25 @@ def main():
     parser.add_argument("--repo", default=REPO_DEFAULT, help="Repository root path")
     parser.add_argument("--version", default=None, help="Driver version string (e.g. 621.40)")
     parser.add_argument("--exe", default=None, help="Built monolithic installer .exe to measure exact size")
+    parser.add_argument("--download-url", default=None, help="Updated Yandex Disk URL for v2 README download links")
+    parser.add_argument("--v1-driver-ver", default=None, help="Updated v1 NVIDIA driver version (e.g. 625.14)")
+    parser.add_argument("--v1-ver", default=None, help="Updated v1 release tag (e.g. v1.1.2)")
+    parser.add_argument("--v1-mib", type=int, default=None, help="Updated v1 package size in MiB")
+    parser.add_argument("--v1-url", default=None, help="Updated Yandex Disk URL for v1 Stable download links")
     parser.add_argument("--check", action="store_true", help="Check only; exit 1 if any doc or SVG is out of sync")
     args = parser.parse_args()
 
-    changed, ssot = sync_all(args.repo, version=args.version, exe_path=args.exe, check=args.check)
+    changed, ssot = sync_all(
+        args.repo,
+        version=args.version,
+        exe_path=args.exe,
+        download_url=args.download_url,
+        v1_driver_ver=args.v1_driver_ver,
+        v1_ver=args.v1_ver,
+        v1_mib=args.v1_mib,
+        v1_url=args.v1_url,
+        check=args.check,
+    )
     summary = f"ver={ssot['version']}, gpus={ssot['gpu_count']}, size={ssot['size_mib']} MiB / {ssot['size_mb']} MB, slides={ssot['showcase_count']}"
     if args.check:
         if changed:
@@ -285,6 +465,8 @@ def main():
         return
     if changed:
         print(f"[+] Synchronized {len(changed)} file(s) ({summary}): {changed}")
+        if (args.version or args.exe) and not args.download_url:
+            print("[!] REMINDER: v2 download URL in README*.md was not changed — pass --download-url <url> or update links after upload.")
     else:
         print(f"[+] Release docs & SVGs already up to date ({summary}).")
 

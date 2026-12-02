@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use sevenz_turbo::{ArchiveEntry, ArchiveLimits, ArchiveReader, NtTime, Password, ReadAt};
 
 use ofd_core::constants::SFX_UNPACK_MARKER;
+pub use ofd_core::fs_win::clear_readonly_if_exists;
+use ofd_core::fs_win::{prune_empty_nvidia_ancestors, remove_dir_tree_clearing_readonly};
 use ofd_core::i18n::{is_ru, tr};
 use ofd_core::retry::retry_io;
 use ofd_core::win_types::to_wide;
@@ -24,7 +26,6 @@ extern "system" {
         lpTotalNumberOfBytes: *mut u64,
         lpTotalNumberOfFreeBytes: *mut u64,
     ) -> i32;
-    fn SetFileAttributesW(lpFileName: *const u16, dwFileAttributes: u32) -> i32;
 }
 
 pub struct UiShared {
@@ -128,23 +129,6 @@ pub fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-pub fn clear_readonly_if_exists(path: &Path) {
-    if path.exists() {
-        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-        let w = to_wide(&path.to_string_lossy());
-        unsafe {
-            let _ = SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_NORMAL);
-        }
-        if let Ok(meta) = fs::metadata(path) {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(path, perms);
-            }
-        }
-    }
-}
-
 fn write_all_retry(out: &mut File, buf: &[u8]) -> io::Result<()> {
     let mut written = 0usize;
     while written < buf.len() {
@@ -209,6 +193,14 @@ fn check_free_disk_space(target_dir: &Path, required_bytes: u64) -> Result<(), S
     Ok(())
 }
 
+pub fn verify_archive_headers(exe_path: &Path, meta: &SfxMeta) -> Result<usize, String> {
+    let ra = SliceReadAt::open(exe_path, meta.archive_offset, meta.archive_len)
+        .map_err(|e| format!("{}: {e}", tr("Ошибка открытия потока 7z", "Failed to open 7z stream")))?;
+    let ar = ArchiveReader::from_read_at(ra, Password::empty(), ArchiveLimits::unlimited())
+        .map_err(|e| format!("{}: {e}", tr("Ошибка разбора 7z архива", "Failed to parse 7z archive")))?;
+    Ok(ar.archive().files.len())
+}
+
 pub fn extract_archive(
     exe_path: &Path,
     meta: &SfxMeta,
@@ -266,6 +258,10 @@ pub fn extract_archive(
             cancelled = true;
             return Ok(false);
         }
+        let norm_chk = entry.name().trim().replace('\\', "/");
+        if entry.is_directory() && (norm_chk.is_empty() || norm_chk == ".") {
+            return Ok(true);
+        }
         let dest_path = safe_join(&meta.install_dir, entry.name()).map_err(|msg| {
             sevenz_turbo::Error::Other(msg.into())
         })?;
@@ -300,11 +296,14 @@ pub fn extract_archive(
                 retry_io(|| fs::create_dir_all(parent))?;
             }
         }
-        clear_readonly_if_exists(&dest_path);
 
-        let mut out = retry_io(|| {
-            clear_readonly_if_exists(&dest_path);
-            File::create(&dest_path)
+        let mut out = retry_io(|| match File::create(&dest_path) {
+            Ok(f) => Ok(f),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                clear_readonly_if_exists(&dest_path);
+                File::create(&dest_path)
+            }
+            Err(e) => Err(e),
         })?;
         loop {
             if shared.cancel.load(Ordering::Relaxed) {
@@ -330,28 +329,6 @@ pub fn extract_archive(
     Ok(())
 }
 
-fn remove_dir_tree_clearing_readonly(dir: &Path, skip: Option<&Path>) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    let mut all_ok = true;
-    for ent in entries.flatten() {
-        let p = ent.path();
-        if skip == Some(p.as_path()) {
-            continue;
-        }
-        clear_readonly_if_exists(&p);
-        if p.is_dir() {
-            if !remove_dir_tree_clearing_readonly(&p, None) || fs::remove_dir(&p).is_err() {
-                all_ok = false;
-            }
-        } else if fs::remove_file(&p).is_err() {
-            all_ok = false;
-        }
-    }
-    all_ok
-}
-
 /// Remove an SFX-owned temporary package directory (and empty parent) if cancelled, failed, or finished.
 /// Deletes the `.ofd_sfx_unpack` marker LAST so a partial/locked cleanup never revokes ownership.
 pub fn cleanup_partial_unpack_dir(dir: &Path) {
@@ -362,10 +339,10 @@ pub fn cleanup_partial_unpack_dir(dir: &Path) {
     let all_ok = remove_dir_tree_clearing_readonly(dir, Some(&marker));
     if all_ok {
         clear_readonly_if_exists(&marker);
-        if fs::remove_file(&marker).is_ok() && fs::remove_dir(dir).is_ok() {
-            if let Some(parent) = dir.parent() {
-                let _ = fs::remove_dir(parent);
-            }
+        if ofd_core::retry::retry_io(|| fs::remove_file(&marker)).is_ok()
+            && ofd_core::retry::retry_io(|| fs::remove_dir(dir)).is_ok()
+        {
+            prune_empty_nvidia_ancestors(dir);
         }
     }
 }

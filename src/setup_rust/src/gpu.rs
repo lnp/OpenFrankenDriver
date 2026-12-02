@@ -53,6 +53,12 @@ pub struct PackageMeta {
     pub disable_load_services: Vec<String>,
     pub display_verify_files: Vec<String>,
     pub ppc_device_ids: Vec<String>,
+    pub clean_processes: Vec<String>,
+    pub clean_services: Vec<String>,
+    pub ngx_model_subdirs: Vec<String>,
+    pub dangling_root_devices: Vec<String>,
+    pub inf_markers_display: Vec<String>,
+    pub inf_markers_all: Vec<String>,
     pub component_sizes_mb: ComponentSizesMb,
     pub mutant_hwids: Vec<String>,
 }
@@ -96,12 +102,12 @@ impl Default for PackageMeta {
             driver_version: "0.00".to_string(),
             physx_version: String::new(),
             hdaudio_version: String::new(),
-            nvpi_version: "3.0.2.1".to_string(),
-            estimated_mb: 3200,
-            vcpp_version: "14.42".to_string(),
-            vcpp_min_build: 34438,
-            vcpp_x64_exe: "vc_redist.x64.exe".to_string(),
-            vcpp_x86_exe: "vc_redist.x86.exe".to_string(),
+            nvpi_version: String::new(),
+            estimated_mb: 500,
+            vcpp_version: String::new(),
+            vcpp_min_build: 1,
+            vcpp_x64_exe: String::new(),
+            vcpp_x86_exe: String::new(),
             display_inf: "nv_dispi.inf".to_string(),
             catalog_file: "nv_disp.cat".to_string(),
             nvcpl_files: default_str_vec(&[
@@ -119,22 +125,11 @@ impl Default for PackageMeta {
                 "ShowStoreNvcplNotification",
                 "ShowStoreNvcplUpgradeNotification",
             ]),
-            hdaudio_infs: default_str_vec(&["nvhda.inf"]),
+            hdaudio_infs: Vec::new(),
             ppc_infs: default_str_vec(&["nvppc.inf"]),
-            official_arp_prefix: "{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}_".to_string(),
-            official_arp_conflict_suffixes: default_str_vec(&[
-                "Display.Driver",
-                "HDAudio.Driver",
-                "Display.PhysX",
-                "Display.ControlPanel",
-                "Display.Optimus",
-                "Display.Update",
-            ]),
-            nvpi_files: default_str_vec(&[
-                "nvidiaProfileInspector.exe",
-                "nvidiaProfileInspector.exe.config",
-                "Reference.xml",
-            ]),
+            official_arp_prefix: String::new(),
+            official_arp_conflict_suffixes: Vec::new(),
+            nvpi_files: Vec::new(),
             disable_load_services: default_str_vec(&[
                 r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_nvtopps",
                 r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\NvTopps",
@@ -142,7 +137,13 @@ impl Default for PackageMeta {
                 r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\Session\NvProfileUpdaterPlugin",
             ]),
             display_verify_files: default_str_vec(&["nvinfo.pb", "nvapi64.dll"]),
-            ppc_device_ids: default_str_vec(&["DEV_1AD7", "DEV_1AD9", "DEV_1ADB", "DEV_1AED"]),
+            ppc_device_ids: Vec::new(),
+            clean_processes: Vec::new(),
+            clean_services: Vec::new(),
+            ngx_model_subdirs: Vec::new(),
+            dangling_root_devices: Vec::new(),
+            inf_markers_display: Vec::new(),
+            inf_markers_all: Vec::new(),
             component_sizes_mb: ComponentSizesMb::default(),
             mutant_hwids: Vec::new(),
         }
@@ -209,25 +210,54 @@ pub fn parse_package_meta_json_str(txt: &str, src_label: &str) -> Result<Package
         vcpp_x86_exe: parse_non_empty_str(&v, "vcpp_x86_exe", &def.vcpp_x86_exe),
         display_inf: parse_non_empty_str(&v, "display_inf", &def.display_inf),
         catalog_file: parse_non_empty_str(&v, "catalog_file", &def.catalog_file),
-        nvcpl_files: parse_non_empty_str_array(&v, "nvcpl_files", &def.nvcpl_files),
-        nvcpl_required_files: parse_non_empty_str_array(&v, "nvcpl_required_files", &def.nvcpl_required_files),
+        nvcpl_files: parse_str_array_with_default(&v, "nvcpl_files", &def.nvcpl_files),
+        nvcpl_required_files: parse_str_array_with_default(&v, "nvcpl_required_files", &def.nvcpl_required_files),
         nvcpl_store_pfn: parse_non_empty_str(&v, "nvcpl_store_pfn", &def.nvcpl_store_pfn),
-        nvcpl_reg_startup_flags: parse_non_empty_str_array(&v, "nvcpl_reg_startup_flags", &def.nvcpl_reg_startup_flags),
-        hdaudio_infs: parse_non_empty_str_array(&v, "hdaudio_infs", &def.hdaudio_infs),
+        nvcpl_reg_startup_flags: parse_str_array_with_default(&v, "nvcpl_reg_startup_flags", &def.nvcpl_reg_startup_flags),
+        hdaudio_infs: parse_str_array_with_default(&v, "hdaudio_infs", &def.hdaudio_infs),
         ppc_infs,
         official_arp_prefix: parse_non_empty_str(&v, "official_arp_prefix", &def.official_arp_prefix),
-        official_arp_conflict_suffixes: parse_non_empty_str_array(
+        official_arp_conflict_suffixes: parse_str_array_with_default(
             &v,
             "official_arp_conflict_suffixes",
             &def.official_arp_conflict_suffixes,
         ),
-        nvpi_files: parse_non_empty_str_array(&v, "nvpi_files", &def.nvpi_files),
+        nvpi_files: parse_str_array_with_default(&v, "nvpi_files", &def.nvpi_files),
         disable_load_services: parse_str_array_with_default(&v, "disable_load_services", &def.disable_load_services),
         display_verify_files: parse_str_array_with_default(&v, "display_verify_files", &def.display_verify_files),
         ppc_device_ids: parse_non_empty_str_array(&v, "ppc_device_ids", &def.ppc_device_ids),
+        clean_processes: parse_str_array_with_default(&v, "clean_processes", &def.clean_processes),
+        clean_services: parse_str_array_with_default(&v, "clean_services", &def.clean_services),
+        ngx_model_subdirs: parse_str_array_with_default(&v, "ngx_model_subdirs", &def.ngx_model_subdirs),
+        dangling_root_devices: parse_str_array_with_default(&v, "dangling_root_devices", &def.dangling_root_devices),
+        inf_markers_display: parse_str_array_with_default(&v, "inf_markers_display", &def.inf_markers_display),
+        inf_markers_all: parse_str_array_with_default(&v, "inf_markers_all", &def.inf_markers_all),
         component_sizes_mb: sizes,
         mutant_hwids,
     })
+}
+
+impl PackageMeta {
+    pub fn estimate_install_mb(&self, nvcpl: bool, hdaudio: bool, physx: bool, vcpp: bool, nvpi: bool) -> u64 {
+        let mut total = self.estimated_mb;
+        let c = &self.component_sizes_mb;
+        if !physx {
+            total = total.saturating_sub(c.physx);
+        }
+        if !hdaudio {
+            total = total.saturating_sub(c.hdaudio);
+        }
+        if !nvcpl {
+            total = total.saturating_sub(c.nvcpl);
+        }
+        if !vcpp {
+            total = total.saturating_sub(c.vcpp);
+        }
+        if !nvpi {
+            total = total.saturating_sub(c.nvpi);
+        }
+        total
+    }
 }
 
 /// Best-effort loader used by uninstall/legacy paths (logs a warning before falling back to defaults).
@@ -322,6 +352,29 @@ pub fn format_nvidia_version(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+/// Compare two NVIDIA version strings while tolerating hotfix suffixes (e.g. `625.14` vs `625.14.1`)
+/// because Windows registry `DriverVersion` only preserves 5 digits (`XXX.YY`).
+pub fn nvidia_versions_match(active: &str, expected: &str) -> bool {
+    let a = active.trim();
+    let e = expected.trim();
+    if a.eq_ignore_ascii_case(e) {
+        return true;
+    }
+    let a_parts: Vec<&str> = a.split('.').filter(|p| !p.is_empty()).collect();
+    let e_parts: Vec<&str> = e.split('.').filter(|p| !p.is_empty()).collect();
+    if a_parts.len() >= 2
+        && e_parts.len() >= 2
+        && (a_parts.len() == 2 || e_parts.len() == 2)
+        && a_parts[..2]
+            .iter()
+            .chain(e_parts[..2].iter())
+            .all(|p| p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return a_parts[0] == e_parts[0] && a_parts[1] == e_parts[1];
+    }
+    false
 }
 
 fn is_vcpp_installed(key: &str, view: RegView, min_build: u32) -> bool {
@@ -423,11 +476,10 @@ fn inf_uses_catalog(inf_path: &Path, catalog_name: &str) -> bool {
     let Ok(bytes) = fs::read(inf_path) else {
         return false;
     };
-    let slice = &bytes[..bytes.len().min(64 * 1024)];
-    let txt = decode_inf_text(slice).to_ascii_lowercase();
+    let txt = decode_inf_text(&bytes).to_ascii_lowercase();
     let expected = catalog_name.to_ascii_lowercase();
     for line in txt.lines() {
-        let clean = line.split(';').next().unwrap_or("").trim();
+        let clean = ofd_core::text::strip_inf_comment(line);
         if let Some((k, v)) = clean.split_once('=') {
             if k.trim().starts_with("catalogfile") && v.trim().trim_matches('"') == expected {
                 return true;
@@ -438,22 +490,7 @@ fn inf_uses_catalog(inf_path: &Path, catalog_name: &str) -> bool {
 }
 
 pub fn decode_inf_text(bytes: &[u8]) -> String {
-    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
-    }
-    // Heuristic: UTF-16LE without BOM has frequent 0x00 in odd byte positions
-    if bytes.len() >= 8 && bytes[1] == 0 && bytes[3] == 0 {
-        let u16s: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
-    }
-    String::from_utf8_lossy(bytes).into_owned()
+    ofd_core::text::decode_utf16le_or_utf8(bytes)
 }
 
 /// Returns match specificity score:
@@ -482,7 +519,7 @@ fn inf_hwid_match_score(inf_path: &Path, hwids: &[String]) -> u8 {
     let has_subsys_in_hwids = candidates.iter().any(|c| c.contains("&SUBSYS_"));
     let mut best = 0u8;
     for raw_line in text.lines() {
-        let line = raw_line.split(';').next().unwrap_or("").trim();
+        let line = ofd_core::text::strip_inf_comment(raw_line);
         if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
             continue;
         }
@@ -556,17 +593,17 @@ pub fn extract_oem_infs_from_output(output: &str) -> Vec<String> {
     out
 }
 
-/// Find NVIDIA Display / HDAudio / PPC OEM INFs directly in `C:\Windows\INF` without matching unrelated drivers.
-pub fn find_nvidia_oem_infs(windows_inf_dir: &Path) -> Vec<String> {
-    find_matching_oem_infs(windows_inf_dir, false)
+/// Find NVIDIA Display / HDAudio / PPC OEM INFs using profile-supplied INF markers (falling back to built-in markers when empty).
+pub fn find_nvidia_oem_infs(windows_inf_dir: &Path, markers: &[String]) -> Vec<String> {
+    find_matching_oem_infs(windows_inf_dir, false, markers)
 }
 
-/// Find ONLY NVIDIA Display OEM INFs (`Display` class + NVIDIA binary/HWID/provider), leaving Audio/PPC intact.
-pub fn find_nvidia_display_oem_infs(windows_inf_dir: &Path) -> Vec<String> {
-    find_matching_oem_infs(windows_inf_dir, true)
+/// Find ONLY NVIDIA Display OEM INFs using profile-supplied Display INF markers (falling back when empty).
+pub fn find_nvidia_display_oem_infs(windows_inf_dir: &Path, markers: &[String]) -> Vec<String> {
+    find_matching_oem_infs(windows_inf_dir, true, markers)
 }
 
-fn find_matching_oem_infs(windows_inf_dir: &Path, display_only: bool) -> Vec<String> {
+fn find_matching_oem_infs(windows_inf_dir: &Path, display_only: bool, markers: &[String]) -> Vec<String> {
     let mut matched = Vec::new();
     if let Ok(entries) = fs::read_dir(windows_inf_dir) {
         for ent in entries.flatten() {
@@ -578,7 +615,7 @@ fn find_matching_oem_infs(windows_inf_dir: &Path, display_only: bool) -> Vec<Str
             if !(low.starts_with("oem") && low.ends_with(".inf")) {
                 continue;
             }
-            if is_nvidia_inf(&p, display_only) {
+            if is_nvidia_inf_with_markers(&p, display_only, markers) {
                 matched.push(low);
             }
         }
@@ -587,62 +624,122 @@ fn find_matching_oem_infs(windows_inf_dir: &Path, display_only: bool) -> Vec<Str
     matched
 }
 
+#[cfg(test)]
 fn is_nvidia_inf(inf_path: &Path, display_only: bool) -> bool {
+    is_nvidia_inf_with_markers(inf_path, display_only, &[])
+}
+
+fn is_nvidia_inf_with_markers(inf_path: &Path, display_only: bool, markers: &[String]) -> bool {
     let Ok(bytes) = fs::read(inf_path) else {
         return false;
     };
-    let raw_txt = decode_inf_text(&bytes).to_ascii_lowercase();
-    // Strip `;` INF comments (outside quotes aren't critical here; comments never carry HWIDs) so
-    // third-party Display/Media INFs mentioning NVIDIA in comments are never deleted.
+    is_nvidia_inf_bytes(&bytes, display_only, markers)
+}
+
+const DEFAULT_INF_MARKERS_DISPLAY: &[&str] = &["pci\\ven_10de", "nvlddmkm.sys", "nv_disp"];
+const DEFAULT_INF_MARKERS_ALL: &[&str] = &[
+    "pci\\ven_10de",
+    "hdaudio\\func_01&ven_10de",
+    "nvlddmkm.sys",
+    "nvhda64v.sys",
+    "nvvad64v.sys",
+    "ucmcxucsinvppc.sys",
+    "nv_disp.cat",
+    "nvhda.cat",
+    "nvvad.cat",
+    "nvppc.cat",
+    "nvcpl",
+    "nvtopps",
+    "nvmoduletracker",
+    "nvvhci",
+    "nv_dispwi",
+];
+
+fn matches_any_marker(txt: &str, markers: &[String], fallback: &[&str]) -> bool {
+    if !markers.is_empty() {
+        return markers
+            .iter()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .any(|m| !m.is_empty() && txt.contains(&m));
+    }
+    fallback.iter().any(|&m| txt.contains(m))
+}
+
+fn is_nvidia_inf_bytes(bytes: &[u8], display_only: bool, markers: &[String]) -> bool {
+    let raw_txt = decode_inf_text(bytes).to_ascii_lowercase();
+    // Strip `;` INF comments so third-party Display/Media INFs mentioning NVIDIA in comments are never deleted.
     let txt: String = raw_txt
         .lines()
-        .map(|l| l.split(';').next().unwrap_or(""))
+        .map(ofd_core::text::strip_inf_comment)
         .collect::<Vec<_>>()
         .join("\n");
 
-    let is_display_class = txt.contains("{4d36e968-e325-11ce-bfc1-08002be10318}")
-        || txt.contains("class       = display")
-        || txt.contains("class=display")
-        || txt.contains("class = display");
+    let mut is_display_class = txt.contains("{4d36e968-e325-11ce-bfc1-08002be10318}");
     // Media (HDAudio/NVVAD), USB, UCM/UCSI (nvppc.inf), System, DCH Extension, or SoftwareComponent ClassGUIDs
-    let is_aux_nv_class = txt.contains("{4d36e96c-e325-11ce-bfc1-08002be10318}")
+    let mut is_aux_nv_class = txt.contains("{4d36e96c-e325-11ce-bfc1-08002be10318}")
         || txt.contains("{36fc9e60-c465-11cf-8056-444553540000}")
         || txt.contains("{d48179be-ec20-11d1-b6b8-00c04fa372a7}")
         || txt.contains("{4d36e97d-e325-11ce-bfc1-08002be10318}")
         || txt.contains("{e2f84ce7-8efa-411c-aa69-97454ca4cb57}")
-        || txt.contains("{5c4c3332-344d-483c-8739-259e934c9cc8}")
-        || txt.contains("class = extension")
-        || txt.contains("class=extension")
-        || txt.contains("class = softwarecomponent")
-        || txt.contains("class=softwarecomponent");
+        || txt.contains("{5c4c3332-344d-483c-8739-259e934c9cc8}");
+
+    let mut in_strings = false;
+    let mut strings_map: Vec<(&str, &str)> = Vec::new();
+    let mut provider_vals: Vec<&str> = Vec::new();
+
+    for line in txt.lines() {
+        let trim = line.trim();
+        if trim.is_empty() {
+            continue;
+        }
+        if trim.starts_with('[') && trim.ends_with(']') {
+            let sec = trim[1..trim.len() - 1].trim();
+            in_strings = sec == "strings" || sec.starts_with("strings.");
+            continue;
+        }
+        let Some((k_raw, v_raw)) = trim.split_once('=') else {
+            continue;
+        };
+        let kl = k_raw.trim();
+        let vl = v_raw.trim().trim_matches('"').trim();
+        if in_strings {
+            strings_map.push((kl, vl));
+            continue;
+        }
+        if kl == "class" {
+            if vl == "display" {
+                is_display_class = true;
+            } else if matches!(vl, "extension" | "softwarecomponent" | "media" | "usb" | "ucm" | "system") {
+                is_aux_nv_class = true;
+            }
+        } else if kl == "provider" {
+            provider_vals.push(vl);
+        }
+    }
 
     if display_only {
         if !is_display_class {
             return false;
         }
-        return txt.contains("pci\\ven_10de")
-            || txt.contains("nvlddmkm.sys")
-            || txt.contains("nv_disp.cat");
+        return matches_any_marker(&txt, markers, DEFAULT_INF_MARKERS_DISPLAY);
     }
 
     if !(is_display_class || is_aux_nv_class) {
         return false;
     }
-    txt.contains("pci\\ven_10de")
-        || txt.contains("hdaudio\\func_01&ven_10de")
-        || txt.contains("nvlddmkm.sys")
-        || txt.contains("nvhda64v.sys")
-        || txt.contains("nvvad64v.sys")
-        || txt.contains("ucmcxucsinvppc.sys")
-        || txt.contains("nv_disp.cat")
-        || txt.contains("nvhda.cat")
-        || txt.contains("nvvad.cat")
-        || txt.contains("nvppc.cat")
-        || txt.contains("nvcpl")
-        || txt.contains("nvtopps")
-        || txt.contains("nvmoduletracker")
-        || txt.contains("nvvhci")
-        || txt.contains("nv_dispwi")
+    let has_nvidia_provider = provider_vals.iter().any(|&p| {
+        if p.contains("nvidia") {
+            return true;
+        }
+        if p.starts_with('%') && p.ends_with('%') && p.len() >= 3 {
+            let token = &p[1..p.len() - 1];
+            return strings_map
+                .iter()
+                .any(|&(sk, sv)| sk == token && sv.contains("nvidia"));
+        }
+        false
+    });
+    has_nvidia_provider || matches_any_marker(&txt, markers, DEFAULT_INF_MARKERS_ALL)
 }
 
 #[cfg(test)]
@@ -816,7 +913,13 @@ mod tests {
               "hdaudio_infs": ["nvhda.inf", "nvhda_ext.inf"],
               "ppc_inf": "nvppc_v2.inf",
               "official_arp_prefix": "{B2FE1952-CUSTOM-",
-              "official_arp_conflict_suffixes": ["Display.Driver", "Display.Custom"]
+              "official_arp_conflict_suffixes": ["Display.Driver", "Display.Custom"],
+              "clean_processes": ["ProcA.exe"],
+              "clean_services": ["SvcA"],
+              "ngx_model_subdirs": ["ngx_sub_0"],
+              "dangling_root_devices": ["ROOT\\CUSTOM"],
+              "inf_markers_display": ["nvfuture625.sys"],
+              "inf_markers_all": ["nvfuture625.sys", "nvhda64v.sys"]
             }"#,
         ).unwrap();
         let contract = try_load_package_meta(&contract_dir).expect("contract package_meta.json should load");
@@ -827,6 +930,12 @@ mod tests {
         assert_eq!(contract.ppc_infs, vec!["nvppc_v2.inf"]);
         assert_eq!(contract.official_arp_prefix, "{B2FE1952-CUSTOM-");
         assert_eq!(contract.official_arp_conflict_suffixes, vec!["Display.Driver", "Display.Custom"]);
+        assert_eq!(contract.clean_processes, vec!["ProcA.exe"]);
+        assert_eq!(contract.clean_services, vec!["SvcA"]);
+        assert_eq!(contract.ngx_model_subdirs, vec!["ngx_sub_0"]);
+        assert_eq!(contract.dangling_root_devices, vec![r"ROOT\CUSTOM"]);
+        assert_eq!(contract.inf_markers_display, vec!["nvfuture625.sys"]);
+        assert_eq!(contract.inf_markers_all, vec!["nvfuture625.sys", "nvhda64v.sys"]);
 
         assert!(
             parse_package_meta_json_str(r#"{"driver_version":""}"#, "empty_ver.json").is_err(),
@@ -838,8 +947,43 @@ mod tests {
         ).unwrap();
         assert!(explicit_empty_verify.display_verify_files.is_empty());
         assert_eq!(explicit_empty_verify.ppc_infs, vec!["nvppc.inf", "nvppc2.inf"]);
-        assert_eq!(explicit_empty_verify.nvcpl_files, PackageMeta::default().nvcpl_files);
-        assert_eq!(explicit_empty_verify.nvcpl_required_files, PackageMeta::default().nvcpl_required_files);
+        assert!(explicit_empty_verify.nvcpl_files.is_empty());
+        assert!(explicit_empty_verify.nvcpl_required_files.is_empty());
+        let omitted_defaults = parse_package_meta_json_str(r#"{"driver_version":"635.20"}"#, "omitted.json").unwrap();
+        assert_eq!(omitted_defaults.nvcpl_files, PackageMeta::default().nvcpl_files);
+        assert_eq!(omitted_defaults.nvcpl_required_files, PackageMeta::default().nvcpl_required_files);
+        assert!(is_nvidia_inf_bytes(b"[Version]\nClass = Extension\nProvider = %NVIDIA%\n", false, &[]));
+        assert!(is_nvidia_inf_bytes(
+            b"[Version]\nClass   =   Extension\nProvider = %NV_CUST%\n[Strings]\nNV_CUST = \"NVIDIA Corporation\"\n",
+            false,
+            &[],
+        ));
+        assert!(!is_nvidia_inf_bytes(
+            b"[Version]\nClass = Extension\nProvider = %NV_CUST%\n[Strings]\nNV_CUST = \"Contoso\"\n",
+            false,
+            &[],
+        ));
+        assert!(is_nvidia_inf_bytes(
+            b"[Version]\nClass = Display\n[Files]\nnvfuture625.sys\n",
+            true,
+            &["nvfuture625.sys".to_string()],
+        ));
+        assert!(!is_nvidia_inf_bytes(
+            b"[Version]\nClass = Display\n[Files]\nother.sys\n",
+            true,
+            &["nvfuture625.sys".to_string()],
+        ));
+        assert!(nvidia_versions_match("625.14", "625.14.1"));
+        assert!(!nvidia_versions_match("625.14.1", "625.14.2"));
+        assert!(!nvidia_versions_match("566.36", "625.14"));
+
+        let huge_inf = dir.join("huge_header.inf");
+        let mut huge_bytes = vec![b';'; 70 * 1024];
+        huge_bytes.extend_from_slice(b"\r\n[Version]\r\nCatalogFile.NTamd64 = nv_disp.cat\r\n");
+        fs::write(&huge_inf, &huge_bytes).unwrap();
+        assert!(inf_uses_catalog(&huge_inf, "nv_disp.cat"));
+
+        assert!(!is_nvidia_inf_bytes(b"[Version]\nClass = Extension\nProvider = %MSFT%\n", false, &[]));
 
         assert!(hwids_match_mutant_list(
             &[r"PCI\VEN_10DE&DEV_249D&SUBSYS_888810DE&REV_A1".to_string()],

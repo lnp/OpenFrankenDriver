@@ -8,9 +8,10 @@ pub(super) use ofd_core::win_types::*;
 
 pub(super) const WS_POPUP: u32 = 0x8000_0000;
 pub(super) const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+pub(super) const WS_SYSMENU: u32 = 0x0008_0000;
 pub(super) const WS_VISIBLE: u32 = 0x1000_0000;
 pub(super) const WS_EX_APPWINDOW: u32 = 0x0004_0000;
-pub(super) const WS_BORDERLESS_SQUARE: u32 = WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE;
+pub(super) const WS_BORDERLESS_SQUARE: u32 = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU;
 
 pub(super) const WM_CREATE: u32 = 0x0001;
 pub(super) const WM_DESTROY: u32 = 0x0002;
@@ -44,8 +45,6 @@ pub(super) const TIMER_POLL: usize = 2;
 pub(super) const TIMER_CRT: usize = 3;
 pub(super) const TIMER_ANIM: usize = 4;
 
-pub(super) const ETO_OPAQUE: u32 = 0x0002;
-
 pub(super) const SW_SHOW: i32 = 5;
 pub(super) const SW_MINIMIZE: i32 = 6;
 pub(super) const PS_SOLID: i32 = 0;
@@ -66,33 +65,10 @@ pub(super) const DT_END_ELLIPSIS: u32 = 0x8000;
 pub(super) const DT_PATH_ELLIPSIS: u32 = 0x4000;
 pub(super) const DT_NOPREFIX: u32 = 0x0800;
 
-pub(super) const SM_CXSCREEN: i32 = 0;
-pub(super) const SM_CYSCREEN: i32 = 1;
 pub(super) const IDC_ARROW: usize = 32512;
 pub(super) const IDC_HAND: usize = 32649;
 pub(super) const MB_OK: u32 = 0;
 pub(super) const MB_ICONERROR: u32 = 0x10;
-
-#[repr(C)]
-pub(super) struct BitmapInfoHeader {
-    pub(super) bi_size: u32,
-    pub(super) bi_width: i32,
-    pub(super) bi_height: i32,
-    pub(super) bi_planes: u16,
-    pub(super) bi_bit_count: u16,
-    pub(super) bi_compression: u32,
-    pub(super) bi_size_image: u32,
-    pub(super) bi_x_pels: i32,
-    pub(super) bi_y_pels: i32,
-    pub(super) bi_clr_used: u32,
-    pub(super) bi_clr_important: u32,
-}
-
-#[repr(C)]
-pub(super) struct BitmapInfo {
-    pub(super) bmi_header: BitmapInfoHeader,
-    pub(super) bmi_colors: [u32; 3],
-}
 
 #[repr(C)]
 pub(super) struct GdiplusStartupInput {
@@ -108,13 +84,13 @@ extern "system" {
     pub(super) fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
     pub(super) fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
     pub(super) fn RegisterClassExW(lpWndClass: *const WNDCLASSEXW) -> u16;
-    pub(super) fn AdjustWindowRectEx(lpRect: *mut RECT, dwStyle: u32, bMenu: i32, dwExStyle: u32) -> i32;
     pub(super) fn CreateWindowExW(
         dwExStyle: u32, lpClassName: *const u16, lpWindowName: *const u16, dwStyle: u32,
         X: i32, Y: i32, nWidth: i32, nHeight: i32,
         hWndParent: HWND, hMenu: *mut c_void, hInstance: HINSTANCE, lpParam: *mut c_void,
     ) -> HWND;
     pub(super) fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
+    pub(super) fn IsIconic(hWnd: HWND) -> i32;
     pub(super) fn UpdateWindow(hWnd: HWND) -> i32;
     pub(super) fn DestroyWindow(hWnd: HWND) -> i32;
     pub(super) fn PostQuitMessage(nExitCode: i32);
@@ -167,20 +143,10 @@ extern "system" {
     pub(super) fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     pub(super) fn DeleteObject(ho: HGDIOBJ) -> i32;
     pub(super) fn BitBlt(hdc: HDC, x: i32, y: i32, cx: i32, cy: i32, hdcSrc: HDC, x1: i32, y1: i32, rop: u32) -> i32;
-    pub(super) fn CreateSolidBrush(color: u32) -> HBRUSH;
     pub(super) fn CreatePen(iStyle: i32, cWidth: i32, color: u32) -> HPEN;
-    pub(super) fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
-    pub(super) fn RoundRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> i32;
-    pub(super) fn Ellipse(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     pub(super) fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> i32;
     pub(super) fn LineTo(hdc: HDC, x: i32, y: i32) -> i32;
     pub(super) fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-    pub(super) fn SetBkColor(hdc: HDC, color: u32) -> u32;
-    pub(super) fn SetTextColor(hdc: HDC, color: u32) -> u32;
-    pub(super) fn ExtTextOutW(
-        hdc: HDC, x: i32, y: i32, options: u32, lprc: *const RECT,
-        lpString: *const u16, c: u32, lpDx: *const i32,
-    ) -> i32;
     pub(super) fn SaveDC(hdc: HDC) -> i32;
     pub(super) fn RestoreDC(hdc: HDC, nSavedDC: i32) -> i32;
     pub(super) fn IntersectClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
@@ -190,32 +156,13 @@ extern "system" {
         iClipPrecision: u32, iQuality: u32, iPitchAndFamily: u32, pszFaceName: *const u16,
     ) -> HFONT;
     pub(super) fn DrawTextW(hdc: HDC, lpchText: *const u16, cchText: i32, lprc: *mut RECT, format: u32) -> i32;
-    pub(super) fn GetTextExtentPoint32W(hdc: HDC, lpString: *const u16, c: i32, psizl: *mut POINT) -> i32;
 
     pub(super) fn DwmSetWindowAttribute(hwnd: HWND, dwAttribute: u32, pvAttribute: *const c_void, cbAttribute: u32) -> i32;
 
-    pub(super) fn SHCreateMemStream(pInit: *const u8, cbInit: u32) -> *mut c_void;
     pub(super) fn GdiplusStartup(token: *mut usize, input: *const GdiplusStartupInput, output: *mut c_void) -> i32;
     pub(super) fn GdiplusShutdown(token: usize);
     pub(super) fn GdipCreateFromHDC(hdc: HDC, graphics: *mut *mut c_void) -> i32;
     pub(super) fn GdipDeleteGraphics(graphics: *mut c_void) -> i32;
-    pub(super) fn GdipSetInterpolationMode(graphics: *mut c_void, mode: i32) -> i32;
-    pub(super) fn GdipLoadImageFromStream(stream: *mut c_void, image: *mut *mut c_void) -> i32;
-    pub(super) fn GdipDisposeImage(image: *mut c_void) -> i32;
-    pub(super) fn GdipGetImageWidth(image: *mut c_void, width: *mut u32) -> i32;
-    pub(super) fn GdipGetImageHeight(image: *mut c_void, height: *mut u32) -> i32;
-    pub(super) fn GdipDrawImageRectI(graphics: *mut c_void, image: *mut c_void, x: i32, y: i32, width: i32, height: i32) -> i32;
-    pub(super) fn GdipDrawImageRectRectI(
-        graphics: *mut c_void, image: *mut c_void,
-        dstx: i32, dsty: i32, dstwidth: i32, dstheight: i32,
-        srcx: i32, srcy: i32, srcwidth: i32, srcheight: i32,
-        srcUnit: i32, imageAttributes: *const c_void, callback: *const c_void, callbackData: *const c_void,
-    ) -> i32;
-    pub(super) fn GdipCreateLineBrushI(
-        point1: *const POINT, point2: *const POINT, color1: u32, color2: u32,
-        wrapMode: i32, lineGradient: *mut *mut c_void,
-    ) -> i32;
-    pub(super) fn GdipFillRectangleI(graphics: *mut c_void, brush: *mut c_void, x: i32, y: i32, width: i32, height: i32) -> i32;
     pub(super) fn GdipDeleteBrush(brush: *mut c_void) -> i32;
     pub(super) fn GdipSetSmoothingMode(graphics: *mut c_void, smoothingMode: i32) -> i32;
     pub(super) fn GdipCreateSolidFill(color: u32, brush: *mut *mut c_void) -> i32;

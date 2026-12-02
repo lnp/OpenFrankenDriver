@@ -6,19 +6,8 @@ import re
 import inf_utils
 
 
-def _load_dangling_copy_infs(base_dir):
-    profile_path = os.path.join(base_dir, "data", "build_profile.json")
-    if os.path.isfile(profile_path):
-        with open(profile_path, "r", encoding="utf-8") as f:
-            prof = json.load(f)
-        vals = prof.get("prune", {}).get("dangling_copy_infs", [])
-        if vals:
-            return {v.strip().strip('"').lower() for v in vals}
-    return {"nvpcf.inf", "nvppc.inf"}
-
-
 def load_devices_database(db_path=None):
-    """Load data/devices.json (schema_version 2 unified format or legacy format) cleanly."""
+    """Load data/devices.json (schema_version 2 unified format) cleanly."""
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if db_path is None:
         db_path = os.path.join(base_dir, "data", "devices.json")
@@ -28,55 +17,28 @@ def load_devices_database(db_path=None):
     with open(db_path, "r", encoding="utf-8") as f:
         db = json.load(f)
 
-    if "devices" in db and "templates" in db:
-        templates = db["templates"]
-        devices = db["devices"]
-        seen = set()
-        seen_keys = set()
-        for dev in devices:
-            for field in ("key", "template", "hwid", "name"):
-                if not str(dev.get(field, "")).strip():
-                    raise RuntimeError(f"devices.json entry missing '{field}': {dev}")
-            tpl = dev["template"]
-            if tpl not in templates:
-                raise RuntimeError(f"devices.json unknown template '{tpl}' for {dev['key']}")
-            key_low = dev["key"].strip().lower()
-            if key_low in seen_keys:
-                raise RuntimeError(f"Duplicate key detected in devices.json: {dev['key']}")
-            seen_keys.add(key_low)
-            hw = dev["hwid"].strip().upper()
-            if hw in seen:
-                raise RuntimeError(f"Duplicate HWID detected in devices.json: {hw}")
-            seen.add(hw)
-        return {"templates": templates, "devices": devices}
+    if "devices" not in db or "templates" not in db:
+        raise RuntimeError(f"devices.json missing required 'templates'/'devices' keys: {db_path}")
 
-    # Legacy fallback (v1 schema)
-    devices_17134 = db.get("devices_17134", [])
-    devices_26200 = db.get("devices_26200", [])
-    str_map = {}
-    for row in db.get("strings", []):
-        if "=" in row:
-            k, v = row.split("=", 1)
-            str_map[k.strip()] = v.strip().strip('"')
-    t17 = db.get("section_templates", {}).get("devices_17134", {})
-    t26 = db.get("section_templates", {}).get("devices_26200", {})
-    donor_to_26 = {v: k for k, v in t26.items()}
-    templates = {
-        sec: {
-            "donor": donor,
-            "fallbacks": [],
-            "fallback_sections": {"17134": sec, "26200": donor_to_26.get(donor, sec)},
-        }
-        for sec, donor in t17.items()
-    }
-    devices = []
-    for row in devices_17134:
-        lhs, rhs = row.split("=", 1)
-        key = lhs.strip().strip("%")
-        sec, hw = [p.strip() for p in rhs.split(",", 1)]
-        if key not in str_map:
-            raise RuntimeError(f"devices.json missing string definition for %{key}%!")
-        devices.append({"key": key, "template": sec, "hwid": hw, "name": str_map[key]})
+    templates = db["templates"]
+    devices = db["devices"]
+    seen = set()
+    seen_keys = set()
+    for dev in devices:
+        for field in ("key", "template", "hwid", "name"):
+            if not str(dev.get(field, "")).strip():
+                raise RuntimeError(f"devices.json entry missing '{field}': {dev}")
+        tpl = dev["template"]
+        if tpl not in templates:
+            raise RuntimeError(f"devices.json unknown template '{tpl}' for {dev['key']}")
+        key_low = dev["key"].strip().lower()
+        if key_low in seen_keys:
+            raise RuntimeError(f"Duplicate key detected in devices.json: {dev['key']}")
+        seen_keys.add(key_low)
+        hw = dev["hwid"].strip().upper()
+        if hw in seen:
+            raise RuntimeError(f"Duplicate HWID detected in devices.json: {hw}")
+        seen.add(hw)
     return {"templates": templates, "devices": devices}
 
 
@@ -101,13 +63,12 @@ def _os_build_from_section(sec_lower):
     return int(m.group(1)) if m else 0
 
 
-def _build_section_map(table_lines, templates, all_sections, build_num, allow_fallback_sections=False):
+def _build_section_map(table_lines, templates, raise_on_missing=True):
     """Resolve logical GPU templates to actual INF install sections inside one device table."""
     hwid_to_section = {}
     existing_hwids = set()
-    dev_rx = re.compile(r'=\s*([^,]+?)\s*,\s*"?(PCI\\VEN_10DE&[^\s;,"]+)"?', re.I)
     for line in table_lines:
-        m = dev_rx.search(line)
+        m = inf_utils.DEV_HWID_RX.search(line)
         if m:
             hw = re.sub(r"&REV_[0-9A-F]+", "", m.group(2).strip('"').upper())
             hwid_to_section[hw] = m.group(1).strip()
@@ -115,99 +76,77 @@ def _build_section_map(table_lines, templates, all_sections, build_num, allow_fa
 
     resolved = {}
     modes = {}
-    build_key = str(build_num) if build_num else "17134"
     for tpl_name, tpl_spec in templates.items():
         actual, mode = _find_donor_section(hwid_to_section, tpl_spec)
         if actual:
             resolved[tpl_name] = actual
             modes[tpl_name] = mode
             continue
-        fb_secs = tpl_spec.get("fallback_sections", {})
-        fb_sec = fb_secs.get(build_key) or (fb_secs.get("26200") if build_num >= 26200 else fb_secs.get("17134"))
-        if allow_fallback_sections and fb_sec and fb_sec.lower() in all_sections:
-            print(f"[!] WARNING: Donor missing for '{tpl_name}', using static fallback_section [{fb_sec}]")
-            resolved[tpl_name] = fb_sec
-            modes[tpl_name] = "fallback_section"
-        else:
+        if raise_on_missing:
             raise RuntimeError(
                 f"Unable to resolve INF section for template '{tpl_name}' (donor {tpl_spec['donor']}). "
-                "Update data/devices.json donors or pass --allow-fallback-sections after verification."
+                "Update data/devices.json donors."
             )
-    return resolved, existing_hwids, modes
+    return resolved, existing_hwids, modes, hwid_to_section
 
 
-def _discover_device_tables(all_sections):
-    """Discover amd64 Models tables via [Manufacturer], falling back to NVIDIA_Devices.NTamd64*."""
-    discovered = []
-    seen = set()
-    for row in all_sections.get("manufacturer", []):
-        if "=" not in row:
+def _find_sec_rm_addregs(root_sec, all_sections):
+    """Traverse AddReg/Needs (including `.HW` / `.Software` sub-sections) and return `nv_miscBase_addreg*` / RM1457588 sections."""
+    visited = set()
+    queue = [root_sec.lower()]
+    if f"{root_sec.lower()}.hw" in all_sections:
+        queue.append(f"{root_sec.lower()}.hw")
+    if f"{root_sec.lower()}.software" in all_sections:
+        queue.append(f"{root_sec.lower()}.software")
+    per_sec_rm = set()
+
+    while queue:
+        sec_low = queue.pop(0)
+        if sec_low in visited:
             continue
-        _, rhs = row.split("=", 1)
-        parts = [p.strip().strip('"').lower() for p in rhs.split(",") if p.strip().strip('"')]
-        if not parts:
-            continue
-        base = parts[0]
-        candidates = [base] if len(parts) == 1 else [f"{base}.{dec}" for dec in parts[1:]]
-        for cand in candidates:
-            if "ntamd64" in cand and cand in all_sections and cand not in seen:
-                discovered.append(cand)
-                seen.add(cand)
-    if discovered:
-        return discovered
-    return [sec for sec in all_sections if sec.startswith("nvidia_devices.ntamd64")]
+        visited.add(sec_low)
+        sec_lines = all_sections.get(sec_low)
+        if sec_lines is None:
+            raise RuntimeError(f"Resolved install section [{sec_low}] does not exist in INF!")
+        for row in sec_lines:
+            if "=" in row:
+                k, v = row.split("=", 1)
+                kl = k.strip().lower()
+                if kl == "addreg":
+                    for tok in v.split(","):
+                        ref = tok.strip().strip('"').lower()
+                        if not ref:
+                            continue
+                        if ref.startswith("nv_miscbase_addreg") or any(
+                            "rm1457588" in ln.lower() for ln in all_sections.get(ref, [])
+                        ):
+                            per_sec_rm.add(ref)
+                elif kl == "needs":
+                    for tok in v.split(","):
+                        ref = tok.strip().strip('"').lower()
+                        if ref and ref in all_sections and ref not in visited:
+                            queue.append(ref)
+            for match in re.findall(r"nv_miscBase_addreg__\d+", row, re.I):
+                per_sec_rm.add(match.lower())
+    return per_sec_rm
 
 
 def _collect_rm_addreg_sections(target_install_sections, all_sections):
     """Find all nv_miscBase_addreg* (or AddReg sections carrying RM1457588) for each target install section."""
     all_rm_sections = set()
     for root_sec in sorted(target_install_sections, key=str.lower):
-        visited = set()
-        queue = [root_sec.lower()]
-        per_sec_rm = set()
-
-        while queue:
-            sec_low = queue.pop(0)
-            if sec_low in visited:
-                continue
-            visited.add(sec_low)
-            sec_lines = all_sections.get(sec_low)
-            if sec_lines is None:
-                raise RuntimeError(f"Resolved install section [{sec_low}] does not exist in INF!")
-            for row in sec_lines:
-                if "=" in row:
-                    k, v = row.split("=", 1)
-                    kl = k.strip().lower()
-                    if kl == "addreg":
-                        for tok in v.split(","):
-                            ref = tok.strip().strip('"').lower()
-                            if not ref:
-                                continue
-                            if ref.startswith("nv_miscbase_addreg") or any(
-                                "rm1457588" in ln.lower() for ln in all_sections.get(ref, [])
-                            ):
-                                per_sec_rm.add(ref)
-                    elif kl == "needs":
-                        for tok in v.split(","):
-                            ref = tok.strip().strip('"').lower()
-                            if ref and ref in all_sections and ref not in visited:
-                                queue.append(ref)
-                for match in re.findall(r"nv_miscBase_addreg__\d+", row, re.I):
-                    per_sec_rm.add(match.lower())
-
+        per_sec_rm = _find_sec_rm_addregs(root_sec, all_sections)
         if not per_sec_rm:
             raise RuntimeError(f"No nv_miscBase_addreg sections found for target install section [{root_sec}]!")
         all_rm_sections.update(per_sec_rm)
     return all_rm_sections
 
 
-def inject(src_inf, dst_inf=None, db_path=None, dry_run=False, allow_fallback_sections=False):
+def inject(src_inf, dst_inf=None, db_path=None, dry_run=False):
     """Patch nv_dispi.inf dynamically across all Manufacturer / NVIDIA_Devices.NTamd64* OS tables + RM1457588 bypass."""
     if dst_inf is None:
         dst_inf = src_inf
 
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    dangling_copy_infs = _load_dangling_copy_infs(base_dir)
     db = load_devices_database(db_path)
     templates = db["templates"]
     devices = db["devices"]
@@ -228,38 +167,83 @@ def inject(src_inf, dst_inf=None, db_path=None, dry_run=False, allow_fallback_se
     ]
 
     # Match [Manufacturer] amd64 targets (plus NVIDIA_Devices.NTamd64* fallback for synthetic minimal INFs)
-    device_tables = _discover_device_tables(all_sections)
+    device_tables = inf_utils.discover_amd64_device_tables(all_sections)
     if not device_tables:
         raise RuntimeError("No amd64 device tables ([Manufacturer] / [NVIDIA_Devices.NTamd64...]) found in INF!")
 
-    table_injections = {}
+    table_injections = {sec: (_os_build_from_section(sec), []) for sec in device_tables}
     used_install_sections = set()
     donor_modes_summary = {}
     stock_collisions = set()
 
+    tables_by_build = {}
+    resolved_tpls_any = set()
     for sec in device_tables:
         build_num = _os_build_from_section(sec)
-        sec_map, existing_hwids, modes = _build_section_map(
+        sec_map, existing_hwids, modes, hwid_to_sec = _build_section_map(
             all_sections[sec],
             templates,
-            all_sections,
-            build_num,
-            allow_fallback_sections=allow_fallback_sections,
+            raise_on_missing=False,
         )
         donor_modes_summary[sec] = modes
-        entries = []
+        resolved_tpls_any.update(sec_map.keys())
+        tables_by_build.setdefault(build_num, []).append((sec, sec_map, modes, existing_hwids, hwid_to_sec))
+
+    for tpl_name, tpl_spec in templates.items():
+        if tpl_name not in resolved_tpls_any:
+            raise RuntimeError(
+                f"Unable to resolve INF section for template '{tpl_name}' (donor {tpl_spec['donor']}) "
+                "in any OS build table. Update data/devices.json donors."
+            )
+
+    _MODE_RANK = {"exact": 0, "fallback": 1, "prefix": 2}
+    stock_collision_sections = set()
+    for build_num, build_tables in sorted(tables_by_build.items()):
+        all_existing_for_build = set()
+        hwid_to_sec_for_build = {}
+        resolved_for_build = set()
+        for _, sec_map, _, ex, hw_map in build_tables:
+            all_existing_for_build.update(ex)
+            resolved_for_build.update(sec_map.keys())
+            for hw_k, sec_v in hw_map.items():
+                hwid_to_sec_for_build.setdefault(hw_k, sec_v)
+        missing_in_build = sorted(set(templates) - resolved_for_build)
+        if missing_in_build:
+            print(
+                f"[i] OS build {build_num} partial table: skipped unmapped template(s) "
+                f"{missing_in_build} (covered by another OS build table)."
+            )
         for dev in devices:
             hw_up = re.sub(r"&REV_[0-9A-F]+", "", dev["hwid"].strip().upper())
-            if hw_up in existing_hwids:
+            if hw_up in all_existing_for_build:
                 stock_collisions.add(hw_up)
+                if hw_up in hwid_to_sec_for_build:
+                    stock_collision_sections.add(hwid_to_sec_for_build[hw_up])
                 continue
-            target_sec = sec_map[dev["template"]]
-            line_out = f'%{dev["key"]}% = {target_sec}, {dev["hwid"].strip()}{eol}'
-            entries.append((line_out, target_sec))
-            used_install_sections.add(target_sec)
-        table_injections[sec] = (build_num, entries)
+            candidates = [
+                (_MODE_RANK.get(modes.get(dev["template"], "prefix"), 3), idx_t, sec, sec_map[dev["template"]])
+                for idx_t, (sec, sec_map, modes, _, _) in enumerate(build_tables)
+                if dev["template"] in sec_map
+            ]
+            if candidates:
+                candidates.sort(key=lambda item: (item[0], item[1]))
+                _, _, sec, target_sec = candidates[0]
+                line_out = f'%{dev["key"]}% = {target_sec}, {dev["hwid"].strip()}{eol}'
+                table_injections[sec][1].append((line_out, target_sec))
+                used_install_sections.add(target_sec)
 
     rm_sections = _collect_rm_addreg_sections(used_install_sections, all_sections)
+    for stock_sec in sorted(stock_collision_sections, key=str.lower):
+        if stock_sec in used_install_sections:
+            continue
+        stock_rm = _find_sec_rm_addregs(stock_sec, all_sections)
+        if stock_rm:
+            rm_sections.update(stock_rm)
+        else:
+            print(
+                f"[!] WARNING: Stock-colliding section [{stock_sec}] has no nv_miscBase_addreg* / RM1457588; "
+                "verify whether NVIDIA natively supports that HWID without Error 43."
+            )
     pending_rm = set(rm_sections)
 
     new_lines = []
@@ -288,19 +272,6 @@ def inject(src_inf, dst_inf=None, db_path=None, dry_run=False, allow_fallback_se
     while idx < len(lines):
         line = lines[idx]
         s = inf_utils.strip_inf_comment(line)
-
-        if "=" in s:
-            k_part, v_part = s.split("=", 1)
-            if k_part.strip().lower() == "copyinf":
-                full_rhs, next_idx = inf_utils.collect_logical_rhs(lines, idx, v_part)
-                changed, kept = inf_utils.filter_copyinf_tokens(full_rhs, dangling_copy_infs)
-                if not kept:
-                    idx = next_idx
-                    continue
-                if changed or next_idx > idx + 1:
-                    new_lines.append(f"CopyINF = {', '.join(kept)}{eol}")
-                    idx = next_idx
-                    continue
 
         if s.startswith("[") and s.endswith("]"):
             if current_sec and current_sec.lower() in pending_rm:
@@ -334,11 +305,19 @@ def inject(src_inf, dst_inf=None, db_path=None, dry_run=False, allow_fallback_se
             continue
 
         if current_sec and current_sec.lower() in pending_rm and re.search(
-            r"^\s*HKR\s*,\s*,\s*RM1457588\s*,[^,]*,\s*1\b",
+            r"^\s*HKR\s*,[^,]*,\s*RM1457588\b",
             s,
             re.I,
         ):
-            has_rm_in_current = True
+            if re.search(r"^\s*HKR\s*,\s*,\s*RM1457588\s*,[^,]*,\s*(?:0x0*1|1)\b", s, re.I):
+                has_rm_in_current = True
+                new_lines.append(line)
+            else:
+                if not has_rm_in_current:
+                    new_lines.append(f"HKR,,RM1457588,%REG_DWORD%,1{eol}")
+                    has_rm_in_current = True
+            idx += 1
+            continue
 
         new_lines.append(line)
         idx += 1
@@ -384,10 +363,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("inf", help="Path to Display.Driver/nv_dispi.inf")
     parser.add_argument("--dry-run", action="store_true", help="Analyze INF without writing changes")
-    parser.add_argument(
-        "--allow-fallback-sections",
-        action="store_true",
-        help="Allow static fallback_sections when all donor HWIDs are missing from an INF table",
-    )
     args = parser.parse_args()
-    inject(args.inf, dry_run=args.dry_run, allow_fallback_sections=args.allow_fallback_sections)
+    inject(args.inf, dry_run=args.dry_run)

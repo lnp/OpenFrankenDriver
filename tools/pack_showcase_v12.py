@@ -85,11 +85,10 @@ def build_pack(v12_json_path, showcase_json_path, out_bin_path):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        raise SystemExit("Usage: python tools/pack_showcase_v12.py <v12_all17.json>")
     repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    src_json = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        r"C:\Users\l\.gemini\antigravity\brain\6b3e0947-43d2-41ca-b525-eac991d5fa08\scratch",
-        "v12_all17.json",
-    )
+    src_json = sys.argv[1]
     showcase_meta = os.path.join(repo_dir, "data", "games_showcase.json")
     out_bin = os.path.join(repo_dir, "data", "showcase_v12.bin")
     build_pack(src_json, showcase_meta, out_bin)

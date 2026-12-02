@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::gpu::{PackageMeta, SystemSummary};
 use crate::i18n::tr;
-use crate::sys_ops::{ARP_KEY_PATH, LiveWin32Ops, SystemOps};
+use crate::sys_ops::{ARP_KEY_PATH, SystemOps};
 use crate::win32::{self, RegView};
 
 use super::InstallOptions;
@@ -14,17 +14,20 @@ pub(super) fn configure_ngx_core<G: FnMut(&str)>(
     newly_added_infs: &[String],
     windows_inf_dir: &Path,
     selected_inf_name: &str,
+    primary_inf_name: &str,
     on_crt: &mut G,
 ) -> Result<(), String> {
     let selected_low = selected_inf_name.to_ascii_lowercase();
+    let primary_low = primary_inf_name.to_ascii_lowercase();
     let mut store_dir: Option<PathBuf> = None;
     for oem in newly_added_infs {
         let full = windows_inf_dir.join(oem);
         if let Some(d) = ops.resolve_driver_store_location(&full.to_string_lossy()) {
             let dir_low = d.to_string_lossy().to_ascii_lowercase();
             if ops.path_is_file(&d.join(selected_inf_name))
-                || ops.path_is_file(&d.join("nv_dispi.inf"))
+                || ops.path_is_file(&d.join(primary_inf_name))
                 || dir_low.contains(&selected_low)
+                || dir_low.contains(&primary_low)
                 || dir_low.contains("nv_")
             {
                 store_dir = Some(d);
@@ -33,7 +36,7 @@ pub(super) fn configure_ngx_core<G: FnMut(&str)>(
         }
     }
     if store_dir.is_none() {
-        store_dir = find_latest_nv_driverstore(ops, &selected_low);
+        store_dir = find_latest_nv_driverstore(ops, &selected_low, &primary_low);
     }
     let Some(dir) = store_dir else {
         on_crt("Store: NGX dir not found");
@@ -73,6 +76,8 @@ pub(super) fn configure_ngx_core<G: FnMut(&str)>(
     }
 
     let ngx_key = r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore";
+    ops.reg_delete_tree(ngx_key, RegView::Native64);
+    on_crt("REG.DEL:NGXCore");
     ops.reg_set_string(ngx_key, "FullPath", &dir.to_string_lossy(), RegView::Native64)?;
     ops.reg_set_dword(ngx_key, "Installed", 1, RegView::Native64)?;
     ops.log_line(&format!("NGXCore configured: FullPath={}", dir.display()));
@@ -80,14 +85,15 @@ pub(super) fn configure_ngx_core<G: FnMut(&str)>(
     Ok(())
 }
 
-fn find_latest_nv_driverstore(ops: &dyn SystemOps, selected_inf_low: &str) -> Option<PathBuf> {
+fn find_latest_nv_driverstore(ops: &dyn SystemOps, selected_inf_low: &str, primary_inf_low: &str) -> Option<PathBuf> {
     let repo = ops.system_directory().join("DriverStore").join("FileRepository");
     let entries = ops.dir_entries_mtime(&repo);
-    let prefix = format!("{selected_inf_low}_amd64_");
+    let prefix = format!("{selected_inf_low}_");
+    let primary_prefix = format!("{primary_inf_low}_");
     let mut cands: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for (p, mtime) in entries {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-        if (name.starts_with(&prefix) || name.starts_with("nv_dispi.inf_amd64_")) && ops.path_is_dir(&p) {
+        if (name.starts_with(&prefix) || name.starts_with(&primary_prefix)) && ops.path_is_dir(&p) {
             cands.push((mtime, p));
         }
     }
@@ -100,41 +106,42 @@ pub(super) fn confirm_display_install(
     sys32: &Path,
     verify_files: &[String],
     gpu_present: bool,
-    reboot_pending: bool,
     install_step_reboot_pending: bool,
     secure_boot: Option<u32>,
-) -> Result<(), String> {
+    catalog_file: &str,
+) -> Result<bool, String> {
     if !gpu_present {
         ops.log_line("Confirm-install: no NVIDIA PCI GPU detected; staged INF without active hardware binding.");
-        return Ok(());
+        return Ok(false);
     }
-    if install_step_reboot_pending {
-        ops.log_line("Confirm-install: pnputil /install returned 3010; deferring System32 binary check until reboot.");
-    } else {
-        for f in verify_files {
-            let p = sys32.join(f);
-            if !ops.path_is_file(&p) {
-                return Err(format!(
-                    "{}: {f}",
-                    tr("Confirm-install не пройден: в System32 отсутствует файл", "Confirm-install failed: missing in System32")
-                ));
-            }
-        }
-    }
-    for (inst, st, prob) in ops.check_nvidia_gpu_devnode_status() {
+    let devs = ops.check_nvidia_gpu_devnode_status();
+    let mut saw_code14 = false;
+    let mut all_disabled = !devs.is_empty();
+    for (inst, st, prob) in devs {
         ops.log_line(&format!("Confirm-install devnode: {inst} -> Status=0x{st:08X}, Problem={prob}"));
-        if prob == 14 && reboot_pending {
-            ops.log_line(&format!("Confirm-install: {inst} reported Code 14 (CM_PROB_NEED_RESTART) as expected while reboot is pending."));
+        if prob != 22 {
+            all_disabled = false;
+        }
+        if prob == 14 {
+            ops.log_line(&format!("Confirm-install: {inst} reported Code 14 (CM_PROB_NEED_RESTART); marking reboot required."));
+            saw_code14 = true;
+            continue;
+        }
+        if prob == 22 {
+            ops.log_line(&format!("Confirm-install: {inst} is disabled (Code 22 / CM_PROB_DISABLED); skipping error check."));
             continue;
         }
         if prob == 52 {
             let sb_note = if secure_boot == Some(1) {
-                tr(
-                    " В BIOS/UEFI активен Secure Boot — он может блокировать самоподписанный каталог nv_disp.cat.",
-                    " UEFI Secure Boot is enabled — it can block self-signed nv_disp.cat.",
+                format!(
+                    "{}{catalog_file}.",
+                    tr(
+                        " В BIOS/UEFI активен Secure Boot — он может блокировать самоподписанный каталог ",
+                        " UEFI Secure Boot is enabled — it can block self-signed catalog ",
+                    )
                 )
             } else {
-                ""
+                String::new()
             };
             return Err(format!(
                 "{} ({inst}).{sb_note} {}",
@@ -157,7 +164,28 @@ pub(super) fn confirm_display_install(
             ));
         }
     }
-    Ok(())
+    if install_step_reboot_pending || saw_code14 {
+        ops.log_line("Confirm-install: reboot pending (3010 / Code 14); deferring System32 binary and active driver check until reboot.");
+    } else {
+        for f in verify_files {
+            let p = sys32.join(f);
+            if !ops.path_is_file(&p) {
+                return Err(format!(
+                    "{}: {f}",
+                    tr("Confirm-install не пройден: в System32 отсутствует файл", "Confirm-install failed: missing in System32")
+                ));
+            }
+        }
+        if all_disabled {
+            ops.log_line("Confirm-install: all NVIDIA GPUs are disabled (Code 22); skipping active driver binding check.");
+        } else if !ops.has_active_nvidia_display_driver() {
+            return Err(tr(
+                "Confirm-install не пройден: видеодрайвер NVIDIA не привязался к GPU (остался базовый драйвер Windows).",
+                "Confirm-install failed: NVIDIA display driver did not bind to the GPU (Windows Basic Display Adapter remains active).",
+            ).to_string());
+        }
+    }
+    Ok(saw_code14)
 }
 
 pub(super) fn backup_existing_display_oems(
@@ -165,8 +193,9 @@ pub(super) fn backup_existing_display_oems(
     windows_inf_dir: &Path,
     pnputil: &Path,
     keep_new_oems: &[String],
+    display_markers: &[String],
 ) -> Option<PathBuf> {
-    let existing = ops.find_nvidia_display_oem_infs(windows_inf_dir);
+    let existing = ops.find_nvidia_display_oem_infs(windows_inf_dir, display_markers);
     let to_backup: Vec<String> = existing
         .into_iter()
         .filter(|oem| !keep_new_oems.iter().any(|k| k.eq_ignore_ascii_case(oem)))
@@ -179,12 +208,18 @@ pub(super) fn backup_existing_display_oems(
     if ops.create_dir_all(&dir).is_err() {
         return None;
     }
-    let dir_str = dir.to_string_lossy().into_owned();
     let mut exported = 0usize;
     for oem in to_backup {
-        match ops.run_hidden_timeout(pnputil, &["/export-driver", &oem, &dir_str], 45_000) {
+        // Isolate each exported OEM in its own subdirectory so multi-OEM backups never overwrite shared filenames.
+        let sub_name = oem.strip_suffix(".inf").or_else(|| oem.strip_suffix(".INF")).unwrap_or(&oem);
+        let oem_dir = dir.join(sub_name);
+        if ops.create_dir_all(&oem_dir).is_err() {
+            continue;
+        }
+        let oem_dir_str = oem_dir.to_string_lossy().into_owned();
+        match ops.run_hidden_timeout(pnputil, &["/export-driver", &oem, &oem_dir_str], 45_000) {
             Ok((0, _, false)) => {
-                ops.log_line(&format!("Backed up prior display OEM {oem} to {}", dir.display()));
+                ops.log_line(&format!("Backed up prior display OEM {oem} to {}", oem_dir.display()));
                 exported += 1;
             }
             Ok((rc, out, to)) => {
@@ -227,7 +262,7 @@ pub(super) fn rollback_new_oems_with_ops(
 ) {
     for oem in oems {
         ops.log_line(&format!("Rolling back newly staged INF: {oem}"));
-        let _ = ops.run_hidden_timeout(pnputil, &["/delete-driver", oem, "/uninstall", "/force"], 30_000);
+        let _ = ops.run_hidden_timeout(pnputil, &["/delete-driver", oem, "/uninstall", "/force"], 120_000);
     }
     if let Some(bdir) = backup_dir {
         let mut infs = Vec::new();
@@ -243,11 +278,6 @@ pub(super) fn rollback_new_oems_with_ops(
         }
         cleanup_backup_dir_with_ops(ops, Some(bdir));
     }
-}
-
-#[allow(dead_code)]
-pub fn install_nvpi_tool<G: FnMut(&str)>(pkg_root: &Path, meta: &PackageMeta, on_crt: &mut G) -> Result<(), String> {
-    install_nvpi_tool_with_ops(&LiveWin32Ops, pkg_root, meta, on_crt)
 }
 
 pub fn install_nvpi_tool_with_ops<G: FnMut(&str)>(
@@ -333,12 +363,13 @@ pub(super) fn register_arp_and_uninstaller(
     pkg_root: &Path,
     meta: &PackageMeta,
     opts: &InstallOptions,
+    cert_thumbprint: Option<&str>,
 ) -> Result<(), String> {
-    let app_dir = ops.program_files_64().join("OpenFrankenDriver");
+    let app_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);
     ops.create_dir_all(&app_dir)
         .map_err(|e| format!("{} {}: {e}", tr("Не удалось создать", "Failed to create"), app_dir.display()))?;
 
-    let uninst_exe = app_dir.join("uninstaller.exe");
+    let uninst_exe = app_dir.join(ofd_core::constants::UNINSTALLER_EXE);
     if let Some(cur_exe) = ops.current_exe_path() {
         if !cur_exe.to_string_lossy().eq_ignore_ascii_case(&uninst_exe.to_string_lossy()) {
             ops.copy_file(&cur_exe, &uninst_exe)
@@ -357,7 +388,14 @@ pub(super) fn register_arp_and_uninstaller(
     }
 
     let uninst_str = uninst_exe.to_string_lossy().into_owned();
-    let est_kb = (meta.estimated_mb.saturating_mul(1024)).min(u32::MAX as u64) as u32;
+    let est_mb = meta.estimate_install_mb(
+        opts.install_nvcpl && ops.path_is_dir(&pkg_root.join("Display.NVCPL")),
+        opts.install_hdaudio && ops.path_is_dir(&pkg_root.join("HDAudio")),
+        opts.install_physx && ops.path_is_dir(&pkg_root.join("PhysX")),
+        opts.install_vcpp && ops.path_is_dir(&pkg_root.join("MSVCRT")),
+        opts.install_nvpi && ops.path_is_dir(&pkg_root.join("NVProfileInspector")),
+    );
+    let est_kb = (est_mb.saturating_mul(1024)).min(u32::MAX as u64) as u32;
     ops.reg_set_string(ARP_KEY_PATH, "DisplayName", &format!("OpenFrankenDriver {}", meta.driver_version), RegView::Native64)?;
     ops.reg_set_string(ARP_KEY_PATH, "DisplayVersion", &meta.driver_version, RegView::Native64)?;
     ops.reg_set_string(ARP_KEY_PATH, "Publisher", "OpenFrankenDriver", RegView::Native64)?;
@@ -369,5 +407,13 @@ pub(super) fn register_arp_and_uninstaller(
     ops.reg_set_dword(ARP_KEY_PATH, "NoModify", 1, RegView::Native64)?;
     ops.reg_set_dword(ARP_KEY_PATH, "NoRepair", 1, RegView::Native64)?;
     ops.reg_set_dword(ARP_KEY_PATH, "BlockWuApplied", opts.block_wu as u32, RegView::Native64)?;
+    ops.reg_set_dword(ARP_KEY_PATH, "InstallNvcpl", opts.install_nvcpl as u32, RegView::Native64)?;
+    ops.reg_set_dword(ARP_KEY_PATH, "InstallHdaudio", opts.install_hdaudio as u32, RegView::Native64)?;
+    ops.reg_set_dword(ARP_KEY_PATH, "InstallPhysx", opts.install_physx as u32, RegView::Native64)?;
+    ops.reg_set_dword(ARP_KEY_PATH, "InstallVcpp", opts.install_vcpp as u32, RegView::Native64)?;
+    ops.reg_set_dword(ARP_KEY_PATH, "InstallNvpi", opts.install_nvpi as u32, RegView::Native64)?;
+    if let Some(thumb) = cert_thumbprint.filter(|t| !t.is_empty()) {
+        let _ = ops.reg_set_string(ARP_KEY_PATH, "CertThumbprint", thumb, RegView::Native64);
+    }
     Ok(())
 }

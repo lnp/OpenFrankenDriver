@@ -70,13 +70,6 @@
     "DEV_1ADB",
     "DEV_1AED"
   ],
-  "component_sizes_mb": {
-    "physx": 140,
-    "hdaudio": 20,
-    "nvcpl": 25,
-    "vcpp": 40,
-    "nvpi": 2
-  },
   "prune": {
     "remove_basenames": [
       "displaydriver.nvi",
@@ -84,10 +77,22 @@
       "displaydriverext64.dll",
       "nv_disp.cdf",
       "nvtelemetry64.dll",
+      "nvtopps.db3"
+    ],
+    "strip_container_plugins": [
       "_nvtopps.dll",
-      "nvtopps.db3",
-      "nvprofileupdaterplugin.dll",
-      "_displaydriverras.dll"
+      "_displaydriverras.dll",
+      "nvprofileupdaterplugin.dll"
+    ],
+    "known_container_plugins": [
+      "LocalSystem/NvXDCore.dll",
+      "LocalSystem/NvcDispCorePlugin.dll",
+      "LocalSystem/NvcDispWatchdog.dll",
+      "LocalSystem/_NvMsgBusBroadcast.dll",
+      "LocalSystem/wksServicePluginZ.dll",
+      "Session/_NvGSTPlugin.dll",
+      "Session/nvxdsyncplugin.dll",
+      "Session/wksServicePlugin.dll"
     ],
     "wsl_elf_basenames": [
       "nvidia-smi",
@@ -108,38 +113,8 @@
       "PPC",
       "Showcase"
     ],
-    "keep_top_files": [
-      "setup.exe"
-    ],
-    "extra_cleanup_relpaths": [
-      "PhysX/PhysXExt.dll",
-      "PhysX/PhysXExt64.dll",
-      "PhysX/PhysX.nvi",
-      "MSVCRT/MSVCRTExt.dll",
-      "MSVCRT/MSVCRuntime_2019.nvi",
-      "PPC/USBC.nvi",
-      "PPC/USBCExt.dll",
-      "PPC/USBCExt64.dll"
-    ],
-    "forbidden_smoke_paths": [
-      "NVI2",
-      "NvApp",
-      "NvTelemetry",
-      "ShadowPlay",
+    "known_stripped_top_dirs": [
       "FrameViewSDK",
-      "Display.Driver/DisplayDriver.nvi",
-      "Display.Driver/DisplayDriverExt.dll",
-      "Display.Driver/DisplayDriverExt64.dll",
-      "Display.Driver/NvTelemetry64.dll",
-      "Display.Driver/Display.NvContainer/plugins/LocalSystem/_nvtopps.dll",
-      "Display.Driver/Display.NvContainer/plugins/LocalSystem/_DisplayDriverRAS.dll",
-      "Display.Driver/Display.NvContainer/plugins/Session/nvprofileupdaterplugin.dll"
-    ],
-    "known_top_dirs": [
-      "Display.Driver",
-      "FrameViewSDK",
-      "HDAudio",
-      "MSVCRT",
       "NVI2",
       "NVPCF",
       "NvApp",
@@ -150,147 +125,16 @@
       "NvDLISR",
       "NvTelemetry",
       "NvVAD",
-      "PPC",
-      "PhysX",
       "ShadowPlay"
-    ],
-    "known_container_plugins": [
-      "_nvtopps.dll",
-      "_displaydriverras.dll",
-      "nvprofileupdaterplugin.dll",
-      "nvdisplay.container.exe",
-      "nvxdsyncplugin.dll",
-      "nvxdsyncext.dll",
-      "nvcdispcoreplugin.dll",
-      "nvcdispwatchdog.dll",
-      "nvxdcore.dll",
-      "_nvmsgbusbroadcast.dll",
-      "_nvgstplugin.dll",
-      "wksserviceplugin.dll",
-      "wksservicepluginz.dll"
     ]
   },
   "known_phases": {
-    "DisplayDriver": [
-      "CheckDanglingDeviceRemoval",
-      "CheckIfNvCplUIPresent",
-      "Confirm-install",
-      "GetEnvVariablesWhileInstall",
-      "GetEnvVariablesWhileUninstall",
-      "NGXUpdater",
-      "SetRebootForWin8KFilter",
-      "VulkanUninstall",
-      "addNvsmiToReg",
-      "changeDisplayResolution",
-      "checkDriverInterruptModeIssue",
-      "checkIfCleanInstall",
-      "checkIfFreshInstall",
-      "checkIfGridProxyScriptExists",
-      "checkIfGridTPLFileExists",
-      "checkIfNVWMIRunning",
-      "checkIfNvFBCPluginExists",
-      "checkIfNvToppsPluginExists",
-      "checkIfVGPUFolderExists",
-      "checkNVSMIPathExist",
-      "checkRemoveOptimusFilters",
-      "clearDCHCPLRegistryKeys",
-      "containerInstall",
-      "copyGridLicenseFile",
-      "copyGridProxyScript",
-      "copyLogo",
-      "cplAppxPackageInstall",
-      "cplInstall",
-      "createDisableLoadRegForDCHRASPlugin",
-      "createDisableLoadRegForLegacyRASPlugin",
-      "createJunctionPointforNvVGPUPlugin",
-      "createNGXInstallSettings",
-      "createNvProfileUpdaterJunctionPoint",
-      "createRealTimeRunlistKey",
-      "decideIfSameDriver",
-      "deleteComponents",
-      "deleteDCHGridGeneratedFiles",
-      "deleteDeprecatedContentProtectionDriverNameRegistry",
-      "deleteDeprecatedFileNvmcumd",
-      "deleteFilesFromDeprecatedLocations",
-      "deleteGridProxyScript",
-      "deleteGridSWLRegistryKey",
-      "deleteJunctionPointforNvFBCPlugins",
-      "deleteJunctionPointforNvToppsPlugins",
-      "deleteJunctionPointforNvVGPUPlugin",
-      "deleteLegacyGridRegistryKeys",
-      "deleteMisc",
-      "deleteNvFBCPlugins",
-      "deleteNvFBCx86",
-      "deleteNvProfileUpdaterPlugin",
-      "deleteNvToppsPlugin",
-      "deleteOTACache",
-      "deleteOldNonOptioalNvToppsPlugin",
-      "deleteOlderDrsFiles",
-      "deleteOlderNGXInstallSettings",
-      "deleteOlderRASPluginData",
-      "deleteOldwksServicePluginZero",
-      "deleteRMEnablePhyRepeaterRegistryKeyConditionally",
-      "deleteRegistryKeys",
-      "deleteStoreAppRegKeys",
-      "deleteTrustedInsallerKey",
-      "deregisterOSCTool",
-      "disableOTA",
-      "getDriverStoreLocation",
-      "getNGXDriverStoreLocation",
-      "hideNVMIARPEntry",
-      "installAllDrivers",
-      "installDisplayDriverRASPlugin",
-      "installGSTPlugin",
-      "installGridvGaming",
-      "installNvFBCPlugins",
-      "installNvProfileUpdaterPlugin",
-      "installNvToppsPlugins",
-      "installWksServicePlugin",
-      "installWksServicePluginZero",
-      "removeCPLInstallData",
-      "removeCache",
-      "removeComputeCache",
-      "removeDXCache",
-      "removeDXCacheOnUninstall",
-      "removeDXCacheWhileInstall",
-      "removeDeprecatedFiles",
-      "removeDisplayPhantoms",
-      "removeImplicitDirectories",
-      "removeNvModuleTrackerDevice",
-      "removeNvVHciDevice",
-      "removeOldARPEntry",
-      "removeOldOpenGLCache",
-      "removeOpenCLLegacyx64",
-      "removeOpenCLLegacyx86",
-      "removeOpenGLCache",
-      "removeStoreCPLApp",
-      "removeStoreCPLAppIfNvCplUiPresent",
-      "removeUserInstalledNVCPLAppx",
-      "removeUserInstalledNVCPLAppxOnUninstall",
-      "removenvOpenCLx64",
-      "removenvOpenCLx86",
-      "restartDevices",
-      "runCacheCleanupTool",
-      "startDisplayContainerLocalSystem",
-      "startNVWMIService",
-      "stopCplServiceMinVista",
-      "stopCplServicePreVista",
-      "updateCPLInstallPhaseApp"
-    ],
     "HDAudio": [
       "UninstallExtensionInfs",
       "installAudioDriver",
       "installAudioDriverExtension",
       "removeOldARPEntry",
       "removePhantomAudioDevices"
-    ],
-    "PhysX": [
-      "AddEnvSettings",
-      "Confirm-install",
-      "addRegistries",
-      "addRegistries64",
-      "copyFiles",
-      "uninstallOldMSI"
     ],
     "MSVCRT": [
       "installMSVCRuntime_X64",
@@ -300,6 +144,69 @@
     ],
     "PPC": [
       "installUSBCDriver"
+    ],
+    "PhysX": [
+      "AddEnvSettings",
+      "Confirm-install",
+      "addRegistries",
+      "addRegistries64",
+      "copyFiles",
+      "uninstallOldMSI"
+    ]
+  },
+  "cleanup": {
+    "processes": [
+      "NVIDIA App.exe",
+      "NVIDIA Overlay.exe",
+      "nvcontainer.exe",
+      "nvsphelper64.exe",
+      "PresentMon_x64.exe"
+    ],
+    "services": [
+      "NVDisplay.ContainerLocalSystem",
+      "NvContainerLocalSystem",
+      "NvContainerNetworkService",
+      "NvTelemetryContainer",
+      "FvSvc",
+      "nvsvc"
+    ],
+    "ngx_model_subdirs": [
+      "sl_common_0",
+      "sl_deepdvc_0",
+      "sl_dlss_0",
+      "sl_dlss_d_0",
+      "sl_dlss_g_0",
+      "sl_nis_0",
+      "sl_nvperf_0",
+      "sl_pcl_0",
+      "sl_reflex_0",
+      "sl_sdk_0"
+    ],
+    "dangling_root_devices": [
+      "ROOT\\NVMODULETRACKER",
+      "ROOT\\NVVHCI"
+    ],
+    "inf_markers_display": [
+      "pci\\ven_10de",
+      "nvlddmkm.sys",
+      "nv_disp"
+    ],
+    "inf_markers_all": [
+      "pci\\ven_10de",
+      "hdaudio\\func_01&ven_10de",
+      "nvlddmkm.sys",
+      "nvhda64v.sys",
+      "nvvad64v.sys",
+      "ucmcxucsinvppc.sys",
+      "nv_disp.cat",
+      "nvhda.cat",
+      "nvvad.cat",
+      "nvppc.cat",
+      "nvcpl",
+      "nvtopps",
+      "nvmoduletracker",
+      "nvvhci",
+      "nv_dispwi"
     ]
   }
 }

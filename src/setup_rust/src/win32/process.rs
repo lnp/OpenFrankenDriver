@@ -41,23 +41,16 @@ fn decode_console_bytes(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&u16s).trim_matches('\0').to_string();
-    }
-    if bytes.len() >= 2 && bytes.len() % 2 == 0 && bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count() > bytes.len() / 4 {
-        let u16s: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        return String::from_utf16_lossy(&u16s).trim_matches('\0').to_string();
+    if let Some(decoded) = ofd_core::text::decode_utf16le_prefix(bytes) {
+        return decoded.trim_matches('\0').to_string();
     }
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
     }
     // Console apps redirected to a file (pnputil, certutil) on Russian Windows write ANSI (CP1251 = 0xC0..0xFF),
-    // whereas pure console-mode apps write OEM (CP866 = 0x80..0xAF / 0xE0..0xEF). Detect CP1251 vs CP866 cleanly.
-    let c_acp = bytes.iter().filter(|&&b| (0xC0..=0xFF).contains(&b)).count();
+    // whereas pure console-mode apps write OEM (CP866 = 0x80..0xAF / 0xE0..0xEF). Detect CP1251 vs CP866 cleanly:
+    // 0x80..=0xAF are Cyrillic А-Я, а-п in CP866 (rare in CP1251), while 0xC0..=0xDF and 0xF0..=0xFF are CP1251 А-Я / р-я.
+    let c_acp = bytes.iter().filter(|&&b| (0xC0..=0xDF).contains(&b) || (0xF0..=0xFF).contains(&b)).count();
     let c_oem = bytes.iter().filter(|&&b| (0x80..=0xAF).contains(&b)).count();
     let cp = if c_acp >= c_oem { 0 /* CP_ACP */ } else { 1 /* CP_OEMCP */ };
     let needed = unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0) };
@@ -174,8 +167,9 @@ where
     }
 
     if ok == 0 {
+        let err = unsafe { GetLastError() };
         let _ = fs::remove_file(&tmp_out);
-        return Err(format!("{} {}", crate::i18n::tr("Не удалось запустить", "Failed to launch"), exe.display()));
+        return Err(format!("{} {} (err={err})", crate::i18n::tr("Не удалось запустить", "Failed to launch"), exe.display()));
     }
 
     // Bind bounded commands to a Job Object while suspended so even fast-spawning child trees are captured.
@@ -283,13 +277,6 @@ where
 /// Run an executable hidden (CREATE_NO_WINDOW) with a timeout in milliseconds.
 pub fn run_hidden_timeout(exe: &Path, args: &[&str], timeout_ms: u32) -> Result<(i32, String, bool), String> {
     run_hidden_timeout_with_ticks(exe, args, timeout_ms, |_| {})
-}
-
-/// Run an executable hidden (CREATE_NO_WINDOW) and capture (exit_code, combined_output).
-#[allow(dead_code)]
-pub fn run_hidden(exe: &Path, args: &[&str]) -> Result<(i32, String), String> {
-    let (code, txt, _) = run_hidden_timeout_with_ticks(exe, args, 0, |_| {})?;
-    Ok((code, txt))
 }
 
 pub fn stop_service(name: &str, timeout_ms: u64) {
@@ -442,9 +429,10 @@ pub fn terminate_processes_by_name(exe_name: &str) {
             loop {
                 let name = from_wide(&pe.sz_exe_file);
                 if name.eq_ignore_ascii_case(exe_name) {
-                    let hp = OpenProcess(PROCESS_TERMINATE, 0, pe.th32_process_id);
+                    let hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pe.th32_process_id);
                     if !hp.is_null() {
                         TerminateProcess(hp, 0);
+                        WaitForSingleObject(hp, 3_000);
                         CloseHandle(hp);
                     }
                 }
@@ -465,6 +453,7 @@ pub fn schedule_dir_self_cleanup(dir: &Path, remove_empty_parent: bool) {
     let sys32 = system_directory();
     let _ = std::env::set_current_dir(&sys32);
 
+    ofd_core::fs_win::clear_readonly_tree(dir);
     if let Ok(entries) = fs::read_dir(dir) {
         for ent in entries.flatten() {
             let p = ent.path();
@@ -485,12 +474,17 @@ pub fn schedule_dir_self_cleanup(dir: &Path, remove_empty_parent: bool) {
     let raw = if remove_empty_parent {
         if let Some(parent) = dir.parent() {
             command.env("OFD_CLEANUP_PARENT", parent);
-            r#"/d /s /c "ping -n 3 127.0.0.1 >nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul & rmdir "%OFD_CLEANUP_PARENT%" 2>nul""#
+            if let Some(gp) = ofd_core::fs_win::nvidia_root_grandparent(parent) {
+                command.env("OFD_CLEANUP_GRANDPARENT", gp);
+                r#"/d /s /c "for /l %i in (1,1,5) do @(if exist "%OFD_CLEANUP_DIR%" (ping -n 2 127.0.0.1 >nul & attrib -r "%OFD_CLEANUP_DIR%\*.*" /s /d >nul 2>nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul)) & rmdir "%OFD_CLEANUP_PARENT%" 2>nul & rmdir "%OFD_CLEANUP_GRANDPARENT%" 2>nul""#
+            } else {
+                r#"/d /s /c "for /l %i in (1,1,5) do @(if exist "%OFD_CLEANUP_DIR%" (ping -n 2 127.0.0.1 >nul & attrib -r "%OFD_CLEANUP_DIR%\*.*" /s /d >nul 2>nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul)) & rmdir "%OFD_CLEANUP_PARENT%" 2>nul""#
+            }
         } else {
-            r#"/d /s /c "ping -n 3 127.0.0.1 >nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul""#
+            r#"/d /s /c "for /l %i in (1,1,5) do @(if exist "%OFD_CLEANUP_DIR%" (ping -n 2 127.0.0.1 >nul & attrib -r "%OFD_CLEANUP_DIR%\*.*" /s /d >nul 2>nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul))""#
         }
     } else {
-        r#"/d /s /c "ping -n 3 127.0.0.1 >nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul""#
+        r#"/d /s /c "for /l %i in (1,1,5) do @(if exist "%OFD_CLEANUP_DIR%" (ping -n 2 127.0.0.1 >nul & attrib -r "%OFD_CLEANUP_DIR%\*.*" /s /d >nul 2>nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul))""#
     };
     let _ = command.raw_arg(raw).spawn();
 }
@@ -502,32 +496,27 @@ pub fn schedule_dir_delete_on_reboot(dir: &Path, remove_empty_parent: bool) {
     let sys32 = system_directory();
     let _ = std::env::set_current_dir(&sys32);
 
+    fn mark_delete_on_reboot(p: &Path) {
+        let w = to_wide(&p.to_string_lossy());
+        unsafe {
+            let _ = MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+
     fn walk_bottom_up(cur: &Path) {
         if let Ok(entries) = fs::read_dir(cur) {
             for ent in entries.flatten() {
                 let p = ent.path();
-                if let Ok(meta) = fs::metadata(&p) {
-                    let mut perms = meta.permissions();
-                    if perms.readonly() {
-                        perms.set_readonly(false);
-                        let _ = fs::set_permissions(&p, perms);
-                    }
-                }
+                ofd_core::fs_win::clear_readonly_if_exists(&p);
                 if p.is_dir() {
                     walk_bottom_up(&p);
                 } else if fs::remove_file(&p).is_err() {
-                    let w = to_wide(&p.to_string_lossy());
-                    unsafe {
-                        let _ = MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
-                    }
+                    mark_delete_on_reboot(&p);
                 }
             }
         }
         if fs::remove_dir(cur).is_err() {
-            let w = to_wide(&cur.to_string_lossy());
-            unsafe {
-                let _ = MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
-            }
+            mark_delete_on_reboot(cur);
         }
     }
 
@@ -537,22 +526,14 @@ pub fn schedule_dir_delete_on_reboot(dir: &Path, remove_empty_parent: bool) {
 
     if remove_empty_parent {
         if let Some(parent) = dir.parent() {
-            let only_target = fs::read_dir(parent)
-                .map(|it| {
-                    it.flatten().all(|e| {
-                        e.path()
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .zip(dir.file_name().and_then(|n| n.to_str()))
-                            .map(|(a, b)| a.eq_ignore_ascii_case(b))
-                            .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-            if only_target && fs::remove_dir(parent).is_err() {
-                let w = to_wide(&parent.to_string_lossy());
-                unsafe {
-                    let _ = MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+            if ofd_core::fs_win::dir_only_contains_child(parent, dir) {
+                if fs::remove_dir(parent).is_err() {
+                    mark_delete_on_reboot(parent);
+                }
+                if let Some(gp) = ofd_core::fs_win::nvidia_root_grandparent(parent) {
+                    if ofd_core::fs_win::dir_only_contains_child(gp, parent) && fs::remove_dir(gp).is_err() {
+                        mark_delete_on_reboot(gp);
+                    }
                 }
             }
         }

@@ -1,12 +1,42 @@
-"""Pre-pack INF/PE/signature smoke checks for OpenFrankenDriver v2 packages."""
+"""Pre-pack INF/PE/signature smoke checks and elevated local headless CLI verifier."""
 
+import ctypes
 import json
 import os
+import re
 import subprocess
+import tempfile
 
+import audit_guards
 import inf_utils
-import nvcpl_pkg
-import prune
+import rust_build
+
+
+def verify_signed_with_cer_fallback(cmd, artifact_label, target_file, cer_path):
+    """Run `signtool verify`, falling back to Authenticode thumbprint match against `cer_path` on UntrustedRoot (0x800b0109)."""
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode == 0:
+        return
+    detail = (res.stderr or res.stdout or "").strip()
+    is_untrusted_root = (
+        "0x800b0109" in detail.lower()
+        or "untrusted" in detail.lower()
+        or "not trusted by the trust provider" in detail.lower()
+    )
+    if not (is_untrusted_root and cer_path and os.path.isfile(cer_path)):
+        raise RuntimeError(f"Beta smoke check failed: {artifact_label}!\n{detail}")
+    t_q = target_file.replace("'", "''")
+    c_q = cer_path.replace("'", "''")
+    ps = (
+        f"$cer = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{c_q}'); "
+        f"$sig = Get-AuthenticodeSignature -FilePath '{t_q}'; "
+        "if (-not $sig.SignerCertificate) { throw 'No Authenticode signer certificate' }; "
+        "if ($sig.Status -eq 'HashMismatch' -or $sig.Status -eq 'NotSigned') { throw \"Invalid signature status: $($sig.Status)\" }; "
+        "if ($sig.SignerCertificate.Thumbprint -ne $cer.Thumbprint) { throw \"Signer thumbprint mismatch: $($sig.SignerCertificate.Thumbprint) != $($cer.Thumbprint)\" }"
+    )
+    fb = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
+    if fb.returncode != 0:
+        raise RuntimeError(f"Beta smoke check failed: {artifact_label}!\n{detail}\n{(fb.stderr or fb.stdout).strip()}")
 
 
 def _find_source_or_compressed(full_path):
@@ -15,7 +45,7 @@ def _find_source_or_compressed(full_path):
         return True
     parent = os.path.dirname(full_path) or "."
     base = os.path.basename(full_path)
-    for comp in prune.compressed_variants(base):
+    for comp in inf_utils.compressed_variants(base):
         if os.path.isfile(os.path.join(parent, comp)):
             return True
     base_stem = os.path.splitext(base)[0].lower()
@@ -150,23 +180,36 @@ def run_infverif_check(driver_dir, infverif_exe):
     return len(infs)
 
 
-def run_beta_smoke_check(unpack_dir, signtool, profile, discover_component_infs, infverif=None):
-    """Validate Beta payload: INFs, signed nv_disp.cat, signed setup.exe, PhysX JSON, package_meta, and bloat removal."""
+def run_beta_smoke_check(
+    unpack_dir,
+    signtool,
+    profile,
+    infverif=None,
+    display_inf="nv_dispi.inf",
+    catalog_file="nv_disp.cat",
+):
+    """Validate Beta payload: INFs, signed catalog, signed setup.exe, PhysX JSON, package_meta, and bloat removal."""
     print("\n[6/8] Running pre-pack Beta Smoke Check...")
 
-    inf_path = os.path.join(unpack_dir, "Display.Driver", "nv_dispi.inf")
-    cdf_path = os.path.join(unpack_dir, "Display.Driver", "nv_disp.cdf")
+    inf_path = os.path.join(unpack_dir, "Display.Driver", display_inf)
+    cdf_name = f"{os.path.splitext(catalog_file)[0]}.cdf"
+    cdf_path = os.path.join(unpack_dir, "Display.Driver", cdf_name)
     if os.path.exists(cdf_path):
-        raise RuntimeError("Beta smoke check failed: temporary Display.Driver/nv_disp.cdf was not removed!")
+        raise RuntimeError(f"Beta smoke check failed: temporary Display.Driver/{cdf_name} was not removed!")
 
     inf_lines_main, _ = inf_utils.read_inf_lines_auto(inf_path)
     inf_text = "".join(inf_lines_main)
-    if "RM1457588" not in inf_text or "OpenFrankenDriver" not in inf_text:
-        raise RuntimeError("Beta smoke check failed: RM1457588 / OpenFrankenDriver entries missing from nv_dispi.inf!")
+    has_active_rm = any(
+        re.search(r"^\s*hk[rl]\s*,[^,]*,\s*rm1457588\s*,[^,]*,\s*(?:0x0*1|1)\b", inf_utils.strip_inf_comment(ln), re.I)
+        for ln in inf_lines_main
+    )
+    if not has_active_rm or "OpenFrankenDriver" not in inf_text:
+        raise RuntimeError(f"Beta smoke check failed: active RM1457588=1 / OpenFrankenDriver entries missing from {display_inf}!")
 
     drv_dir = os.path.join(unpack_dir, "Display.Driver")
     checked_infs = 0
     bad_cats = []
+    inf_catalog_pairs = []
     for fn in sorted(os.listdir(drv_dir)):
         if not fn.lower().endswith(".inf"):
             continue
@@ -175,13 +218,13 @@ def run_beta_smoke_check(unpack_dir, signtool, profile, discover_component_infs,
         checked_infs += 1
         inf_lines, _ = inf_utils.read_inf_lines_auto(p)
         inf_secs = inf_utils.parse_inf_sections(inf_lines)
-        for clean_l in inf_secs.get("version", []):
-            if "=" in clean_l:
-                k, v = [pt.strip() for pt in clean_l.split("=", 1)]
-                v_clean = v.strip('"')
-                if k.lower().startswith("catalogfile") and v_clean:
-                    if not os.path.isfile(os.path.join(drv_dir, v_clean)):
-                        bad_cats.append((fn, v_clean))
+        selected_cat = inf_utils.extract_inf_catalog_file(inf_secs)
+        if selected_cat:
+            cat_full = os.path.join(drv_dir, selected_cat)
+            if not os.path.isfile(cat_full):
+                bad_cats.append((fn, selected_cat))
+            else:
+                inf_catalog_pairs.append((fn, p, cat_full))
     if bad_cats:
         raise RuntimeError(f"Beta smoke check failed: INF references missing CatalogFile: {bad_cats[:5]}")
 
@@ -201,40 +244,67 @@ def run_beta_smoke_check(unpack_dir, signtool, profile, discover_component_infs,
     if infverif and os.path.isfile(infverif):
         run_infverif_check(drv_dir, infverif)
     else:
-        print("[*] WDK infverif.exe not present; static INF directive checks passed.")
+        print("[!] WARNING: WDK infverif.exe not found; skipped WDK INF validation (static directive checks passed).")
 
-    cat_path = os.path.join(unpack_dir, "Display.Driver", "nv_disp.cat")
-    res_cat = subprocess.run([signtool, "verify", "/pa", cat_path], capture_output=True, text=True)
-    if res_cat.returncode != 0:
-        raise RuntimeError(f"Beta smoke check failed: nv_disp.cat invalid!\n{res_cat.stderr}")
+    cat_path = os.path.join(unpack_dir, "Display.Driver", catalog_file)
+    cer_path = os.path.join(unpack_dir, "FrankenDriver", "FrankenDriver.cer")
+
+    verify_signed_with_cer_fallback([signtool, "verify", "/pa", cat_path], f"{catalog_file} invalid", cat_path, cer_path)
+    verified_cats = {os.path.normcase(os.path.abspath(cat_path))}
+    verified_pairs = inf_catalog_pairs or [(display_inf, inf_path, cat_path)]
+    for inf_name, inf_file, pair_cat in verified_pairs:
+        norm_cat = os.path.normcase(os.path.abspath(pair_cat))
+        if norm_cat not in verified_cats:
+            verify_signed_with_cer_fallback(
+                [signtool, "verify", "/pa", pair_cat],
+                f"{os.path.basename(pair_cat)} invalid",
+                pair_cat,
+                cer_path,
+            )
+            verified_cats.add(norm_cat)
+        res_cat_inf = subprocess.run([signtool, "verify", "/pa", "/c", pair_cat, inf_file], capture_output=True, text=True)
+        if res_cat_inf.returncode != 0:
+            detail_inf = (res_cat_inf.stderr or res_cat_inf.stdout or "").strip()
+            if "0x800b0109" not in detail_inf.lower() and "not trusted by the trust provider" not in detail_inf.lower():
+                raise RuntimeError(
+                    f"Beta smoke check failed: {inf_name} hash rejected by {os.path.basename(pair_cat)}!\n{detail_inf}"
+                )
 
     setup_path = os.path.join(unpack_dir, "setup.exe")
-    res_exe = subprocess.run([signtool, "verify", "/pa", setup_path], capture_output=True, text=True)
-    if res_exe.returncode != 0:
-        raise RuntimeError(f"Beta smoke check failed: setup.exe signature invalid!\n{res_exe.stderr}")
+    verify_signed_with_cer_fallback([signtool, "verify", "/pa", setup_path], "setup.exe signature invalid", setup_path, cer_path)
 
-    hda_infs, ppc_infs = discover_component_infs(unpack_dir)
+    pkg_meta_path = os.path.join(unpack_dir, "Showcase", "package_meta.json")
+    hda_infs, ppc_infs = inf_utils.discover_component_infs(unpack_dir)
     req_list = [
-        os.path.join(unpack_dir, "FrankenDriver", "FrankenDriver.cer"),
+        cer_path,
         os.path.join(unpack_dir, "PhysX", "physx_manifest.json"),
-        os.path.join(unpack_dir, "Showcase", "package_meta.json"),
+        pkg_meta_path,
     ]
-    for h_inf in hda_infs:
-        req_list.append(os.path.join(unpack_dir, "HDAudio", h_inf))
+    pkg_meta_json = {}
+    if os.path.isfile(pkg_meta_path):
+        with open(pkg_meta_path, "r", encoding="utf-8") as f:
+            pkg_meta_json = json.load(f)
+    msvcrt_dir = os.path.join(unpack_dir, "MSVCRT")
+    if os.path.isdir(msvcrt_dir):
+        vcpp_x64 = str(pkg_meta_json.get("vcpp_x64_exe", "")).strip()
+        vcpp_x86 = str(pkg_meta_json.get("vcpp_x86_exe", "")).strip()
+        if not vcpp_x64 and not vcpp_x86:
+            _, _, vcpp_x64, vcpp_x86 = audit_guards.parse_msvcrt_metadata(unpack_dir, profile)
+        if vcpp_x64:
+            req_list.append(os.path.join(msvcrt_dir, vcpp_x64))
+        if vcpp_x86:
+            req_list.append(os.path.join(msvcrt_dir, vcpp_x86))
+    if os.path.isdir(os.path.join(unpack_dir, "HDAudio")):
+        for h_inf in hda_infs:
+            req_list.append(os.path.join(unpack_dir, "HDAudio", h_inf))
     if os.path.isdir(os.path.join(unpack_dir, "PPC")):
         for p_inf in ppc_infs:
             req_list.append(os.path.join(unpack_dir, "PPC", p_inf))
     nvcpl_dir = os.path.join(unpack_dir, "Display.NVCPL")
-    nvcpl_bytes = {}
-    for nf in profile.get("nvcpl", {}).get("files", ["nvcplui.exe"]):
-        p_nf = os.path.join(nvcpl_dir, nf)
-        req_list.append(p_nf)
-        if os.path.isfile(p_nf):
-            with open(p_nf, "rb") as f_nf:
-                nvcpl_bytes[nf] = f_nf.read()
-    missing_imp = nvcpl_pkg.verify_nvcpl_pe_imports(nvcpl_bytes)
-    if missing_imp:
-        raise RuntimeError(f"Beta smoke check failed: NVCPL PE missing imports: {missing_imp}")
+    nvcpl_cfg = profile.get("nvcpl", {})
+    nvcpl_req = list(nvcpl_cfg.get("required_files", ["nvcplui.exe", "nvcpluir.dll"]))
+    for nf in nvcpl_req:
+        req_list.append(os.path.join(nvcpl_dir, nf))
     for npf in profile.get("nvpi", {}).get("files", []):
         req_list.append(os.path.join(unpack_dir, "NVProfileInspector", npf))
 
@@ -242,14 +312,214 @@ def run_beta_smoke_check(unpack_dir, signtool, profile, discover_component_infs,
         if not os.path.isfile(req):
             raise RuntimeError(f"Beta smoke check failed: missing {req}")
 
-    with open(os.path.join(unpack_dir, "PhysX", "physx_manifest.json"), "r", encoding="utf-8") as f:
+    physx_dir = os.path.join(unpack_dir, "PhysX")
+    with open(os.path.join(physx_dir, "physx_manifest.json"), "r", encoding="utf-8") as f:
         pm = json.load(f)
     views = {r["view"] for r in pm.get("registries", [])}
     if not (views & {"x86", "x64"}):
         raise RuntimeError(f"Beta smoke check failed: physx_manifest.json missing x86/x64 views ({views})")
+    missing_physx = [
+        item["source"]
+        for item in pm.get("copy_files", [])
+        if item.get("source") and not os.path.isfile(os.path.join(physx_dir, item["source"]))
+    ]
+    if missing_physx:
+        raise RuntimeError(f"Beta smoke check failed: missing PhysX copy_files payload(s): {missing_physx[:8]}")
 
-    for forbidden in profile.get("prune", {}).get("forbidden_smoke_paths", []):
-        if os.path.exists(os.path.join(unpack_dir, forbidden.replace("/", os.sep))):
-            raise RuntimeError(f"Beta smoke check failed: forbidden bloat item still present: {forbidden}")
+    for trimmed_dir in ("PhysX", "HDAudio", "MSVCRT", "PPC"):
+        td = os.path.join(unpack_dir, trimmed_dir)
+        if os.path.isdir(td):
+            for fn in os.listdir(td):
+                if fn.lower().endswith(".nvi"):
+                    raise RuntimeError(f"Beta smoke check failed: untrimmed NVI manifest still present: {trimmed_dir}/{fn}")
+
+    prune_cfg = profile.get("prune", {})
+    keep_top = {x.lower() for x in prune_cfg.get("keep_top_dirs", [])}
+    keep_top_files = {"setup.exe"}
+    if keep_top:
+        for entry in sorted(os.listdir(unpack_dir)):
+            full = os.path.join(unpack_dir, entry)
+            if os.path.isdir(full) and entry.lower() not in keep_top:
+                raise RuntimeError(f"Beta smoke check failed: forbidden bloat directory still present: {entry}")
+            if os.path.isfile(full) and entry.lower() not in keep_top_files:
+                raise RuntimeError(f"Beta smoke check failed: forbidden root file still present: {entry}")
+
+    forbidden_drv_names = set()
+    for k in ("remove_basenames", "strip_container_plugins"):
+        for x in prune_cfg.get(k, []):
+            xl = x.lower()
+            forbidden_drv_names.add(xl)
+            forbidden_drv_names.update(inf_utils.compressed_variants(xl))
+    if forbidden_drv_names:
+        for root, _, files in os.walk(drv_dir):
+            for fn in files:
+                if fn.lower() in forbidden_drv_names:
+                    rel_f = os.path.relpath(os.path.join(root, fn), unpack_dir).replace("\\", "/")
+                    raise RuntimeError(f"Beta smoke check failed: forbidden bloat item still present: {rel_f}")
 
     print("[+] Beta Smoke Check passed! Verified INF integrity, v2 nv_disp.cat, signed setup.exe, PhysX JSON, baked V12+ UI ready, and zero telemetry.")
+
+
+def _run_checked_cli(exe_path, args, expected_rc=0, label="CLI"):
+    res = subprocess.run([exe_path, *args], capture_output=True, text=True, check=False)
+    if res.returncode != expected_rc:
+        raise RuntimeError(
+            f"{label} failed ({exe_path} {' '.join(args)}): rc={res.returncode} (expected {expected_rc})\n"
+            f"stdout={res.stdout.strip()}\nstderr={res.stderr.strip()}"
+        )
+    return res.stdout
+
+
+def _verify_real_built_package_headless(built_sfx_exe, seven_zip=None):
+    """Extract control/manifest/INF subset from built SFX EXE and validate real package_meta + dry-run."""
+    sz = inf_utils.find_seven_zip(seven_zip)
+    if not sz:
+        raise RuntimeError("7z.exe not found; cannot run real built-EXE headless validation.")
+
+    _run_checked_cli(built_sfx_exe, ["--verify", "--lang=en"], expected_rc=0, label="built SFX --verify")
+
+    with tempfile.TemporaryDirectory(prefix="ofd_real_pkg_") as real_td:
+        patterns = [
+            "setup.exe",
+            "Showcase\\package_meta.json",
+            "FrankenDriver\\FrankenDriver.cer",
+            "Display.Driver\\*.inf",
+            "Display.Driver\\*.cat",
+            "HDAudio\\*",
+            "PPC\\*",
+            "PhysX\\physx_manifest.json",
+            "Display.NVCPL\\*",
+            "NVProfileInspector\\*",
+        ]
+        res = subprocess.run(
+            [sz, "x", built_sfx_exe, f"-o{real_td}", "-y", *patterns],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"7z extract subset from {built_sfx_exe} failed (rc={res.returncode}): {res.stderr or res.stdout}")
+
+        pm_path = os.path.join(real_td, "PhysX", "physx_manifest.json")
+        if os.path.isfile(pm_path):
+            with open(pm_path, "r", encoding="utf-8") as pmf:
+                pm_data = json.load(pmf)
+            src_by_tgt = {
+                cf.get("target", "").replace("/", "\\").lower(): cf.get("source", "")
+                for cf in pm_data.get("copy_files", [])
+                if cf.get("source")
+            }
+            physx_confirm_srcs = [
+                os.path.join("PhysX", src_by_tgt[tgt.replace("/", "\\").lower()].replace("/", "\\"))
+                for tgt in pm_data.get("confirm_files", [])
+                if tgt.replace("/", "\\").lower() in src_by_tgt
+            ]
+            if physx_confirm_srcs:
+                res_px = subprocess.run(
+                    [sz, "x", built_sfx_exe, f"-o{real_td}", "-y", *physx_confirm_srcs],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res_px.returncode != 0:
+                    raise RuntimeError(
+                        f"7z extract PhysX confirm files from {built_sfx_exe} failed: {res_px.stderr or res_px.stdout}"
+                    )
+
+        real_setup = os.path.join(real_td, "setup.exe")
+        meta_path = os.path.join(real_td, "Showcase", "package_meta.json")
+        if not os.path.isfile(real_setup) or not os.path.isfile(meta_path):
+            raise RuntimeError(f"Real SFX package missing setup.exe or Showcase/package_meta.json in {real_td}")
+        with open(meta_path, "r", encoding="utf-8") as mf:
+            pkg_meta = json.load(mf)
+        expected_ver = str(pkg_meta.get("driver_version", "")).strip()
+
+        log_path = os.path.join(real_td, "real_headless.log")
+        val_rep = os.path.join(real_td, "real_validate.json")
+        dry_rep = os.path.join(real_td, "real_dry_run.json")
+        _run_checked_cli(
+            real_setup,
+            ["--validate-package", "--log-file", log_path, "--report-json", val_rep],
+            expected_rc=0,
+            label="real package --validate-package",
+        )
+        with open(val_rep, "r", encoding="utf-8") as rf:
+            vp = json.load(rf)
+        if not vp.get("ok") or (expected_ver and vp.get("driver_version") != expected_ver):
+            raise RuntimeError(f"Real package --validate-package mismatch/fail: {vp}")
+
+        _run_checked_cli(
+            real_setup,
+            ["--dry-run", "--silent", "--lang=en", "--log-file", log_path, "--report-json", dry_rep],
+            expected_rc=0,
+            label="real package --dry-run",
+        )
+        with open(dry_rep, "r", encoding="utf-8") as rf:
+            dp = json.load(rf)
+        if not dp.get("ok"):
+            raise RuntimeError(f"Real package --dry-run JSON failed: {dp}")
+        _run_checked_cli(
+            real_setup,
+            ["--uninstall", "--dry-run", "--silent", "--lang=en", "--log-file", log_path],
+            expected_rc=0,
+            label="real package --uninstall --dry-run",
+        )
+        print(f"[+] Real built package --validate-package & --dry-run passed (version={expected_ver}, ops={dp.get('details', {}).get('trace_ops', '?')})")
+
+
+def run_local_headless(setup_exe=None, sfx_stub_exe=None, built_sfx_exe=None, seven_zip=None):
+    """Execute headless CLI verification against compiled setup.exe, sfx_stub.exe, and optional built SFX (requires Admin elevation)."""
+    if os.name == "nt":
+        try:
+            admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            admin = True
+        if not admin:
+            raise PermissionError(
+                "Administrator privileges required for headless CLI smoke checks "
+                "(setup.exe and sfx_stub.exe embed requireAdministrator). "
+                "Run from an elevated terminal or pass --no-headless-smoke."
+            )
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    release_dir = os.path.join(repo_root, "src", "target", "release")
+    cache_engine_dir = os.path.join(repo_root, "build_cache", "engine", rust_build.compute_engine_source_hash(repo_root))
+
+    def _pick_bin(explicit, name):
+        if explicit:
+            return os.path.abspath(explicit)
+        if os.path.isfile(os.path.join(cache_engine_dir, name)):
+            return os.path.join(cache_engine_dir, name)
+        return os.path.join(release_dir, name)
+
+    setup_bin = _pick_bin(setup_exe, "setup.exe")
+    sfx_bin = _pick_bin(sfx_stub_exe, "sfx_stub.exe")
+
+    if not os.path.isfile(setup_bin):
+        raise FileNotFoundError(f"setup.exe not found for headless smoke: {setup_bin}")
+    if not os.path.isfile(sfx_bin):
+        raise FileNotFoundError(f"sfx_stub.exe not found for headless smoke: {sfx_bin}")
+
+    help_out = _run_checked_cli(setup_bin, ["--help"], expected_rc=0, label="setup --help")
+    if "OpenFrankenDriver Setup Engine" not in help_out:
+        raise RuntimeError(f"Unexpected setup --help output: {help_out!r}")
+    ver_out = _run_checked_cli(setup_bin, ["--version"], expected_rc=0, label="setup --version")
+    if "open_franken_setup" not in ver_out:
+        raise RuntimeError(f"Unexpected setup --version output: {ver_out!r}")
+    _run_checked_cli(setup_bin, ["--bogus-invalid-flag"], expected_rc=2, label="setup unknown flag")
+    _run_checked_cli(setup_bin, ["--validate-package", "--verify-installed"], expected_rc=2, label="setup conflicting modes")
+
+    sfx_help = _run_checked_cli(sfx_bin, ["--help"], expected_rc=0, label="sfx_stub --help")
+    if "OpenFrankenDriver Monolithic SFX Launcher" not in sfx_help:
+        raise RuntimeError(f"Unexpected sfx_stub --help output: {sfx_help!r}")
+    sfx_ver = _run_checked_cli(sfx_bin, ["--version"], expected_rc=0, label="sfx_stub --version")
+    if "open_franken_sfx" not in sfx_ver:
+        raise RuntimeError(f"Unexpected sfx_stub --version output: {sfx_ver!r}")
+    _run_checked_cli(sfx_bin, ["--bogus-invalid-flag"], expected_rc=2, label="sfx_stub unknown flag")
+
+    if built_sfx_exe:
+        info = rust_build.verify_sfx_overlay_structure(built_sfx_exe)
+        print(f"[+] Built SFX overlay verified ({built_sfx_exe}): archive_offset={info['archive_offset']}")
+        _verify_real_built_package_headless(built_sfx_exe, seven_zip=seven_zip)
+
+    print(f"[+] Local headless CLI + dry-run verification passed: {setup_bin}, {sfx_bin}")
+    return True

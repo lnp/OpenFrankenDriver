@@ -19,10 +19,8 @@ fn main() {
         "setupapi",
         "cfgmgr32",
         "msi",
-        "shlwapi",
-        "comctl32",
-        "version",
         "dwmapi",
+        "crypt32",
     ] {
         println!("cargo:rustc-link-lib={lib}");
     }

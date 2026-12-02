@@ -6,9 +6,17 @@ use super::state::*;
 use super::win_ffi::*;
 use crate::i18n::tr;
 
-pub(super) unsafe fn make_font(st: &AppState, px: i32, weight: i32, italic: bool) -> HFONT {
-    let face = to_wide("Segoe UI");
-    CreateFontW(
+unsafe fn get_or_create_font(st: &mut AppState, mono: bool, px: i32, weight: i32, italic: bool) -> HFONT {
+    if st.fonts.dpi != st.dpi {
+        st.fonts.clear();
+        st.fonts.dpi = st.dpi;
+    }
+    let key = (mono, px, weight, italic);
+    if let Some(&(_, cached)) = st.fonts.entries.iter().find(|&&(k, _)| k == key) {
+        return cached;
+    }
+    let face = to_wide(if mono { "Consolas" } else { "Segoe UI" });
+    let hf = CreateFontW(
         -st.s(px),
         0,
         0,
@@ -23,27 +31,19 @@ pub(super) unsafe fn make_font(st: &AppState, px: i32, weight: i32, italic: bool
         CLEARTYPE_QUALITY,
         0,
         face.as_ptr(),
-    )
+    );
+    if !hf.is_null() {
+        st.fonts.entries.push((key, hf));
+    }
+    hf
 }
 
-pub(super) unsafe fn make_mono_font(st: &AppState, px: i32, weight: i32) -> HFONT {
-    let face = to_wide("Consolas");
-    CreateFontW(
-        -st.s(px),
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET,
-        0,
-        0,
-        CLEARTYPE_QUALITY,
-        0,
-        face.as_ptr(),
-    )
+pub(super) unsafe fn make_font(st: &mut AppState, px: i32, weight: i32, italic: bool) -> HFONT {
+    get_or_create_font(st, false, px, weight, italic)
+}
+
+pub(super) unsafe fn make_mono_font(st: &mut AppState, px: i32, weight: i32) -> HFONT {
+    get_or_create_font(st, true, px, weight, false)
 }
 
 pub(super) unsafe fn text_width(hdc: HDC, font: HFONT, text: &str) -> i32 {
@@ -71,10 +71,6 @@ pub(super) unsafe fn draw_square_border(hdc: HDC, r: RECT, border: u32) {
 pub(super) unsafe fn draw_square_box(hdc: HDC, r: RECT, fill: u32, border: u32) {
     fill_rect(hdc, r, fill);
     draw_square_border(hdc, r, border);
-}
-
-pub(super) unsafe fn draw_round_box(hdc: HDC, r: RECT, fill: u32, border: u32, _radius: i32) {
-    draw_square_box(hdc, r, fill, border);
 }
 
 pub(super) unsafe fn draw_text(hdc: HDC, text: &str, r: RECT, font: HFONT, color: u32, flags: u32) {
@@ -114,6 +110,8 @@ pub(super) fn bold_glyph_rows(ch: char) -> Option<&'static [&'static str; 7]> {
         'Д' => Some(&["011110", "010010", "010010", "010010", "010010", "111111", "110011"]),
         'Л' => Some(&["00111", "01111", "11011", "11011", "11011", "11011", "11011"]),
         'И' => Some(&["110011", "110011", "110111", "111111", "111011", "110011", "110011"]),
+        'Б' => Some(&["11111", "11000", "11110", "11011", "11011", "11011", "11110"]),
+        'Ш' => Some(&["1101011", "1101011", "1101011", "1101011", "1101011", "1101011", "1111111"]),
         'A' => Some(&["0110", "1001", "1001", "1111", "1001", "1001", "1001"]),
         'C' => Some(&["0111", "1100", "1000", "1000", "1000", "1100", "0111"]),
         'E' => Some(&["1111", "1100", "1110", "1110", "1100", "1100", "1111"]),
@@ -166,18 +164,19 @@ pub(super) fn stage_word_by_idx(idx: u8) -> &'static str {
         1 => tr("УСТАНОВКА", "INSTALLING"),
         2 => tr("ГОТОВО", "COMPLETE"),
         3 => tr("ПОДГОТОВКА", "PREPARING"),
+        5 => tr("ОШИБКА", "ERROR"),
         _ => tr("УДАЛЕНИЕ", "UNINSTALL"),
     }
 }
 
-pub(super) fn screen_to_word_idx(screen: Screen) -> u8 {
+pub(super) fn screen_to_word_idx(screen: Screen, has_error: bool) -> u8 {
     match screen {
         Screen::Components => 0,
         Screen::Installing => 1,
-        Screen::Done => 2,
+        Screen::Done => if has_error { 5 } else { 2 },
         Screen::UninstallConfirm => 3,
         Screen::Uninstalling => 4,
-        Screen::UninstallDone => 2,
+        Screen::UninstallDone => if has_error { 5 } else { 2 },
     }
 }
 
@@ -185,6 +184,7 @@ pub(super) fn screen_phase_mode(idx: u8) -> u8 {
     match idx {
         0 | 3 => 0, // Comp / Prepare
         1 | 4 => 1, // Installing / Uninstalling
+        5 => 3,     // Error
         _ => 2,     // Done
     }
 }
@@ -294,7 +294,13 @@ pub(super) unsafe fn draw_checkbox_row(
     } else {
         COL_BG
     };
-    let box_border = if checked { box_fill } else { COL_MUTED };
+    let box_border = if checked {
+        box_fill
+    } else if locked {
+        COL_BORDER
+    } else {
+        COL_MUTED
+    };
     draw_square_box(hdc, box_rc, box_fill, box_border);
 
     if checked {
@@ -308,12 +314,19 @@ pub(super) unsafe fn draw_checkbox_row(
     }
 
     let tx = bx + bs + st.s(14);
+    let title_col = if locked && !checked {
+        COL_MUTED
+    } else if amber && checked {
+        COL_AMBER
+    } else {
+        COL_TEXT
+    };
     draw_text(
         hdc,
         title,
         RECT { left: tx, top: rect.top + st.s(6), right: rect.right - st.s(12), bottom: rect.top + st.s(24) },
         f_title,
-        if amber && checked { COL_AMBER } else { COL_TEXT },
+        title_col,
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
     draw_text(

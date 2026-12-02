@@ -1,10 +1,9 @@
-//! Slide deck selection, baked V12+ RLE binary decoder, and JSON fallback.
+//! Slide deck selection and baked V12+ RLE binary decoder.
 
 use std::fs;
 use std::path::Path;
 
 use crate::i18n;
-use crate::json_mini;
 
 const EMBEDDED_V12_PACK: &[u8] = include_bytes!("../../../data/showcase_v12.bin");
 const V12_MAGIC: &[u8; 8] = b"OFD_V12\x02";
@@ -15,49 +14,11 @@ pub struct SlideItem {
     pub title: String,
     pub quote: String,
     pub author: String,
-    pub slide_file: String,
     pub kind: String,
     pub pinned: bool,
     pub cols: usize,
     pub rows: usize,
     pub grid: Vec<u8>,
-}
-
-/// Parse showcase JSON array into SlideItem records (preferring `*_en` strings when UI language is English).
-pub fn parse_slides(json_text: &str) -> Result<Vec<SlideItem>, String> {
-    parse_slides_for_lang(json_text, i18n::is_ru())
-}
-
-fn pick_loc_field<'a>(obj: &'a json_mini::JsonValue, base_key: &str, en_key: &str, is_ru: bool) -> &'a str {
-    if !is_ru {
-        if let Some(en) = obj.get_str(en_key) {
-            if !en.is_empty() {
-                return en;
-            }
-        }
-    }
-    obj.get_str(base_key).unwrap_or("")
-}
-
-pub fn parse_slides_for_lang(json_text: &str, is_ru: bool) -> Result<Vec<SlideItem>, String> {
-    let root = json_mini::parse(json_text)?;
-    let arr = root.as_arr().ok_or("showcase.json root is not an array")?;
-    let mut items = Vec::with_capacity(arr.len());
-    for obj in arr {
-        items.push(SlideItem {
-            id: obj.get_str("id").unwrap_or("").to_string(),
-            title: pick_loc_field(obj, "title", "title_en", is_ru).to_string(),
-            quote: pick_loc_field(obj, "quote", "quote_en", is_ru).to_string(),
-            author: pick_loc_field(obj, "author", "author_en", is_ru).to_string(),
-            slide_file: obj.get_str("slide_file").unwrap_or("").to_string(),
-            kind: obj.get_str("kind").unwrap_or("classic").to_string(),
-            pinned: obj.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false),
-            cols: 0,
-            rows: 0,
-            grid: Vec::new(),
-        });
-    }
-    Ok(items)
 }
 
 fn read_u16_le(data: &[u8], off: &mut usize) -> Result<u16, String> {
@@ -165,7 +126,6 @@ pub fn decode_v12_pack(data: &[u8], is_ru: bool) -> Result<Vec<SlideItem>, Strin
             title,
             quote,
             author,
-            slide_file: String::new(),
             kind,
             pinned: (flags & 1) != 0,
             cols,
@@ -238,12 +198,6 @@ pub fn load_from_package(pkg_root: &Path, seed: u64) -> Vec<SlideItem> {
     if let Ok(items) = decode_v12_pack(EMBEDDED_V12_PACK, is_ru) {
         return select_deck(&items, seed);
     }
-    let json_path = pkg_root.join("Showcase").join("showcase.json");
-    if let Ok(text) = fs::read_to_string(&json_path) {
-        if let Ok(items) = parse_slides(&text) {
-            return select_deck(&items, seed);
-        }
-    }
     Vec::new()
 }
 
@@ -251,35 +205,34 @@ pub fn load_from_package(pkg_root: &Path, seed: u64) -> Vec<SlideItem> {
 mod tests {
     use super::*;
 
-    fn sample_items() -> Vec<SlideItem> {
-        let json = r#"[
-          {"id":"homm3","title":"HoMM3","quote":"q1","author":"","slide_file":"slide_homm3.jpg","kind":"classic"},
-          {"id":"fallout2","title":"Fallout 2","quote":"q2","author":"","slide_file":"slide_fallout2.jpg","kind":"classic"},
-          {"id":"planescape","title":"Planescape","quote":"q3","author":"","slide_file":"slide_planescape.jpg","kind":"classic"},
-          {"id":"poe2","title":"Path of Exile 2","quote":"q4","author":"Hooded","slide_file":"slide_poe2.jpg","kind":"poe","pinned":true}
-        ]"#;
-        parse_slides(json).unwrap()
+    fn make_item(id: &str, kind: &str, pinned: bool) -> SlideItem {
+        SlideItem {
+            id: id.to_string(),
+            title: id.to_string(),
+            quote: String::new(),
+            author: String::new(),
+            kind: kind.to_string(),
+            pinned,
+            cols: 0,
+            rows: 0,
+            grid: Vec::new(),
+        }
     }
 
     #[test]
     fn deck_starts_with_classic_and_includes_all_items() {
-        let items = sample_items();
+        let items = vec![
+            make_item("homm3", "classic", false),
+            make_item("fallout2", "classic", false),
+            make_item("planescape", "classic", false),
+            make_item("poe2", "poe", true),
+        ];
         for seed in 1..=20 {
             let deck = select_deck(&items, seed);
             assert_eq!(deck.len(), items.len());
             assert_eq!(deck[0].kind, "classic");
             assert!(deck[1..].iter().any(|s| s.id == "poe2"));
         }
-    }
-
-    #[test]
-    fn localized_slides_use_english_fields_when_not_ru() {
-        let json = r#"[{"id":"homm3","title":"Герои","quote":"Цитата","quote_en":"Astrologers proclaim","kind":"classic"}]"#;
-        let ru = parse_slides_for_lang(json, true).unwrap();
-        let en = parse_slides_for_lang(json, false).unwrap();
-        assert_eq!(ru[0].quote, "Цитата");
-        assert_eq!(en[0].quote, "Astrologers proclaim");
-        assert_eq!(en[0].title, "Герои");
     }
 
     #[test]

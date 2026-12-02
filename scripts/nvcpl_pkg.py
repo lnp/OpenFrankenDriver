@@ -9,15 +9,17 @@ import struct
 import zipfile
 
 _KNOWN_WIN_SYSTEM_DLLS = {
-    "advapi32.dll", "bcrypt.dll", "cfgmgr32.dll", "combase.dll", "comctl32.dll", "comdlg32.dll",
-    "crypt32.dll", "d3d9.dll", "d3d11.dll", "dbghelp.dll", "dwmapi.dll", "dxcore.dll", "dxgi.dll",
-    "gdi32.dll", "gdiplus.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll",
-    "msimg32.dll", "msvcp140.dll", "msvcrt.dll", "ncrypt.dll", "netapi32.dll", "ntdll.dll", "ole32.dll",
-    "oleacc.dll", "oleaut32.dll", "oledlg.dll", "opengl32.dll", "powrprof.dll", "propsys.dll",
-    "psapi.dll", "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll",
+    "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "cfgmgr32.dll", "combase.dll", "comctl32.dll",
+    "comdlg32.dll", "concrt140.dll", "crypt32.dll", "cryptbase.dll", "d2d1.dll", "d3d9.dll", "d3d11.dll",
+    "d3d12.dll", "dbgeng.dll", "dbghelp.dll", "dcomp.dll", "dwmapi.dll", "dwrite.dll", "dxcore.dll", "dxgi.dll",
+    "dxva2.dll", "gdi32.dll", "gdiplus.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll", "kernelbase.dll",
+    "msimg32.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll", "msvcrt.dll", "ncrypt.dll", "netapi32.dll", "ntdll.dll",
+    "ole32.dll", "oleacc.dll", "oleaut32.dll", "oledlg.dll", "opengl32.dll", "powrprof.dll", "propsys.dll",
+    "psapi.dll", "rpcrt4.dll", "sechost.dll", "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll",
     "shlwapi.dll", "ucrtbase.dll", "uiautomationcore.dll", "user32.dll",
-    "userenv.dll", "uxtheme.dll", "vcruntime140.dll", "vcruntime140_1.dll",
-    "version.dll", "winhttp.dll", "winmm.dll", "winspool.drv", "wintrust.dll", "ws2_32.dll", "wtsapi32.dll",
+    "userenv.dll", "uxtheme.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll",
+    "version.dll", "winbrand.dll", "windowscodecs.dll", "winhttp.dll", "winmm.dll", "winspool.drv",
+    "wintrust.dll", "ws2_32.dll", "wtsapi32.dll", "xmllite.dll",
     # System32 / DriverStore NVIDIA user-mode libraries
     "nvcpl.dll", "nvapi64.dll", "nvapi.dll",
 }
@@ -112,22 +114,50 @@ def read_pe_imports(data):
             if gr_attrs == 0 and name_val == 0:
                 break
             if name_val != 0:
-                rva = name_val if (gr_attrs & 1) else max(0, name_val - (image_base & 0xFFFFFFFF))
+                rva = name_val if (gr_attrs & 1) else max(0, name_val - image_base)
                 _add_dll_name(rva)
             d_off += 32
 
     return dlls
 
 
+def _pe_machine(raw):
+    if len(raw) >= 0x40 and raw[:2] == b"MZ":
+        pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
+        if pe_off + 6 <= len(raw) and raw[pe_off : pe_off + 4] == b"PE\x00\x00":
+            return struct.unpack_from("<H", raw, pe_off + 4)[0]
+    return None
+
+
+def _is_host_system32_dll(dll_name):
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    return os.path.isfile(os.path.join(sys_root, "System32", dll_name))
+
+
 def verify_nvcpl_pe_imports(file_bytes_by_name):
-    """Verify extracted NVCPL EXEs/DLLs have no unbundled non-system DLL imports."""
+    """Verify NVCPL EXEs and code DLLs (IAT-imported / required) are x64 with no unbundled non-system DLL imports."""
     present = {k.lower() for k in file_bytes_by_name}
+    imports_by_file = {}
+    code_dlls = {"nvcpluir.dll"}
+    for fname, raw in sorted(file_bytes_by_name.items()):
+        low = fname.lower()
+        if not low.endswith((".exe", ".dll")):
+            continue
+        imps = read_pe_imports(raw)
+        imports_by_file[fname] = imps
+        code_dlls.update(imps)
+
     missing = []
     for fname, raw in sorted(file_bytes_by_name.items()):
-        if not fname.lower().endswith((".exe", ".dll")):
+        low = fname.lower()
+        if not low.endswith((".exe", ".dll")):
             continue
-        for dll in read_pe_imports(raw):
-            if dll in present or dll in _KNOWN_WIN_SYSTEM_DLLS:
+        must_be_x64 = low.endswith(".exe") or low in code_dlls
+        if must_be_x64:
+            if (mach := _pe_machine(raw)) is not None and mach != 0x8664:
+                missing.append((fname, f"non-x64 Machine=0x{mach:04X}"))
+        for dll in imports_by_file.get(fname, []):
+            if dll in present or dll in _KNOWN_WIN_SYSTEM_DLLS or _is_host_system32_dll(dll):
                 continue
             if dll.startswith(("api-ms-win-", "ext-ms-win-")):
                 continue
@@ -136,38 +166,61 @@ def verify_nvcpl_pe_imports(file_bytes_by_name):
 
 
 def _arch_rank(name):
-    low = name.lower()
-    if re.search(r"(?:^|[._-])(x64|amd64|x86_64)(?:[._-]|$)", low):
+    low = name.replace("\\", "/").lower()
+    if re.search(r"(?:^|[./_-])(x64|amd64|x86_64)(?:[./_-]|$)", low):
         return 0
-    if re.search(r"(?:^|[._-])(x86|arm64|arm)(?:[._-]|$)", low):
+    if re.search(r"(?:^|[./_-])(x86|arm64|arm)(?:[./_-]|$)", low):
         return 2
     return 1
 
 
-def _collect_zip_members(zf):
+def _zip_member_prio(norm):
+    low = norm.lower()
+    if "/" not in norm:
+        return 0
+    if "/en-us/" in f"/{low}":
+        return 1
+    return 2
+
+
+def _collect_zip_members(zf, wanted_basenames=None):
     files_map = {}
-    members = [m for m in zf.infolist() if not m.is_dir()]
+    seen_meta = {}
+    wanted_set = {w.lower() for w in wanted_basenames} if wanted_basenames is not None else None
+    members = []
+    for m in zf.infolist():
+        if m.is_dir():
+            continue
+        norm = m.filename.replace("\\", "/")
+        key = norm.rsplit("/", 1)[-1].lower()
+        if wanted_set is not None and key not in wanted_set:
+            continue
+        members.append(m)
     # Locale priority: package root > en-US > other nested folders
     def _sort_key(m):
         norm = m.filename.replace("\\", "/")
-        low = norm.lower()
-        if "/" not in norm:
-            prio = 0
-        elif "/en-us/" in f"/{low}":
-            prio = 1
-        else:
-            prio = 2
-        return (prio, norm.count("/"), low)
+        return (_zip_member_prio(norm), norm.count("/"), norm.lower())
 
     members.sort(key=_sort_key)
     for m in members:
-        key = m.filename.replace("\\", "/").rsplit("/", 1)[-1].lower()
-        files_map.setdefault(key, zf.read(m))
+        norm = m.filename.replace("\\", "/")
+        key = norm.rsplit("/", 1)[-1].lower()
+        prio = _zip_member_prio(norm)
+        raw = zf.read(m)
+        if key in files_map:
+            prev_prio, prev_norm = seen_meta[key]
+            if prev_prio == prio and files_map[key] != raw:
+                raise RuntimeError(
+                    f"NVCPL archive basename collision at priority {prio} for '{key}': '{prev_norm}' vs '{norm}'"
+                )
+            continue
+        files_map[key] = raw
+        seen_meta[key] = (prio, norm)
     return files_map
 
 
-def iter_inner_nvcpl_archives(pkg_path):
-    """Yield (label, file_bytes_dict_lower) for flat .appx/.msix or nested .msixbundle/.appxbundle."""
+def _iter_inner_zip_files(pkg_path):
+    """Yield `(label, zipfile.ZipFile)` for flat `.appx`/`.msix` or nested `.msixbundle`/`.appxbundle`."""
     low = pkg_path.lower()
     with zipfile.ZipFile(pkg_path, "r") as zf:
         if low.endswith((".appxbundle", ".msixbundle")):
@@ -179,9 +232,41 @@ def iter_inner_nvcpl_archives(pkg_path):
             for inner in inners:
                 inner_bytes = zf.read(inner)
                 with zipfile.ZipFile(io.BytesIO(inner_bytes), "r") as izf:
-                    yield f"{pkg_path}::{inner.filename}", _collect_zip_members(izf)
+                    yield f"{pkg_path}::{inner.filename}", izf
         else:
-            yield pkg_path, _collect_zip_members(zf)
+            yield pkg_path, zf
+
+
+def _resolve_transitive_pe_members(izf, seed_map):
+    """Pull any transitive DLL imports present inside `izf` alongside seeded NVCPL binaries."""
+    resolved = dict(seed_map)
+    scanned = set()
+    while True:
+        needed = set()
+        for key, raw in list(resolved.items()):
+            if key in scanned or not key.endswith((".exe", ".dll")):
+                continue
+            scanned.add(key)
+            for dll in read_pe_imports(raw):
+                if (
+                    dll not in resolved
+                    and dll not in _KNOWN_WIN_SYSTEM_DLLS
+                    and not dll.startswith(("api-ms-win-", "ext-ms-win-"))
+                ):
+                    needed.add(dll)
+        if not needed:
+            break
+        extra = _collect_zip_members(izf, wanted_basenames=needed)
+        if not extra:
+            break
+        resolved.update(extra)
+    return resolved
+
+
+def iter_inner_nvcpl_archives(pkg_path, wanted_basenames=None):
+    """Yield (label, file_bytes_dict_lower) for flat .appx/.msix or nested .msixbundle/.appxbundle."""
+    for label, izf in _iter_inner_zip_files(pkg_path):
+        yield label, _collect_zip_members(izf, wanted_basenames=wanted_basenames)
 
 
 def select_nvcpl_appx(unpack_dir, profile):
@@ -200,7 +285,8 @@ def select_nvcpl_appx(unpack_dir, profile):
         appx_list.extend(sorted(glob.glob(os.path.join(unpack_dir, g.replace("/", os.sep)))))
     if not appx_list:
         return None, set()
-    req = [f.lower() for f in nvcpl_cfg.get("files", ["nvcplui.exe", "nvcpluir.dll"])]
+    req_core = [f.lower() for f in nvcpl_cfg.get("required_files", ["nvcplui.exe", "nvcpluir.dll"])]
+    wanted = [f.lower() for f in nvcpl_cfg.get("files", req_core)]
     appx_sorted = sorted(
         appx_list,
         key=lambda p: (
@@ -213,9 +299,9 @@ def select_nvcpl_appx(unpack_dir, profile):
     best_names = set()
     for cand in appx_sorted:
         try:
-            for _label, files_map in iter_inner_nvcpl_archives(cand):
+            for _label, files_map in iter_inner_nvcpl_archives(cand, wanted_basenames=wanted):
                 names = set(files_map.keys())
-                if all(r in names for r in req):
+                if all(r in names for r in req_core):
                     return cand, names
                 if len(names) > len(best_names):
                     best = cand
@@ -229,36 +315,66 @@ def extract_nvcpl_files(unpack_dir, dst_dir, profile):
     """Extract Win32 Display.NVCPL binaries from .appx/.msix or bundle and verify PE imports."""
     nvcpl_cfg = profile.get("nvcpl", {})
     cpl_files = list(nvcpl_cfg.get("files", ["nvcplui.exe", "nvcpluir.dll", "nvImage.dll", "NvGpuUtilization.exe", "EULA.txt"]))
+    req_core = [f.lower() for f in nvcpl_cfg.get("required_files", ["nvcplui.exe", "nvcpluir.dll"])]
     appx_path, _ = select_nvcpl_appx(unpack_dir, profile)
     if not appx_path:
         raise RuntimeError("No Control Panel .appx/.msix/.bundle found under Display.Driver/NVCPL/!")
 
-    req_low = [f.lower() for f in cpl_files]
+    def _is_x64_core(fmap):
+        for req_name in req_core:
+            raw = fmap.get(req_name)
+            if raw is not None:
+                mach = _pe_machine(raw)
+                if mach is not None and mach != 0x8664:
+                    return False
+        return True
+
+    wanted_low = [f.lower() for f in cpl_files]
     chosen_map = None
     fallback_map = {}
-    for _, files_map in iter_inner_nvcpl_archives(appx_path):
-        if all(r in files_map for r in req_low):
-            chosen_map = files_map
+    for _, izf in _iter_inner_zip_files(appx_path):
+        files_map = _collect_zip_members(izf, wanted_basenames=wanted_low)
+        if not _is_x64_core(files_map):
+            continue
+        if all(r in files_map for r in wanted_low):
+            chosen_map = _resolve_transitive_pe_members(izf, files_map)
             break
-        if len(files_map) > len(fallback_map):
-            fallback_map = files_map
+        if chosen_map is None and all(r in files_map for r in req_core):
+            chosen_map = _resolve_transitive_pe_members(izf, files_map)
+        elif len(files_map) > len(fallback_map):
+            fallback_map = _resolve_transitive_pe_members(izf, files_map)
     files_map = chosen_map if chosen_map is not None else fallback_map
 
     if os.path.isdir(dst_dir):
         shutil.rmtree(dst_dir)
     os.makedirs(dst_dir, exist_ok=True)
     extracted_bytes = {}
+    extracted_names = []
+    req_set = set(req_core)
+    cpl_low_set = set(wanted_low)
     for name in cpl_files:
         raw = files_map.get(name.lower())
         if raw is None:
-            shutil.rmtree(dst_dir, ignore_errors=True)
-            raise RuntimeError(f"Missing {name} inside {appx_path}")
+            if name.lower() in req_set:
+                shutil.rmtree(dst_dir, ignore_errors=True)
+                raise RuntimeError(f"Missing required {name} inside {appx_path}")
+            print(f"[i] Optional NVCPL file absent in archive (skipped): {name}")
+            continue
         with open(os.path.join(dst_dir, name), "wb") as dst_f:
             dst_f.write(raw)
         extracted_bytes[name] = raw
+        extracted_names.append(name)
+
+    for extra_low in sorted(k for k in files_map if k not in cpl_low_set):
+        raw = files_map[extra_low]
+        with open(os.path.join(dst_dir, extra_low), "wb") as dst_f:
+            dst_f.write(raw)
+        extracted_bytes[extra_low] = raw
+        extracted_names.append(extra_low)
+        print(f"[+] Auto-bundled transitive NVCPL DLL dependency: {extra_low}")
 
     missing_imp = verify_nvcpl_pe_imports(extracted_bytes)
     if missing_imp:
         shutil.rmtree(dst_dir, ignore_errors=True)
         raise RuntimeError(f"Unbundled NVCPL PE DLL import(s) detected: {missing_imp}")
-    return cpl_files
+    return extracted_names

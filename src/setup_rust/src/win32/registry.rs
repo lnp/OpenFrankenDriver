@@ -234,7 +234,9 @@ pub fn reg_delete_tree(path: &str, view: RegView) {
     };
     let w_sub = to_wide(sub);
     let mut h: HKEY = std::ptr::null_mut();
-    if unsafe { RegOpenKeyExW(root, w_sub.as_ptr(), 0, KEY_ALL_ACCESS | view.sam(), &mut h) } == ERROR_SUCCESS {
+    // Avoid KEY_ALL_ACCESS (which demands WRITE_DAC/WRITE_OWNER and fails with ACCESS_DENIED on SYSTEM-owned NVIDIA keys).
+    let access = DELETE | KEY_READ | KEY_WRITE | view.sam();
+    if unsafe { RegOpenKeyExW(root, w_sub.as_ptr(), 0, access, &mut h) } == ERROR_SUCCESS {
         unsafe {
             RegDeleteTreeW(h, std::ptr::null());
             RegCloseKey(h);

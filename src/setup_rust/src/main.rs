@@ -3,7 +3,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod gpu;
-mod i18n;
+pub(crate) use ofd_core::i18n;
 mod installer;
 mod json_mini;
 mod physx_manifest;
@@ -33,62 +33,7 @@ fn resolve_package_root(override_dir: Option<&Path>) -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn write_json_report(
-    report_path: Option<&Path>,
-    mode: &str,
-    ok: bool,
-    exit_code: i32,
-    driver_version: &str,
-    details: &[(&str, String)],
-    errors: &[String],
-) {
-    let Some(path) = report_path else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
-    }
-    let det_json: String = details
-        .iter()
-        .map(|(k, v)| format!("    \"{}\": \"{}\"", json_escape(k), json_escape(v)))
-        .collect::<Vec<_>>()
-        .join(",\n");
-    let err_json: String = errors
-        .iter()
-        .map(|e| format!("    \"{}\"", json_escape(e)))
-        .collect::<Vec<_>>()
-        .join(",\n");
-    let body = format!(
-        "{{\n  \"mode\": \"{}\",\n  \"ok\": {},\n  \"exit_code\": {},\n  \"driver_version\": \"{}\",\n  \"details\": {{\n{}\n  }},\n  \"errors\": [\n{}\n  ]\n}}\n",
-        json_escape(mode),
-        if ok { "true" } else { "false" },
-        exit_code,
-        json_escape(driver_version),
-        det_json,
-        err_json,
-    );
-    if let Err(e) = fs::write(path, body) {
-        win32::log_line(&format!("WARNING: Failed to write --report-json {}: {e}", path.display()));
-    }
-}
+use ofd_core::cli::write_json_report;
 
 fn run_validate_package_mode(pkg_root: &Path, report_path: Option<&Path>) -> i32 {
     let mut errors: Vec<String> = Vec::new();
@@ -113,8 +58,15 @@ fn run_validate_package_mode(pkg_root: &Path, report_path: Option<&Path>) -> i32
                 match fs::read(&inf) {
                     Ok(bytes) => {
                         let txt = gpu::decode_inf_text(&bytes);
-                        if !txt.contains("RM1457588") {
-                            errors.push(format!("INF missing RM1457588 Error 43 bypass: {}", inf.display()));
+                        let has_rm1 = txt.lines().any(|line| {
+                            let clean = ofd_core::text::strip_inf_comment(line);
+                            let cols: Vec<&str> = clean.split(',').map(|s| s.trim()).collect();
+                            cols.len() >= 5
+                                && cols[2].eq_ignore_ascii_case("RM1457588")
+                                && matches!(cols[4].to_ascii_lowercase().as_str(), "1" | "0x1" | "0x00000001")
+                        });
+                        if !has_rm1 {
+                            errors.push(format!("INF missing active RM1457588=1 Error 43 bypass: {}", inf.display()));
                         }
                     }
                     Err(e) => errors.push(format!("Cannot read INF {}: {e}", inf.display())),
@@ -132,7 +84,7 @@ fn run_validate_package_mode(pkg_root: &Path, report_path: Option<&Path>) -> i32
                     errors.push(format!("Missing required Win32 NVCPL file: {}", fp.display()));
                 }
             }
-            if meta.nvcpl_required_files.is_empty() {
+            if meta.nvcpl_required_files.is_empty() && pkg_root.join("Display.NVCPL").is_dir() {
                 let nvcpl_exe = pkg_root.join("Display.NVCPL").join("nvcplui.exe");
                 if !nvcpl_exe.is_file() {
                     errors.push(format!("Missing Win32 NVCPL: {}", nvcpl_exe.display()));
@@ -179,7 +131,7 @@ fn run_validate_package_mode(pkg_root: &Path, report_path: Option<&Path>) -> i32
     code
 }
 
-fn run_verify_installed_mode(pkg_root: &Path, report_path: Option<&Path>) -> i32 {
+fn run_verify_installed_mode(pkg_root: &Path, check_nvcpl: bool, report_path: Option<&Path>) -> i32 {
     let mut errors: Vec<String> = Vec::new();
     let mut details: Vec<(&str, String)> = Vec::new();
 
@@ -190,22 +142,26 @@ fn run_verify_installed_mode(pkg_root: &Path, report_path: Option<&Path>) -> i32
     details.push(("expected_version", expected_ver.clone()));
     details.push(("active_driver_version", active_ver.clone()));
 
-    if active_ver.is_empty() {
+    let devs = win32::check_nvidia_gpu_devnode_status();
+    let pending = devs.iter().any(|(_, _, p)| *p == 14);
+    if active_ver.is_empty() && !pending {
         errors.push("No active NVIDIA display driver found".to_string());
-    } else if !expected_ver.is_empty() && active_ver != expected_ver {
-        errors.push(format!("DriverVersion mismatch: active={active_ver}, expected={expected_ver}"));
+    } else if !expected_ver.is_empty() && !gpu::nvidia_versions_match(&active_ver, &expected_ver) {
+        if pending {
+            details.push(("version_pending_reboot", "true".to_string()));
+        } else {
+            errors.push(format!("DriverVersion mismatch: active={active_ver}, expected={expected_ver}"));
+        }
     }
 
-    let devs = win32::check_nvidia_gpu_devnode_status();
     if devs.is_empty() {
         errors.push("No NVIDIA PCI Display GPU devnode present".to_string());
     } else {
         let bad: Vec<String> = devs
             .iter()
-            .filter(|(_, _, p)| *p != 0 && *p != 14)
+            .filter(|(_, _, p)| *p != 0 && *p != 14 && *p != 22)
             .map(|(id, _, p)| format!("{id} Code {p}"))
             .collect();
-        let pending = devs.iter().any(|(_, _, p)| *p == 14);
         details.push(("gpu_devnodes", devs.len().to_string()));
         details.push(("pending_reboot_code14", pending.to_string()));
         if !bad.is_empty() {
@@ -222,17 +178,27 @@ fn run_verify_installed_mode(pkg_root: &Path, report_path: Option<&Path>) -> i32
     let svc_ok = win32::is_service_running("NVDisplay.ContainerLocalSystem");
     details.push(("nvdisplay_container_running", svc_ok.to_string()));
 
-    let nvcpl_exe = win32::program_files_64()
-        .join("NVIDIA Corporation")
-        .join("Control Panel Client")
-        .join("nvcplui.exe");
-    let nvcpl_ok = nvcpl_exe.is_file()
-        && fs::read(&nvcpl_exe)
-            .map(|b| b.len() >= 2 && &b[..2] == b"MZ")
-            .unwrap_or(false);
-    details.push(("nvcpl_exe_valid", nvcpl_ok.to_string()));
-    if !nvcpl_ok {
-        errors.push(format!("Win32 NVCPL executable missing or invalid: {}", nvcpl_exe.display()));
+    let installed_nvcpl_flag = win32::reg_read_dword(crate::sys_ops::ARP_KEY_PATH, "InstallNvcpl", RegView::Native64);
+    let effective_check_nvcpl = check_nvcpl && installed_nvcpl_flag != Some(0);
+    if !svc_ok && !pending && effective_check_nvcpl && devs.iter().any(|(_, _, p)| *p == 0) {
+        errors.push("NVDisplay.ContainerLocalSystem service is not running".to_string());
+    }
+
+    if effective_check_nvcpl {
+        let nvcpl_exe = win32::program_files_64()
+            .join("NVIDIA Corporation")
+            .join("Control Panel Client")
+            .join("nvcplui.exe");
+        let nvcpl_ok = nvcpl_exe.is_file()
+            && fs::read(&nvcpl_exe)
+                .map(|b| b.len() >= 2 && &b[..2] == b"MZ")
+                .unwrap_or(false);
+        details.push(("nvcpl_exe_valid", nvcpl_ok.to_string()));
+        if !nvcpl_ok {
+            errors.push(format!("Win32 NVCPL executable missing or invalid: {}", nvcpl_exe.display()));
+        }
+    } else {
+        details.push(("nvcpl_exe_valid", "skipped".to_string()));
     }
 
     let physx_dir = win32::program_files_x86().join("NVIDIA Corporation").join("PhysX");
@@ -268,13 +234,13 @@ Usage: setup.exe [OPTIONS]\r\n\
   --clean                  Perform clean install (purge legacy caches & OEM INFs)\r\n\
   --nvpi                   Install bundled NVIDIA Profile Inspector (default)\r\n\
   --no-nvpi                Skip NVIDIA Profile Inspector installation\r\n\
-  --no-wu-block            Allow Windows Update driver overwrites\r\n\
+  --allow-wu-drivers       Allow Windows Update driver overwrites (alias: --no-wu-block)\r\n\
   --no-physx               Skip PhysX installation\r\n\
   --no-hdaudio             Skip HD Audio driver installation\r\n\
   --no-nvcpl               Skip classic Win32 Control Panel installation\r\n\
   --no-vcpp                Skip VC++ Redistributable installation\r\n\
   --dry-run                Simulate full pipeline in VirtualOps without OS changes\r\n\
-  --validate-package       Validate driver package structure without admin rights\r\n\
+  --validate-package       Validate driver package structure and metadata\r\n\
   --verify-installed       Verify live installed driver, devnode, NGXCore, NVCPL & ARP\r\n\
   --package-dir <path>     Override package directory (instead of setup.exe parent)\r\n\
   --log-file <path>        Override setup.log output file path\r\n\
@@ -290,8 +256,8 @@ fn main() {
     }));
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    i18n::init_from_args(&args);
     let cli = ofd_core::cli::parse_cli_args(&args, false);
+    i18n::init_from_lang(cli.lang_is_ru);
 
     if let Some(ref custom_log) = cli.log_file {
         ofd_core::logging::set_custom_log_path(custom_log);
@@ -326,12 +292,10 @@ fn main() {
         std::process::exit(2);
     }
 
-    let conflict = (cli.validate_package && (cli.verify_installed || cli.uninstall || cli.dry_run))
-        || (cli.verify_installed && (cli.uninstall || cli.dry_run));
-    if conflict {
+    if ofd_core::cli::cli_has_conflict(&cli) {
         let msg = tr(
-            "Конфликт режимов: --validate-package, --verify-installed и установка/удаление взаимоисключающие.",
-            "Conflicting modes: --validate-package, --verify-installed, and install/uninstall are mutually exclusive.",
+            "Конфликт флагов командной строки: несовместимые режимы или взаимоисключающие параметры.",
+            "Conflicting CLI flags: incompatible modes or mutually exclusive options.",
         );
         win32::log_line(&format!("CLI ERROR: {msg}"));
         write_json_report(cli.report_json.as_deref(), "cli-error", false, 2, "", &[], &[msg.to_string()]);
@@ -344,7 +308,7 @@ fn main() {
         std::process::exit(code);
     }
     if cli.verify_installed {
-        let code = run_verify_installed_mode(&pkg_root, cli.report_json.as_deref());
+        let code = run_verify_installed_mode(&pkg_root, !cli.no_nvcpl, cli.report_json.as_deref());
         std::process::exit(code);
     }
 
@@ -374,15 +338,16 @@ fn main() {
     let no_physx = cli.no_physx;
     let no_hdaudio = cli.no_hdaudio;
     let no_nvcpl = cli.no_nvcpl;
-    let is_vcpp = cli.no_vcpp;
     let is_dry_run = cli.dry_run;
-    let no_vcpp = is_vcpp;
+    let no_vcpp = cli.no_vcpp;
     let meta = if is_uninstall {
         gpu::load_package_meta(&pkg_root)
     } else {
         match gpu::try_load_package_meta(&pkg_root) {
             Ok(m) => m,
-            Err(e) if is_dry_run && !pkg_root.join("Showcase").join("package_meta.json").exists() => {
+            Err(e) if is_dry_run
+                && !pkg_root.join("Showcase").join("package_meta.json").exists()
+                && !pkg_root.join("package_meta.json").exists() => {
                 win32::log_line(&format!("WARNING: {e}; using compiled defaults for --dry-run."));
                 gpu::PackageMeta::default()
             }
@@ -398,6 +363,9 @@ fn main() {
                 write_json_report(cli.report_json.as_deref(), "meta-error", false, 1, "", &[], &[msg.clone()]);
                 if !is_silent {
                     win32::show_error_box("openfrankendriver", &msg);
+                }
+                if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
+                    installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
                 }
                 std::process::exit(1);
             }
@@ -416,6 +384,7 @@ fn main() {
         format!("PrevDriver: {:?} | PrevOFD: {:?} | VC++(x64={}, x86={})", sys.current_driver_version, sys.openfranken_installed_version, sys.vc_x64_ok, sys.vc_x86_ok),
     ]);
 
+    let avail = ui::ComponentAvailability::detect(&pkg_root);
     let mut opts = InstallOptions::default();
     opts.clean_install = is_clean;
     if no_nvpi { opts.install_nvpi = false; } else if is_nvpi { opts.install_nvpi = true; }
@@ -424,6 +393,11 @@ fn main() {
     if no_hdaudio { opts.install_hdaudio = false; }
     if no_nvcpl { opts.install_nvcpl = false; }
     if no_vcpp { opts.install_vcpp = false; }
+    opts.install_nvcpl &= avail.nvcpl;
+    opts.install_hdaudio &= avail.hdaudio;
+    opts.install_physx &= avail.physx;
+    opts.install_nvpi &= avail.nvpi;
+    opts.install_vcpp &= avail.vcpp;
 
     if is_dry_run {
         let dry = sys_ops::VirtualOps::for_dry_run(&pkg_root, &meta);
@@ -450,13 +424,19 @@ fn main() {
         for line in dry.trace.borrow().iter() {
             win32::log_line(&format!("[DRY-RUN-OP] {line}"));
         }
+        let ops_cnt = dry.trace.borrow().len();
+        ofd_core::cli::write_console(&format!(
+            "DRY-RUN {}: code={code}, ops={ops_cnt}, log={}",
+            if is_uninstall { "UNINSTALL" } else { "INSTALL" },
+            win32::log_file_path().display()
+        ));
         write_json_report(
             cli.report_json.as_deref(),
             if is_uninstall { "dry-run-uninstall" } else { "dry-run-install" },
             code == 0,
             code,
             &meta.driver_version,
-            &[("trace_ops", dry.trace.borrow().len().to_string())],
+            &[("trace_ops", ops_cnt.to_string())],
             &dry_errs,
         );
         if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
@@ -467,29 +447,46 @@ fn main() {
 
     if is_silent {
         let mut s_errs = Vec::new();
+        let mut s_details: Vec<(&str, String)> = Vec::new();
         let code = if is_uninstall {
-            match uninstaller::run_uninstall(|_, msg| win32::log_line(msg)) {
+            let (code, _reboot_req) = match uninstaller::run_uninstall(|_, msg| win32::log_line(msg)) {
                 Ok(reboot_req) => {
-                    uninstaller::schedule_self_cleanup_if_installed(reboot_req);
-                    if reboot_req { 3010 } else { 0 }
+                    s_details.push(("reboot_required", reboot_req.to_string()));
+                    s_details.push(("log_path", win32::log_file_path().display().to_string()));
+                    // Never schedule MoveFileExW on reboot in --silent mode: caller controls when reboot occurs,
+                    // and a queued deletion could wipe a freshly installed binary before reboot.
+                    uninstaller::schedule_self_cleanup_if_installed(false);
+                    (if reboot_req { 3010 } else { 0 }, reboot_req)
                 }
                 Err(e) => {
                     win32::log_line(&format!("SILENT UNINSTALL ERROR: {e}"));
-                    s_errs.push(e);
-                    1
-                }
-            }
-        } else {
-            let (code, reboot_req) = match installer::run_install(&pkg_root, &meta, &sys, &opts, |_, msg| win32::log_line(msg), |_| {}) {
-                Ok(rep) => (if rep.reboot_required { 3010 } else { 0 }, rep.reboot_required),
-                Err(e) => {
-                    win32::log_line(&format!("SILENT INSTALL ERROR: {e}"));
+                    s_details.push(("log_path", win32::log_file_path().display().to_string()));
                     s_errs.push(e);
                     (1, false)
                 }
             };
             if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
-                installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, reboot_req);
+                installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
+            }
+            code
+        } else {
+            let (code, _reboot_req) = match installer::run_install(&pkg_root, &meta, &sys, &opts, |_, msg| win32::log_line(msg), |_| {}) {
+                Ok(rep) => {
+                    s_details.push(("reboot_required", rep.reboot_required.to_string()));
+                    s_details.push(("installed_components", rep.installed_components.join("; ")));
+                    s_details.push(("warnings", rep.warnings.join("; ")));
+                    s_details.push(("log_path", rep.log_path.display().to_string()));
+                    (if rep.reboot_required { 3010 } else { 0 }, rep.reboot_required)
+                }
+                Err(e) => {
+                    win32::log_line(&format!("SILENT INSTALL ERROR: {e}"));
+                    s_details.push(("log_path", win32::log_file_path().display().to_string()));
+                    s_errs.push(e);
+                    (1, false)
+                }
+            };
+            if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
+                installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
             }
             code
         };
@@ -499,7 +496,7 @@ fn main() {
             code == 0 || code == 3010,
             code,
             &meta.driver_version,
-            &[],
+            &s_details,
             &s_errs,
         );
         std::process::exit(code);
@@ -507,6 +504,6 @@ fn main() {
 
     let seed = win32::tick_count() ^ (std::process::id() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
     let slides = slides::load_from_package(&pkg_root, seed);
-    let code = ui::run_gui(pkg_root, meta, sys, slides, is_uninstall, opts);
+    let code = ui::run_gui(pkg_root, meta, sys, avail, slides, is_uninstall, opts);
     std::process::exit(code);
 }

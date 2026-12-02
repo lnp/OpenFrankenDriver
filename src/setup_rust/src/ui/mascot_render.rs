@@ -17,7 +17,7 @@ pub(super) unsafe fn draw_poly(gfx: *mut c_void, pen: *mut c_void, pts: &[(f32, 
     let _ = GdipDrawPolygon(gfx, pen, p.as_ptr(), p.len() as i32);
 }
 
-pub(super) unsafe fn draw_pc_corner(hdc: HDC, st: &AppState, sb_w: i32, ch: i32, t: f64) {
+pub(super) unsafe fn draw_pc_corner(hdc: HDC, st: &mut AppState, sb_w: i32, ch: i32, t: f64) {
     let dg = DeskGeometry::for_sidebar(sb_w, ch, st.dpi, st.s(22), st.s(10));
     let s = (st.dpi as f32) / 96.0;
     let right_edge = dg.right_edge as f32;
@@ -404,7 +404,6 @@ pub(super) unsafe fn draw_pc_corner(hdc: HDC, st: &AppState, sb_w: i32, ch: i32,
             rgb(168, 255, 96),
         );
     }
-    DeleteObject(f_crt as HGDIOBJ);
 }
 
 pub(super) unsafe fn draw_plush_tail_gdip(
@@ -503,7 +502,7 @@ pub(super) unsafe fn draw_fluffy_head_gdip(
     let _ = GdipFillEllipse(gfx, b_ear, nx - 1.0 * sc, ny - 0.8 * sc, 2.0 * sc, 1.6 * sc);
 }
 
-pub(super) unsafe fn draw_calico_cat_gdip(hdc: HDC, st: &AppState, ch: i32, t: f64) {
+pub(super) unsafe fn draw_calico_cat_gdip(hdc: HDC, st: &mut AppState, ch: i32, t: f64) {
     let mut gfx: *mut c_void = std::ptr::null_mut();
     if GdipCreateFromHDC(hdc, &mut gfx) != 0 || gfx.is_null() {
         return;
@@ -948,15 +947,14 @@ pub(super) unsafe fn draw_calico_cat_gdip(hdc: HDC, st: &AppState, ch: i32, t: f
     let _ = GdipDeleteGraphics(gfx);
 
     // Draw sleep "Zzz" above cat on PC tower
-    if c.on_pc && c.behavior == CatBehavior::SleepPc && c.belly_roll < 0.25 {
+    if st.cat.on_pc && st.cat.behavior == CatBehavior::SleepPc && st.cat.belly_roll < 0.25 {
         let z_off = ((t * 18.0) % 14.0) as i32;
         let f_z = make_mono_font(st, 9, FW_BOLD);
         draw_text(hdc, "Zzz", RECT { left: (bx as i32) - st.s(14), top: (by as i32) - st.s(20) - z_off, right: (bx as i32) + st.s(14), bottom: (by as i32) - z_off }, f_z, rgb(204, 255, 84), DT_LEFT | DT_SINGLELINE);
-        DeleteObject(f_z as HGDIOBJ);
     }
 
     // Draw Caught Katakana Head + its 5 Trailing Square Cubes!
-    if let Some(ref cd) = c.caught {
+    if let Some(ref cd) = st.cat.caught {
         let rain_cell = st.s(8).max(6);
         for i in (1..6).rev() {
             let k = 1.0 - (i as f64) / 6.0;
@@ -981,9 +979,9 @@ pub(super) unsafe fn draw_calico_cat_gdip(hdc: HDC, st: &AppState, ch: i32, t: f
     }
 
     // Floating hearts from poking cat
-    if !c.hearts.is_empty() {
+    if !st.cat.hearts.is_empty() {
         let f_h = make_mono_font(st, 11, FW_BOLD);
-        for hr in &c.hearts {
+        for hr in &st.cat.hearts {
             let col = match hr.tint_idx % 3 {
                 0 => rgb(255, 94, 138),
                 1 => rgb(241, 95, 44),
@@ -993,7 +991,6 @@ pub(super) unsafe fn draw_calico_cat_gdip(hdc: HDC, st: &AppState, ch: i32, t: f
             let hy = hr.y.round() as i32;
             draw_text(hdc, "♥", RECT { left: hx - st.s(6), top: hy - st.s(6), right: hx + st.s(12), bottom: hy + st.s(12) }, f_h, col, DT_LEFT | DT_SINGLELINE);
         }
-        DeleteObject(f_h as HGDIOBJ);
     }
 }
 

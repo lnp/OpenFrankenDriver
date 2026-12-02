@@ -23,6 +23,7 @@ pub(super) const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x0000_0004;
 pub(super) const KEY_QUERY_VALUE: u32 = 0x0001;
 pub(super) const KEY_SET_VALUE: u32 = 0x0002;
 pub(super) const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
+pub(super) const DELETE: u32 = 0x0001_0000;
 pub(super) const KEY_READ: u32 = 0x20019;
 pub(super) const KEY_WRITE: u32 = 0x20006;
 pub(super) const KEY_ALL_ACCESS: u32 = 0x000F_003F;
@@ -61,6 +62,7 @@ pub(super) const CR_NO_SUCH_DEVNODE: u32 = 0x0000_000D;
 
 pub(super) const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 pub(super) const PROCESS_TERMINATE: u32 = 0x0001;
+pub(super) const SYNCHRONIZE: u32 = 0x0010_0000;
 
 pub(super) const HWND_BROADCAST: HWND = 0xFFFFusize as HWND;
 pub(super) const WM_SETTINGCHANGE: u32 = 0x001A;
@@ -72,7 +74,6 @@ pub const CSIDL_COMMON_DESKTOPDIRECTORY: i32 = 0x0019;
 pub const CSIDL_PROGRAMS: i32 = 0x0002;
 pub const CSIDL_APPDATA: i32 = 0x001A;
 pub const CSIDL_LOCAL_APPDATA: i32 = 0x001C;
-pub const CSIDL_COMMON_APPDATA: i32 = 0x0023;
 
 pub(super) const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
 pub(super) const SHCNE_UPDATEITEM: i32 = 0x0000_2000;
@@ -124,6 +125,23 @@ pub(super) struct SP_PROPCHANGE_PARAMS {
     pub state_change: u32,
     pub scope: u32,
     pub hw_profile: u32,
+}
+
+pub(super) const DI_NEEDRESTART: u32 = 0x0000_0080;
+pub(super) const DI_NEEDREBOOT: u32 = 0x0000_0100;
+
+#[repr(C)]
+pub(super) struct SP_DEVINSTALL_PARAMS_W {
+    pub cb_size: u32,
+    pub flags: u32,
+    pub flags_ex: u32,
+    pub hwnd_parent: HWND,
+    pub install_msg_handler: *const c_void,
+    pub install_msg_handler_context: *const c_void,
+    pub file_queue: HANDLE,
+    pub class_install_reserved: usize,
+    pub reserved: u32,
+    pub driver_path: [u16; 260],
 }
 
 #[repr(C)]
@@ -253,6 +271,9 @@ extern "system" {
     pub(super) fn SetupDiCallClassInstaller(
         InstallFunction: u32, DeviceInfoSet: HANDLE, DeviceInfoData: *const SP_DEVINFO_DATA,
     ) -> i32;
+    pub(super) fn SetupDiGetDeviceInstallParamsW(
+        DeviceInfoSet: HANDLE, DeviceInfoData: *const SP_DEVINFO_DATA, DeviceInstallParams: *mut SP_DEVINSTALL_PARAMS_W,
+    ) -> i32;
     pub(super) fn SetupDiDestroyDeviceInfoList(DeviceInfoSet: HANDLE) -> i32;
     pub(super) fn SetupGetInfDriverStoreLocationW(
         InfFileName: *const u16, AlternatePlatformInfo: *const c_void, LocaleName: *const u16,
@@ -277,7 +298,6 @@ extern "system" {
     pub(super) fn MsiEnumRelatedProductsW(lpUpgradeCode: *const u16, dwReserved: u32, iProductIndex: u32, lpProductBuf: *mut u16) -> u32;
     pub(super) fn MsiConfigureProductExW(szProduct: *const u16, iInstallLevel: i32, eInstallState: i32, szCommandLine: *const u16) -> u32;
 
-    pub(super) fn SHGetFolderPathW(hwnd: HWND, csidl: i32, hToken: HANDLE, dwFlags: u32, pszPath: *mut u16) -> i32;
     pub(super) fn SHChangeNotify(wEventId: i32, uFlags: u32, dwItem1: *const c_void, dwItem2: *const c_void);
     pub(super) fn SendMessageTimeoutW(
         hWnd: HWND, Msg: u32, wParam: usize, lParam: isize, fuFlags: u32, uTimeout: u32, lpdwResult: *mut usize,
@@ -325,4 +345,28 @@ extern "system" {
     pub(super) fn GlobalLock(hMem: HANDLE) -> *mut u8;
     pub(super) fn GlobalUnlock(hMem: HANDLE) -> i32;
     pub(super) fn GlobalFree(hMem: HANDLE) -> HANDLE;
+
+    pub(super) fn CryptQueryObject(
+        dwObjectType: u32,
+        pvObject: *const c_void,
+        dwExpectedContentTypeFlags: u32,
+        dwExpectedFormatTypeFlags: u32,
+        dwFlags: u32,
+        pdwMsgAndCertEncodingType: *mut u32,
+        pdwContentType: *mut u32,
+        pdwFormatType: *mut u32,
+        phCertStore: *mut HANDLE,
+        phMsg: *mut HANDLE,
+        ppvContext: *mut *const c_void,
+    ) -> i32;
+    pub(super) fn CertEnumCertificatesInStore(hCertStore: HANDLE, pPrevCertContext: *const c_void) -> *const c_void;
+    pub(super) fn CertFreeCertificateContext(pCertContext: *const c_void) -> i32;
+    pub(super) fn CertGetCertificateContextProperty(
+        pCertContext: *const c_void,
+        dwPropId: u32,
+        pvData: *mut u8,
+        pcbData: *mut u32,
+    ) -> i32;
+    pub(super) fn CertCloseStore(hCertStore: HANDLE, dwFlags: u32) -> i32;
+    pub(super) fn CryptMsgClose(hCryptMsg: HANDLE) -> i32;
 }

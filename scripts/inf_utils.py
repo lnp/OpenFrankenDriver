@@ -1,6 +1,110 @@
-"""Shared Windows INF parsing, encoding, and scrubbing helpers for OpenFrankenDriver."""
+"""Shared Windows INF parsing, scrubbing, tool-lookup, and profile helpers for OpenFrankenDriver."""
 
+import glob
+import hashlib
+import json
+import os
 import re
+import shutil
+
+
+VER_RX = re.compile(r"(?<![0-9])(\d{3}\.\d{2}(?:\.\d+)?)(?![0-9])")
+DEV_HWID_RX = re.compile(r'=\s*([^,]+?)\s*,\s*"?(PCI\\VEN_10DE&[^\s;,"]+)"?', re.I)
+
+
+def load_build_profile(repo_dir):
+    """Load data/build_profile.json cleanly."""
+    p = os.path.join(repo_dir, "data", "build_profile.json")
+    if not os.path.isfile(p):
+        raise FileNotFoundError(f"Missing build profile: {p}")
+    with open(p, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def resolve_cache_dir(repo_dir, explicit_cache=None):
+    chosen = os.path.abspath(explicit_cache) if explicit_cache else os.path.join(repo_dir, "build_cache")
+    os.makedirs(chosen, exist_ok=True)
+    return chosen
+
+
+def default_output_exe_path(ver_str, repo_dir):
+    return os.path.join(os.path.dirname(os.path.abspath(repo_dir)), f"OpenFrankenDriver_v2_Beta_{ver_str}.exe")
+
+
+def file_sha256(path):
+    """Stream-compute lowercase SHA-256 hex digest of a file."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(8 * 1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _sdk_version_key(path):
+    m = re.search(r"\\(\d+)\.(\d+)\.(\d+)\.(\d+)\\", path)
+    if m:
+        return tuple(int(g) for g in m.groups())
+    return (0, 0, 0, 0)
+
+
+def find_tool(name, fallback_paths=None, sdk_x64=False):
+    found = shutil.which(name)
+    if found:
+        return found
+    if sdk_x64:
+        kits_root = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Windows Kits", "10", "bin")
+        candidates = glob.glob(os.path.join(kits_root, "*", "x64", name))
+        candidates.sort(key=_sdk_version_key, reverse=True)
+        for c in candidates:
+            if os.path.isfile(c):
+                return c
+    for p in (fallback_paths or []):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def find_seven_zip(explicit_path=None):
+    return explicit_path or find_tool(
+        "7z.exe",
+        [r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"],
+    )
+
+
+def find_infverif(explicit_path=None, makecat_path=None):
+    """Auto-locate WDK infverif.exe near makecat.exe or under Windows Kits 10/11 Tools/bin."""
+    if explicit_path:
+        return explicit_path
+    cands = []
+    if makecat_path:
+        mc_dir = os.path.dirname(os.path.abspath(makecat_path))
+        cands.append(os.path.join(mc_dir, "infverif.exe"))
+        parent = os.path.dirname(mc_dir)
+        cands.append(os.path.join(parent, "x64", "infverif.exe"))
+    kits_root = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Windows Kits", "10")
+    for sub in ("Tools", "bin"):
+        found = glob.glob(os.path.join(kits_root, sub, "*", "x64", "infverif.exe"))
+        found.sort(key=_sdk_version_key, reverse=True)
+        cands.extend(found)
+    return find_tool("infverif.exe", cands, sdk_x64=True)
+
+
+def discover_component_infs(unpack_dir):
+    """Discover HDAudio/*.inf and PPC/*.inf filenames cleanly."""
+    hda_dir = os.path.join(unpack_dir, "HDAudio")
+    hda_infs = []
+    if os.path.isdir(hda_dir):
+        hda_infs = sorted(fn for fn in os.listdir(hda_dir) if fn.lower().endswith(".inf"))
+    if not hda_infs:
+        hda_infs = ["nvhda.inf"]
+
+    ppc_dir = os.path.join(unpack_dir, "PPC")
+    ppc_infs = []
+    if os.path.isdir(ppc_dir):
+        ppc_infs = sorted(fn for fn in os.listdir(ppc_dir) if fn.lower().endswith(".inf"))
+    if not ppc_infs:
+        ppc_infs = ["nvppc.inf"]
+    return hda_infs, ppc_infs
 
 
 def strip_inf_comment(line):
@@ -49,7 +153,11 @@ def read_inf_lines_auto(inf_path):
     """Read an INF file detecting UTF-16LE (BOM or null-byte heuristic), UTF-8 BOM, or latin1 cleanly."""
     with open(inf_path, "rb") as f:
         raw = f.read()
-    if raw.startswith(b"\xff\xfe") or (len(raw) >= 8 and raw[1] == 0 and raw[3] == 0):
+    is_utf16_no_bom = (
+        (len(raw) >= 8 and raw[1] == 0 and raw[3] == 0)
+        or (len(raw) >= 4 and len(raw) % 2 == 0 and raw[1::2].count(0) > len(raw) // 4)
+    )
+    if raw.startswith(b"\xff\xfe") or is_utf16_no_bom:
         txt = raw.decode("utf-16-le", errors="replace").lstrip("\ufeff")
         return txt.splitlines(keepends=True), "utf-16-le"
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -120,3 +228,72 @@ def filter_copyinf_tokens(rhs, dropped_targets_lower):
     raw_toks = [t.strip() for t in rhs.split(",") if t.strip()]
     kept = [t for t in raw_toks if t.strip('"').lower() not in dropped_targets_lower]
     return len(kept) != len(raw_toks), kept
+
+
+def compressed_variants(basename):
+    """Return Windows cabinet compressed filename variants (e.g. foo.dl_, nvinfo.p_, nvinfo.pb_)."""
+    stem, ext = os.path.splitext(basename.lower())
+    out = set()
+    if len(ext) >= 3:
+        out.add(stem + ext[:-1] + "_")
+    if len(ext) >= 2:
+        out.add(stem + ext + "_")
+    return out
+
+
+def extract_inf_catalog_file(all_sections, default=None):
+    """Extract CatalogFile.NTamd64 (preferred) or generic CatalogFile* from parsed INF sections."""
+    cat_amd64 = None
+    cat_generic = None
+    for row in all_sections.get("version", []):
+        if "=" not in row:
+            continue
+        k, v = row.split("=", 1)
+        kl = k.strip().lower()
+        cat = v.strip().strip('"')
+        if not cat:
+            continue
+        if kl == "catalogfile.ntamd64":
+            cat_amd64 = cat
+            break
+        if kl.startswith("catalogfile") and cat_generic is None:
+            cat_generic = cat
+    return cat_amd64 or cat_generic or default
+
+
+def collect_copyfiles_sections(all_sections):
+    """Return lowercase CopyFiles section names referenced inside parsed INF sections (ignoring @file tokens)."""
+    refs = set()
+    for sec_lines in all_sections.values():
+        for row in sec_lines:
+            if "=" not in row:
+                continue
+            k, v = row.split("=", 1)
+            if k.strip().lower() == "copyfiles":
+                for tok in v.split(","):
+                    t = tok.strip().strip('"').lower()
+                    if t and not t.startswith("@"):
+                        refs.add(t)
+    return refs
+
+
+def discover_amd64_device_tables(all_sections, require_present=True):
+    """Discover amd64 Models tables via [Manufacturer], falling back to NVIDIA_Devices.NTamd64*."""
+    discovered = []
+    seen = set()
+    for row in all_sections.get("manufacturer", []):
+        if "=" not in row:
+            continue
+        _, rhs = row.split("=", 1)
+        parts = [p.strip().strip('"').lower() for p in rhs.split(",") if p.strip().strip('"')]
+        if not parts:
+            continue
+        base = parts[0]
+        candidates = [base] if len(parts) == 1 else [f"{base}.{dec}" for dec in parts[1:]]
+        for cand in candidates:
+            if "ntamd64" in cand and (not require_present or cand in all_sections) and cand not in seen:
+                discovered.append(cand)
+                seen.add(cand)
+    if discovered:
+        return discovered
+    return sorted(sec for sec in all_sections if sec.startswith("nvidia_devices.ntamd64"))

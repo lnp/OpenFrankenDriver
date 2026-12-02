@@ -7,10 +7,6 @@ use crate::physx_manifest;
 use crate::sys_ops::{ARP_KEY_PATH, SystemOps};
 use crate::win32::{self, RegView};
 
-pub(super) fn cleanup_conflicting_official_arp(ops: &dyn SystemOps, meta: &PackageMeta) -> usize {
-    cleanup_official_arp_entries(ops, meta, false)
-}
-
 pub(super) fn cleanup_official_arp_entries(ops: &dyn SystemOps, meta: &PackageMeta, clean_all: bool) -> usize {
     let uninst_root = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     let official_prefix = meta.official_arp_prefix.to_ascii_uppercase();
@@ -37,41 +33,144 @@ pub(super) fn cleanup_official_arp_entries(ops: &dyn SystemOps, meta: &PackageMe
     count
 }
 
-pub(super) fn stop_processes_and_services_pre_stage<G: FnMut(&str)>(
-    ops: &dyn SystemOps,
-    clean_install: bool,
-    on_crt: &mut G,
-) {
+pub(crate) fn stop_nv_user_tools(ops: &dyn SystemOps) {
     ops.terminate_processes_by_name("nvcplui.exe");
     ops.terminate_processes_by_name("NvGpuUtilization.exe");
     ops.terminate_processes_by_name("nvidiaProfileInspector.exe");
+}
+
+pub(crate) fn stop_nv_cpl_and_container_services(ops: &dyn SystemOps) {
+    stop_nv_user_tools(ops);
+    ops.stop_service("NVDisplay.ContainerLocalSystem", 18_000);
+    ops.stop_service("nvsvc", 5_000);
+    // Kill lingering container child processes so locked NVCPL DLLs cannot stall upgrade or uninstall.
+    ops.terminate_processes_by_name("nvcontainer.exe");
+}
+
+pub(super) fn stop_processes_and_services_pre_stage<G: FnMut(&str)>(
+    ops: &dyn SystemOps,
+    meta: &PackageMeta,
+    clean_install: bool,
+    on_crt: &mut G,
+) {
     if clean_install {
+        stop_nv_user_tools(ops);
         on_crt("CLEAN.MODE=ON");
         ops.log_line("Clean Install (pre-stage): stopping official NVIDIA processes and services...");
-        for proc_name in [
-            "NVIDIA App.exe",
-            "NVIDIA Overlay.exe",
-            "nvcontainer.exe",
-            "nvsphelper64.exe",
-            "PresentMon_x64.exe",
-        ] {
+        for proc_name in &meta.clean_processes {
             ops.terminate_processes_by_name(proc_name);
         }
-        for svc in [
-            "NVDisplay.ContainerLocalSystem",
-            "NvContainerLocalSystem",
-            "NvContainerNetworkService",
-            "NvTelemetryContainer",
-            "FvSvc",
-            "nvsvc",
-        ] {
+        for svc in &meta.clean_services {
             ops.stop_service(svc, 8_000);
+        }
+        if meta.clean_processes.is_empty() && meta.clean_services.is_empty() {
+            stop_nv_cpl_and_container_services(ops);
         }
     } else {
         on_crt("STOP:NVCPL+GPUUtil");
         on_crt("SVC.STOP:NVDisplay.ContainerLS");
-        ops.stop_service("NVDisplay.ContainerLocalSystem", 12_000);
-        ops.stop_service("nvsvc", 5_000);
+        stop_nv_cpl_and_container_services(ops);
+    }
+}
+
+fn reg_delete_key_if_no_subkeys(ops: &dyn SystemOps, full_path: &str, view: RegView) {
+    if ops.reg_key_exists(full_path, view) && ops.reg_enum_subkeys(full_path, view).is_empty() {
+        ops.reg_delete_tree(full_path, view);
+    }
+}
+
+/// Remove NVIDIA driver / Control Panel / telemetry / DRS registry keys while preserving SDK keys like `CUDA` / `Nsight`.
+pub(crate) fn cleanup_nvidia_driver_registry(ops: &dyn SystemOps, nuke_hklm_global: bool) {
+    for sub in [
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NvApp",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\CoProcManager",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\Vulkan",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters\Global\DrsPath",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\NvControlPanel2",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\NvCplApi",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\NvContainer",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\NvTelemetry",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Installer2",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\NvApp",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\NvTray",
+        r"HKLM\SOFTWARE\NVIDIA Corporation\NVIDIA Control Panel",
+    ] {
+        ops.reg_delete_tree(sub, RegView::Native64);
+        ops.reg_delete_tree(sub, RegView::Wow32);
+    }
+
+    for view in [RegView::Native64, RegView::Wow32] {
+        if nuke_hklm_global {
+            ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\Global", view);
+        } else {
+            reg_delete_key_if_no_subkeys(ops, r"HKLM\SOFTWARE\NVIDIA Corporation\Global", view);
+        }
+        reg_delete_key_if_no_subkeys(ops, r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters\Global", view);
+        reg_delete_key_if_no_subkeys(ops, r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters", view);
+        if !nuke_hklm_global {
+            reg_delete_key_if_no_subkeys(ops, r"HKLM\SOFTWARE\NVIDIA Corporation", view);
+        }
+    }
+
+    for sub in [
+        r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
+        r"HKCU\SOFTWARE\NVIDIA Corporation\Global\CoProcManager",
+        r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NGXCore",
+        r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NvApp",
+        r"HKCU\SOFTWARE\NVIDIA Corporation\Global",
+        r"HKCU\SOFTWARE\NVIDIA Corporation\NvControlPanel2",
+        r"HKCU\SOFTWARE\NVIDIA Corporation\NvCplApi",
+        r"HKCU\SOFTWARE\NVIDIA Corporation\NVIDIA Control Panel",
+        r"HKCU\SOFTWARE\NVIDIA Corporation\NvApp",
+        r"HKCU\SOFTWARE\NVIDIA Corporation\NvTray",
+    ] {
+        ops.reg_delete_tree(sub, RegView::Native64);
+    }
+    reg_delete_key_if_no_subkeys(ops, r"HKCU\SOFTWARE\NVIDIA Corporation", RegView::Native64);
+}
+
+/// Remove driver-created `ProgramData` files/dirs (`NVIDIA`, `Drs`, `GameSessionTelemetry`) and empty root folders
+/// while preserving non-empty user/SDK content (e.g. `CUDA Samples` or files placed by the user in `C:\NVIDIA`).
+pub(crate) fn cleanup_nvidia_uninstall_leftovers(ops: &dyn SystemOps) {
+    let common_app = ops.program_data_dir();
+    let pd_nv = common_app.join("NVIDIA");
+    for sub in ["NGX", "NvContainer", "NvTelemetry", "Downloader", "NV_Cache"] {
+        let _ = ops.remove_dir_all(&pd_nv.join(sub));
+    }
+    for entry in ops.list_dir_paths(&pd_nv) {
+        if ops.path_is_file(&entry) {
+            let name_low = entry.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+            if name_low.contains(".log") {
+                let _ = ops.remove_file(&entry);
+            }
+        }
+    }
+    let _ = ops.remove_dir(&pd_nv);
+
+    let pd_nv_corp = common_app.join("NVIDIA Corporation");
+    for sub in ["Drs", "GameSessionTelemetry", "NV_Cache", "Downloader", "NvTelemetry", "FrameViewSDK"] {
+        let _ = ops.remove_dir_all(&pd_nv_corp.join(sub));
+    }
+    let _ = ops.remove_dir(&pd_nv_corp);
+
+    let pf64_nv = ops.program_files_64().join("NVIDIA Corporation");
+    for sub in ["NvContainer", "coprocmanager", "nvgsync", "DRS", "FrameViewSDK"] {
+        let _ = ops.remove_dir_all(&pf64_nv.join(sub));
+    }
+    let _ = ops.remove_dir(&pf64_nv);
+
+    let pfx86_nv = ops.program_files_x86().join("NVIDIA Corporation");
+    for sub in ["NvContainer", "coprocmanager", "nvgsync"] {
+        let _ = ops.remove_dir_all(&pfx86_nv.join(sub));
+    }
+    let _ = ops.remove_dir(&pfx86_nv);
+
+    if let Some(sys_drive) = ops.system_directory().parent().and_then(|w| w.parent()) {
+        let nv_unpack_root = sys_drive.join("NVIDIA");
+        let _ = ops.remove_dir(&nv_unpack_root.join(ofd_core::constants::APP_DIR_NAME));
+        let _ = ops.remove_dir(&nv_unpack_root);
     }
 }
 
@@ -82,7 +181,7 @@ pub(super) fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(
 ) {
     ops.log_line("Clean Install (post-stage): purging old PhysX, NVCPL, shortcuts, ARP, and NVIDIA registry...");
     on_crt("Clean: removing old PhysX/NVCPL");
-    physx_manifest::uninstall_with_ops(ops);
+    physx_manifest::uninstall_with_ops(ops, None);
 
     let pf64 = ops.program_files_64();
     let pfx86 = ops.program_files_x86();
@@ -109,9 +208,7 @@ pub(super) fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(
     }
 
     let _ = cleanup_official_arp_entries(ops, meta, true);
-    ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation", RegView::Native64);
-    ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation", RegView::Wow32);
-    ops.reg_delete_tree(r"HKCU\SOFTWARE\NVIDIA Corporation", RegView::Native64);
+    cleanup_nvidia_driver_registry(ops, false);
 }
 
 pub(super) fn purge_old_nvidia_oems<G: FnMut(&str)>(
@@ -120,12 +217,13 @@ pub(super) fn purge_old_nvidia_oems<G: FnMut(&str)>(
     pnputil: &Path,
     keep_new_oems: &[String],
     display_only: bool,
+    inf_markers: &[String],
     on_crt: &mut G,
 ) -> bool {
     let old_oems = if display_only {
-        ops.find_nvidia_display_oem_infs(windows_inf_dir)
+        ops.find_nvidia_display_oem_infs(windows_inf_dir, inf_markers)
     } else {
-        ops.find_nvidia_oem_infs(windows_inf_dir)
+        ops.find_nvidia_oem_infs(windows_inf_dir, inf_markers)
     };
     let mut needs_reboot = false;
     for oem in old_oems {
@@ -133,7 +231,7 @@ pub(super) fn purge_old_nvidia_oems<G: FnMut(&str)>(
             continue;
         }
         on_crt(&format!("PNP.DEL:{oem}"));
-        match ops.run_hidden_timeout(pnputil, &["/delete-driver", &oem, "/uninstall", "/force"], 30_000) {
+        match ops.run_hidden_timeout(pnputil, &["/delete-driver", &oem, "/uninstall", "/force"], 120_000) {
             Ok((3010, _, false)) => {
                 ops.log_line(&format!("pnputil /delete-driver {oem} returned 3010 (reboot required)."));
                 needs_reboot = true;
@@ -142,7 +240,7 @@ pub(super) fn purge_old_nvidia_oems<G: FnMut(&str)>(
                 ops.log_line(&format!("Warning: pnputil /delete-driver {oem} returned {rc}: {}", out.trim()));
             }
             Ok((_, _, true)) => {
-                ops.log_line(&format!("Warning: pnputil /delete-driver {oem} timed out 30s"));
+                ops.log_line(&format!("Warning: pnputil /delete-driver {oem} timed out 120s"));
             }
             Err(e) => ops.log_line(&format!("Warning: pnputil /delete-driver {oem}: {e}")),
             _ => {}
@@ -224,7 +322,42 @@ pub(super) fn apply_wu_driver_block(ops: &dyn SystemOps, warnings: &mut Vec<Stri
     (prev_excl, prev_search)
 }
 
-pub(super) fn cleanup_legacy_and_caches(ops: &dyn SystemOps, clean_install: bool) {
+pub(crate) fn cleanup_shader_caches(
+    ops: &dyn SystemOps,
+    local_app: Option<&std::path::Path>,
+    roam_app: Option<&std::path::Path>,
+    purge_all: bool,
+) {
+    if let Some(la) = local_app {
+        let _ = ops.remove_dir_all(&la.join("NVIDIA Corporation").join("NV_Cache"));
+        let _ = ops.remove_dir_all(&la.join("NVIDIA").join("GLCache"));
+        if let Some(parent) = la.parent() {
+            let locallow = parent.join("LocalLow").join("NVIDIA");
+            let _ = ops.remove_dir_all(&locallow.join("GLCache"));
+            if purge_all {
+                let _ = ops.remove_dir_all(&locallow.join("DXCache"));
+                let _ = ops.remove_dir_all(&locallow.join("PerDriverVersion"));
+            }
+        }
+        if purge_all {
+            let _ = ops.remove_dir_all(&la.join("NVIDIA").join("DXCache"));
+            let _ = ops.remove_dir(&la.join("NVIDIA"));
+            let _ = ops.remove_dir(&la.join("NVIDIA Corporation"));
+            if let Some(parent) = la.parent() {
+                let _ = ops.remove_dir(&parent.join("LocalLow").join("NVIDIA"));
+            }
+        }
+    }
+    if let Some(ra) = roam_app {
+        let _ = ops.remove_dir_all(&ra.join("NVIDIA").join("GLCache"));
+        if purge_all {
+            let _ = ops.remove_dir_all(&ra.join("NVIDIA").join("ComputeCache"));
+            let _ = ops.remove_dir(&ra.join("NVIDIA"));
+        }
+    }
+}
+
+pub(super) fn cleanup_legacy_and_caches(ops: &dyn SystemOps, meta: &PackageMeta, clean_install: bool) {
     let sys32 = ops.system_directory();
     let syswow = ops.syswow_directory();
     let pf64 = ops.program_files_64();
@@ -263,34 +396,10 @@ pub(super) fn cleanup_legacy_and_caches(ops: &dyn SystemOps, clean_install: bool
     let _ = ops.remove_dir_all(&pf64.join("NVIDIA Corporation").join("nvgsync"));
     let _ = ops.remove_dir_all(&pfx86.join("NVIDIA Corporation").join("nvgsync"));
 
-    if let Some(ref la) = local_app {
-        let _ = ops.remove_dir_all(&la.join("NVIDIA Corporation").join("NV_Cache"));
-        let _ = ops.remove_dir_all(&la.join("NVIDIA").join("GLCache"));
-        if let Some(parent) = la.parent() {
-            let locallow = parent.join("LocalLow").join("NVIDIA");
-            let _ = ops.remove_dir_all(&locallow.join("GLCache"));
-            if clean_install {
-                let _ = ops.remove_dir_all(&locallow.join("DXCache"));
-                let _ = ops.remove_dir_all(&locallow.join("PerDriverVersion"));
-            }
-        }
-        if clean_install {
-            let _ = ops.remove_dir_all(&la.join("NVIDIA").join("DXCache"));
-        }
-    }
-    if let Some(ref ra) = roam_app {
-        let _ = ops.remove_dir_all(&ra.join("NVIDIA").join("GLCache"));
-        if clean_install {
-            let _ = ops.remove_dir_all(&ra.join("NVIDIA").join("ComputeCache"));
-        }
-    }
+    cleanup_shader_caches(ops, local_app.as_deref(), roam_app.as_deref(), clean_install);
     if clean_install {
         let models = common_app.join("NVIDIA").join("NGX").join("models");
-        for sub in [
-            "sl_common_0", "sl_deepdvc_0", "sl_dlss_0", "sl_dlss_d_0",
-            "sl_dlss_g_0", "sl_nis_0", "sl_nvperf_0", "sl_pcl_0",
-            "sl_reflex_0", "sl_sdk_0",
-        ] {
+        for sub in &meta.ngx_model_subdirs {
             let _ = ops.remove_dir_all(&models.join(sub));
         }
         let _ = ops.remove_file(&models.join("nvngx_config.txt"));
@@ -303,30 +412,42 @@ pub(super) fn cleanup_legacy_and_caches(ops: &dyn SystemOps, clean_install: bool
     let _ = ops.remove_file(&sys32.join("nvdisp.nvu"));
     let _ = ops.remove_file(&sys32.join("nvdisp_ih.nvu"));
 
-    for view in [RegView::Native64, RegView::Wow32] {
-        let nv_vulkan = r"HKLM\SOFTWARE\NVIDIA Corporation\Global\Vulkan";
-        let uninst_vulkan = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VulkanRT";
-        if ops.reg_key_exists(nv_vulkan, view) || ops.reg_key_exists(uninst_vulkan, view) {
-            if let Some(uninst) = ops
-                .reg_read_string(nv_vulkan, "UninstallString", view)
-                .or_else(|| ops.reg_read_string(uninst_vulkan, "UninstallString", view))
-            {
-                let trimmed = uninst.trim();
-                let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
-                    rest.split('"').next().unwrap_or("")
-                } else if ops.path_is_file(Path::new(trimmed)) {
-                    trimmed
-                } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
-                    &trimmed[..idx + 4]
-                } else {
-                    trimmed.split_whitespace().next().unwrap_or("")
-                };
-                let p = Path::new(exe_part);
-                if ops.path_is_file(p) {
-                    let _ = ops.run_hidden_timeout(p, &["/S"], 60_000);
+    if clean_install {
+        for view in [RegView::Native64, RegView::Wow32] {
+            let nv_vulkan = r"HKLM\SOFTWARE\NVIDIA Corporation\Global\Vulkan";
+            let uninst_vulkan = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\VulkanRT";
+            let has_nv_vulkan = ops.reg_key_exists(nv_vulkan, view);
+            let is_nv_publisher = ops
+                .reg_read_string(uninst_vulkan, "Publisher", view)
+                .map(|p| p.to_ascii_lowercase().contains("nvidia"))
+                .unwrap_or(false);
+            if has_nv_vulkan || is_nv_publisher {
+                if let Some(uninst) = ops
+                    .reg_read_string(nv_vulkan, "UninstallString", view)
+                    .or_else(|| ops.reg_read_string(uninst_vulkan, "UninstallString", view))
+                {
+                    let trimmed = uninst.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    if !lower.contains("msiexec") {
+                        let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+                            rest.split('"').next().unwrap_or("")
+                        } else if ops.path_is_file(Path::new(trimmed)) {
+                            trimmed
+                        } else if let Some(idx) = lower.find(".exe") {
+                            &trimmed[..idx + 4]
+                        } else {
+                            trimmed.split_whitespace().next().unwrap_or("")
+                        };
+                        let p = Path::new(exe_part);
+                        if ops.path_is_file(p) {
+                            let _ = ops.run_hidden_timeout(p, &["/S"], 60_000);
+                        }
+                    }
+                }
+                if has_nv_vulkan {
+                    ops.reg_delete_tree(nv_vulkan, view);
                 }
             }
-            ops.reg_delete_tree(nv_vulkan, view);
         }
     }
 }

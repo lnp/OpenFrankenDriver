@@ -120,8 +120,9 @@ pub fn expand_physx_placeholders(s: &str, install_loc: &Path) -> String {
     s.replace("${InstallLocation}", &loc)
 }
 
-/// Install PhysX files, dual WOW6432/Native64 registry keys, and System PATH from manifest.
-pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<usize, String> {
+/// Install PhysX files, dual WOW6432/Native64 registry keys, and System PATH from manifest,
+/// returning `(staged_file_count, msi_reboot_required)`.
+pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<(usize, bool), String> {
     let physx_dir = pkg_root.join("PhysX");
     let manifest_path = physx_dir.join("physx_manifest.json");
     let txt = ops
@@ -130,9 +131,11 @@ pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<usize, S
     let manifest = parse_manifest(&txt)?;
 
     let codes: Vec<&str> = manifest.upgrade_codes.iter().map(|s| s.as_str()).collect();
-    if !codes.is_empty() {
-        ops.uninstall_msi_by_upgrade_codes(&codes);
-    }
+    let msi_reboot = if !codes.is_empty() {
+        ops.uninstall_msi_by_upgrade_codes(&codes)
+    } else {
+        false
+    };
 
     let dst_root = physx_install_root_with_ops(ops);
     ops.create_dir_all(&dst_root)
@@ -165,7 +168,8 @@ pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<usize, S
             continue;
         }
         let val = expand_physx_placeholders(&entry.value, &dst_root);
-        match entry.reg_type.as_str() {
+        let rtype = entry.reg_type.trim().to_ascii_uppercase();
+        match rtype.as_str() {
             "REG_DWORD" => {
                 let trim_v = val.trim();
                 let num: u32 = if let Some(hex) = trim_v.strip_prefix("0x").or_else(|| trim_v.strip_prefix("0X")) {
@@ -174,6 +178,9 @@ pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<usize, S
                     trim_v.parse().unwrap_or(0)
                 };
                 ops.reg_set_dword(&key, &entry.value_name, num, view)?;
+            }
+            "REG_EXPAND_SZ" => {
+                ops.reg_set_expand_string(&key, &entry.value_name, &val, view)?;
             }
             "REG_MULTI_SZ" => {
                 let delim = if entry.split.is_empty() { "|" } else { &entry.split };
@@ -188,7 +195,15 @@ pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<usize, S
 
     if !manifest.path_add.is_empty() {
         let target_dir = expand_physx_placeholders(&manifest.path_add, &dst_root);
-        append_system_path_with_ops(ops, &target_dir);
+        let mut path_changed = false;
+        for seg in target_dir.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if append_system_path_quiet(ops, seg) {
+                path_changed = true;
+            }
+        }
+        if path_changed {
+            ops.broadcast_env_change();
+        }
     }
 
     for rel in &manifest.confirm_files {
@@ -204,16 +219,31 @@ pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<usize, S
     }
 
     ops.log_line(&format!("PhysX {} installed successfully ({} files).", manifest.version, manifest.copy_files.len()));
-    Ok(manifest.copy_files.len())
+    Ok((manifest.copy_files.len(), msi_reboot))
 }
 
-pub fn uninstall_with_ops(ops: &dyn SystemOps) {
-    uninstall_with_manifest_hint(ops, None);
+fn safe_physx_reg_root(key: &str) -> Option<String> {
+    let norm = key.trim().replace('/', "\\");
+    let parts: Vec<&str> = norm.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 || !parts[0].eq_ignore_ascii_case("HKLM") || !parts[1].eq_ignore_ascii_case("SOFTWARE") {
+        return None;
+    }
+    if parts[2].eq_ignore_ascii_case("AGEIA Technologies") {
+        return Some(r"HKLM\SOFTWARE\AGEIA Technologies".to_string());
+    }
+    if parts.len() >= 4
+        && parts[2].eq_ignore_ascii_case("NVIDIA Corporation")
+        && parts[3].to_ascii_lowercase().starts_with("physx")
+    {
+        return Some(format!(r"HKLM\SOFTWARE\NVIDIA Corporation\{}", parts[3]));
+    }
+    None
 }
 
-pub fn uninstall_with_manifest_hint(ops: &dyn SystemOps, pkg_root: Option<&Path>) {
+pub fn uninstall_with_ops(ops: &dyn SystemOps, pkg_root: Option<&Path>) {
     let dst_root = physx_install_root_with_ops(ops);
     let mut path_entries = Vec::new();
+    let mut parsed_manifest: Option<PhysxManifest> = None;
     let candidate_manifests = [
         pkg_root.map(|r| r.join("PhysX").join("physx_manifest.json")),
         Some(ops.program_files_64().join("OpenFrankenDriver").join("physx_manifest.json")),
@@ -227,23 +257,53 @@ pub fn uninstall_with_manifest_hint(ops: &dyn SystemOps, pkg_root: Option<&Path>
                         path_entries.push(seg.to_string());
                     }
                 }
-                if !path_entries.is_empty() {
-                    break;
-                }
+                parsed_manifest = Some(m);
+                break;
             }
         }
     }
     if path_entries.is_empty() {
         path_entries.push(dst_root.join("Common").to_string_lossy().into_owned());
     }
+    let mut path_changed = false;
     for entry in path_entries {
-        remove_from_system_path_with_ops(ops, &entry);
+        if remove_from_system_path_quiet(ops, &entry) {
+            path_changed = true;
+        }
+    }
+    if path_changed {
+        ops.broadcast_env_change();
     }
 
+    let mut reg_roots: Vec<(String, RegView)> = Vec::new();
     for view in [RegView::Wow32, RegView::Native64] {
-        ops.reg_delete_tree(r"HKLM\SOFTWARE\AGEIA Technologies", view);
-        ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\PhysX_SystemSoftware", view);
-        ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\PhysXUpdateLoader", view);
+        for base in [
+            r"HKLM\SOFTWARE\AGEIA Technologies",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\PhysX_SystemSoftware",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\PhysXUpdateLoader",
+        ] {
+            reg_roots.push((base.to_string(), view));
+        }
+    }
+    if let Some(m) = parsed_manifest {
+        for entry in &m.registries {
+            if let Some(root) = safe_physx_reg_root(&entry.key) {
+                let view = if entry.view.eq_ignore_ascii_case("x64") {
+                    RegView::Native64
+                } else {
+                    RegView::Wow32
+                };
+                if !reg_roots
+                    .iter()
+                    .any(|(k, v)| *v == view && k.eq_ignore_ascii_case(&root))
+                {
+                    reg_roots.push((root, view));
+                }
+            }
+        }
+    }
+    for (root, view) in reg_roots {
+        ops.reg_delete_tree(&root, view);
     }
 
     if ops.path_is_dir(&dst_root) {
@@ -254,13 +314,13 @@ pub fn uninstall_with_manifest_hint(ops: &dyn SystemOps, pkg_root: Option<&Path>
 
 const ENV_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
-pub fn append_system_path_with_ops(ops: &dyn SystemOps, entry: &str) {
+fn append_system_path_quiet(ops: &dyn SystemOps, entry: &str) -> bool {
     match ops.reg_read_string_checked(ENV_KEY, "Path", RegView::Native64) {
         Ok(Some(current)) if !current.trim().is_empty() => {
             let updated = add_path_segment(&current, entry);
             if updated != current {
                 let _ = ops.reg_set_expand_string(ENV_KEY, "Path", &updated, RegView::Native64);
-                ops.broadcast_env_change();
+                return true;
             }
         }
         Ok(_) => {
@@ -270,15 +330,16 @@ pub fn append_system_path_with_ops(ops: &dyn SystemOps, entry: &str) {
             ops.log_line(&format!("WARNING: Failed to read System PATH safely (err={rc}); skipping PhysX PATH append."));
         }
     }
+    false
 }
 
-pub fn remove_from_system_path_with_ops(ops: &dyn SystemOps, entry: &str) {
+fn remove_from_system_path_quiet(ops: &dyn SystemOps, entry: &str) -> bool {
     match ops.reg_read_string_checked(ENV_KEY, "Path", RegView::Native64) {
         Ok(Some(current)) if !current.trim().is_empty() => {
             let updated = remove_path_segment(&current, entry);
             if updated != current && !updated.trim().is_empty() {
                 let _ = ops.reg_set_expand_string(ENV_KEY, "Path", &updated, RegView::Native64);
-                ops.broadcast_env_change();
+                return true;
             }
         }
         Ok(_) => {}
@@ -286,6 +347,7 @@ pub fn remove_from_system_path_with_ops(ops: &dyn SystemOps, entry: &str) {
             ops.log_line(&format!("WARNING: Failed to read System PATH safely (err={rc}); skipping PhysX PATH removal."));
         }
     }
+    false
 }
 
 pub fn add_path_segment(current: &str, seg: &str) -> String {
@@ -356,13 +418,43 @@ mod tests {
         assert!(parse_manifest(r#"{"copy_files":[]}"#).is_err());
 
         let ops = crate::sys_ops::VirtualOps::new_empty();
+        ops.reg_set_expand_string(ENV_KEY, "Path", r"C:\Windows\system32", RegView::Native64).unwrap();
         let pkg = Path::new(r"C:\pkg");
         ops.seed_file(&pkg.join("PhysX").join("files").join("PhysX64.dll"), b"MZ");
         ops.seed_file(
             &pkg.join("PhysX").join("physx_manifest.json"),
-            br#"{"version":"10.0.1","copy_files":[{"source":"files\\PhysX64.dll","target":"Engine64\\PhysX64.dll"}],"path_add":"${InstallLocation}\\Engine64"}"#,
+            br#"{"version":"10.0.1","copy_files":[{"source":"files\\PhysX64.dll","target":"Engine64\\PhysX64.dll"}],"registries":[{"view":"x64","key":"HKLM\\SOFTWARE\\AGEIA Technologies","value_name":"ExpandDir","type":"REG_EXPAND_SZ","value":"%ProgramFiles(x86)%\\NVIDIA Corporation\\PhysX"}],"path_add":"${InstallLocation}\\Engine64;${InstallLocation}\\Common"}"#,
         );
-        let cnt = install_with_ops(&ops, pkg).expect("64-bit-only PhysX without PhysXLoader.dll should succeed");
+        let (cnt, _) = install_with_ops(&ops, pkg).expect("64-bit-only PhysX without PhysXLoader.dll should succeed");
         assert_eq!(cnt, 1);
+        let trace = ops.trace.borrow().join("\n");
+        assert!(trace.contains("REG_SET_EXPAND[64] HKLM\\SOFTWARE\\AGEIA Technologies\\ExpandDir"), "expected REG_EXPAND_SZ call");
+        let path_val = ops.reg_read_string(ENV_KEY, "Path", RegView::Native64).unwrap_or_default();
+        assert!(path_val.contains(r"PhysX\Engine64") && path_val.contains(r"PhysX\Common"));
+    }
+
+    #[test]
+    fn uninstall_cleans_safe_manifest_physx_registry_roots() {
+        assert_eq!(
+            safe_physx_reg_root(r"HKLM\Software\AGEIA Technologies\PhysX_A32_Engines"),
+            Some(r"HKLM\SOFTWARE\AGEIA Technologies".to_string())
+        );
+        assert_eq!(
+            safe_physx_reg_root(r"HKLM\SOFTWARE\NVIDIA Corporation\PhysXEngineX\v2"),
+            Some(r"HKLM\SOFTWARE\NVIDIA Corporation\PhysXEngineX".to_string())
+        );
+        assert_eq!(safe_physx_reg_root(r"HKLM\SOFTWARE\NVIDIA Corporation"), None);
+        assert_eq!(safe_physx_reg_root(r"HKLM\SOFTWARE\NVIDIA Corporation\Display"), None);
+
+        let ops = crate::sys_ops::VirtualOps::new_empty();
+        let pkg = Path::new(r"C:\pkg");
+        ops.seed_file(
+            &pkg.join("PhysX").join("physx_manifest.json"),
+            br#"{"version":"9.26","copy_files":[],"registries":[{"view":"x64","key":"HKLM\\SOFTWARE\\NVIDIA Corporation\\PhysXEngineX\\Sub","value_name":"Ver","type":"REG_SZ","value":"9"},{"view":"x64","key":"HKLM\\SOFTWARE\\NVIDIA Corporation\\Display","value_name":"Keep","type":"REG_SZ","value":"1"}],"path_add":"${InstallLocation}\\Engine64"}"#,
+        );
+        uninstall_with_ops(&ops, Some(pkg));
+        let trace = ops.trace.borrow().join("\n");
+        assert!(trace.contains(r"REG_DEL_TREE[64] HKLM\SOFTWARE\NVIDIA Corporation\PhysXEngineX"), "{trace}");
+        assert!(!trace.contains(r"HKLM\SOFTWARE\NVIDIA Corporation\Display"), "{trace}");
     }
 }

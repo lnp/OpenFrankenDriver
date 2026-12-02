@@ -332,7 +332,7 @@ pub(super) unsafe fn paint_v12_showcase(hdc: HDC, st: &mut AppState, img_box: RE
             let env = spark_a.max(spark_b);
 
             let checker = if (r + c) % 2 == 0 { 0.04 } else { -0.04 } + (h1 - 0.5) * 0.08;
-            let drift = (t_sec * 1.35 + h1 * 6.283 + (c as f64) * 0.16 + (r as f64) * 0.21).sin() * 0.08;
+            let drift = (t_sec * 1.35 + h1 * std::f64::consts::TAU + (c as f64) * 0.16 + (r as f64) * 0.21).sin() * 0.08;
             let shade_mul = 0.88 + checker + drift + env * 0.46;
             let tint_boost = env * 28.0;
             let mx = rr.max(gg).max(bb_).max(1.0);

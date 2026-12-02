@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 
 pub use ofd_core::logging::{
     acquire_single_instance_mutex, get_live_log_text, log_file_path, log_line,
-    program_data_dir, reset_session_log,
+    program_data_dir, reset_session_log, sh_folder_path,
 };
-pub use ofd_core::win_types::{from_wide, to_wide};
+pub use ofd_core::win_types::to_wide;
 
 use ffi::*;
 
@@ -111,26 +111,11 @@ pub fn syswow_directory() -> PathBuf {
 }
 
 pub fn program_files_64() -> PathBuf {
-    std::env::var_os("ProgramW6432")
-        .or_else(|| std::env::var_os("ProgramFiles"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+    ofd_core::logging::program_files_64()
 }
 
 pub fn program_files_x86() -> PathBuf {
-    std::env::var_os("ProgramFiles(x86)")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"))
-}
-
-pub fn sh_folder_path(csidl: i32) -> Option<PathBuf> {
-    let mut buf = [0u16; 320];
-    let hr = unsafe { SHGetFolderPathW(std::ptr::null_mut(), csidl, std::ptr::null_mut(), 0, buf.as_mut_ptr()) };
-    if hr == 0 {
-        Some(PathBuf::from(from_wide(&buf)))
-    } else {
-        None
-    }
+    ofd_core::logging::program_files_x86()
 }
 
 pub fn sh_notify_path(path: &Path) {
@@ -192,4 +177,170 @@ pub fn reboot_system_now() -> bool {
         }
         ExitWindowsEx(EWX_REBOOT, 0x0002_0004 /* SHTDN_REASON_MAJOR_SOFTWARE | MINOR_INSTALLATION */) != 0
     }
+}
+
+fn format_upper_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02X}");
+    }
+    s
+}
+
+unsafe fn cert_context_sha1(ctx: *const c_void) -> Option<String> {
+    const CERT_SHA1_HASH_PROP_ID: u32 = 3;
+    if ctx.is_null() {
+        return None;
+    }
+    let mut len: u32 = 0;
+    if CertGetCertificateContextProperty(ctx, CERT_SHA1_HASH_PROP_ID, std::ptr::null_mut(), &mut len) == 0 || len == 0 || len > 64 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    if CertGetCertificateContextProperty(ctx, CERT_SHA1_HASH_PROP_ID, buf.as_mut_ptr(), &mut len) == 0 {
+        return None;
+    }
+    Some(format_upper_hex(&buf[..len as usize]))
+}
+
+fn read_cer_sha1_thumbprint(cer_path: &Path) -> Result<String, String> {
+    const CERT_QUERY_OBJECT_FILE: u32 = 1;
+    const CERT_QUERY_CONTENT_FLAG_CERT: u32 = 1 << 1;
+    const CERT_QUERY_FORMAT_FLAG_ALL: u32 = 0xE;
+
+    let w = to_wide(&cer_path.to_string_lossy());
+    let mut enc: u32 = 0;
+    let mut ctype: u32 = 0;
+    let mut ftype: u32 = 0;
+    let mut store: HANDLE = std::ptr::null_mut();
+    let mut msg: HANDLE = std::ptr::null_mut();
+    let mut ctx: *const c_void = std::ptr::null();
+    let ok = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            w.as_ptr() as *const c_void,
+            CERT_QUERY_CONTENT_FLAG_CERT,
+            CERT_QUERY_FORMAT_FLAG_ALL,
+            0,
+            &mut enc,
+            &mut ctype,
+            &mut ftype,
+            &mut store,
+            &mut msg,
+            &mut ctx,
+        )
+    };
+    if ok == 0 {
+        return Err(format!("Invalid X.509 certificate file: {}", cer_path.display()));
+    }
+    let hash = unsafe { cert_context_sha1(ctx) };
+    unsafe {
+        if !ctx.is_null() {
+            CertFreeCertificateContext(ctx);
+        }
+        if !store.is_null() {
+            CertCloseStore(store, 0);
+        }
+        if !msg.is_null() {
+            CryptMsgClose(msg);
+        }
+    }
+    hash.ok_or_else(|| format!("Failed reading SHA-1 thumbprint from {}", cer_path.display()))
+}
+
+fn collect_pkcs7_cert_sha1s(signed_file: &Path) -> Option<Vec<String>> {
+    const CERT_QUERY_OBJECT_FILE: u32 = 1;
+    const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED: u32 = 1 << 8;
+    const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED: u32 = 1 << 10;
+    const CERT_QUERY_FORMAT_FLAG_ALL: u32 = 0xE;
+
+    let w = to_wide(&signed_file.to_string_lossy());
+    let mut enc: u32 = 0;
+    let mut ctype: u32 = 0;
+    let mut ftype: u32 = 0;
+    let mut store: HANDLE = std::ptr::null_mut();
+    let mut msg: HANDLE = std::ptr::null_mut();
+    let mut ctx: *const c_void = std::ptr::null();
+    let ok = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            w.as_ptr() as *const c_void,
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED | CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_ALL,
+            0,
+            &mut enc,
+            &mut ctype,
+            &mut ftype,
+            &mut store,
+            &mut msg,
+            &mut ctx,
+        )
+    };
+    if ok == 0 || store.is_null() {
+        unsafe {
+            if !ctx.is_null() {
+                CertFreeCertificateContext(ctx);
+            }
+            if !store.is_null() {
+                CertCloseStore(store, 0);
+            }
+            if !msg.is_null() {
+                CryptMsgClose(msg);
+            }
+        }
+        return None;
+    }
+    let mut hashes = Vec::new();
+    unsafe {
+        let mut prev: *const c_void = std::ptr::null();
+        loop {
+            let cur = CertEnumCertificatesInStore(store, prev);
+            if cur.is_null() {
+                break;
+            }
+            if let Some(h) = cert_context_sha1(cur) {
+                hashes.push(h);
+            }
+            prev = cur;
+        }
+        if !ctx.is_null() {
+            CertFreeCertificateContext(ctx);
+        }
+        CertCloseStore(store, 0);
+        if !msg.is_null() {
+            CryptMsgClose(msg);
+        }
+    }
+    Some(hashes)
+}
+
+/// Verify `cer_path` is a valid X.509 cert matching BOTH `setup.exe` (when signed) and `catalog_path` (when signed),
+/// returning its uppercase SHA-1 thumbprint for ARP tracking & clean removal.
+pub fn verify_package_cer_and_thumbprint(cer_path: &Path, catalog_path: &Path) -> Result<Option<String>, String> {
+    let thumb = read_cer_sha1_thumbprint(cer_path)?;
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(exe_certs) = collect_pkcs7_cert_sha1s(&cur_exe) {
+            if !exe_certs.iter().any(|h| h == &thumb) {
+                return Err(format!(
+                    "Certificate mismatch: FrankenDriver.cer ({thumb}) is not part of setup.exe Authenticode signature."
+                ));
+            }
+        }
+    }
+    if catalog_path.is_file() {
+        let cat_certs = collect_pkcs7_cert_sha1s(catalog_path).ok_or_else(|| {
+            format!(
+                "Catalog signature is missing or invalid: {}",
+                catalog_path.display()
+            )
+        })?;
+        if !cat_certs.iter().any(|h| h == &thumb) {
+            return Err(format!(
+                "Certificate mismatch: FrankenDriver.cer ({thumb}) does not match {} signature.",
+                catalog_path.display()
+            ));
+        }
+    }
+    Ok(Some(thumb))
 }

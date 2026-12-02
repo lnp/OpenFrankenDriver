@@ -10,11 +10,98 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+fn make_test_app_state(
+    pkg_root: PathBuf,
+    meta: gpu::PackageMeta,
+    sys: gpu::SystemSummary,
+    avail: ComponentAvailability,
+    slides: Vec<crate::slides::SlideItem>,
+    now_ms: u64,
+) -> AppState {
+    AppState {
+        pkg_root,
+        meta,
+        sys,
+        avail,
+        opts: InstallOptions::default(),
+        slides,
+        slide_idx: 0,
+        slide_visual_pos: 0.0,
+        card_from_idx: 0,
+        card_to_idx: 0,
+        card_morph_t: 1.0,
+        card_morph_fwd: true,
+        showcase_rc: RECT::default(),
+        swipe_active: false,
+        swipe_start_x: 0.0,
+        swipe_start_y: 0.0,
+        swipe_dx: 0.0,
+        swipe_dy: 0.0,
+        swipe_max_dist: 0.0,
+        swipe_switched: false,
+        card_x: 0.0,
+        card_y: 0.0,
+        card_vx: 0.0,
+        card_vy: 0.0,
+        last_jelly_ms: now_ms,
+        last_paint_ms: now_ms,
+        showcase_dib: super::showcase_v12::ShowcaseDibCache::default(),
+        backbuf_bmp: std::ptr::null_mut(),
+        backbuf_w: 0,
+        backbuf_h: 0,
+        fonts: FontCache::default(),
+        dots_track_rc: RECT::default(),
+        dots_first_cx: 0.0,
+        dots_step_x: 0.0,
+        dots_dragging: false,
+        dots_hover_idx: None,
+        screen: Screen::Components,
+        dpi: 96,
+        last_work_w: 0,
+        last_work_h: 0,
+        hover: HitId::None,
+        hits: Vec::new(),
+        progress: 0,
+        status_text: String::new(),
+        install_report: None,
+        error_text: None,
+        uninstall_reboot: false,
+        uninstall_succeeded: false,
+        worker: Arc::new(Mutex::new(WorkerProgress {
+            percent: 0,
+            status: String::new(),
+            crt_lines: Vec::new(),
+            install_res: None,
+            uninstall_res: None,
+        })),
+        window_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        should_reboot_on_exit: false,
+        started_in_uninstall: false,
+        crt_tab: 0,
+        crt_stream: String::new(),
+        crt_stream_epoch: 0,
+        crt_char_phases: Vec::new(),
+        crt_revealed_chars: 0,
+        crt_wrap_cache_key: (usize::MAX, 0, 0, 0),
+        crt_wrap_cache: Vec::new(),
+        crt_blink_on: true,
+        install_start_ms: None,
+        install_end_ms: None,
+        copied_until_ms: 0,
+        anim_start_ms: now_ms,
+        morph_start_ms: 0,
+        morph_from_idx: 0,
+        morph_to_idx: 0,
+        stage_fx_variant: 1,
+        cat: CatState::new(now_ms),
+    }
+}
+
 #[test]
 fn bold_stage_words_fit_60_cols_and_anvil_settles() {
     for word in [
-        "ЭТАП", "КОМПОНЕНТЫ", "УСТАНОВКА", "ГОТОВО", "ПОДГОТОВКА", "УДАЛЕНИЕ",
-        "STAGE", "COMPONENTS", "INSTALLING", "COMPLETE", "PREPARING", "UNINSTALL",
+        "ЭТАП", "КОМПОНЕНТЫ", "УСТАНОВКА", "ГОТОВО", "ПОДГОТОВКА", "УДАЛЕНИЕ", "ОШИБКА",
+        "STAGE", "COMPONENTS", "INSTALLING", "COMPLETE", "PREPARING", "UNINSTALL", "ERROR",
     ] {
         let g = rasterize_bold_word(word);
         assert!(g.w > 0 && g.w <= MAX_STAGE_WORD_COLS, "{word} width {} exceeds 60", g.w);
@@ -26,25 +113,6 @@ fn bold_stage_words_fit_60_cols_and_anvil_settles() {
 #[test]
 #[ignore]
 fn render_three_stage_screenshots() {
-    #[repr(C)]
-    struct BitmapInfoHeader {
-        bi_size: u32,
-        bi_width: i32,
-        bi_height: i32,
-        bi_planes: u16,
-        bi_bit_count: u16,
-        bi_compression: u32,
-        bi_size_image: u32,
-        bi_x_pels: i32,
-        bi_y_pels: i32,
-        bi_clr_used: u32,
-        bi_clr_important: u32,
-    }
-    #[repr(C)]
-    struct BitmapInfo {
-        bmi_header: BitmapInfoHeader,
-        bmi_colors: [u32; 3],
-    }
     extern "system" {
         fn GetDC(hwnd: HWND) -> HDC;
         fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
@@ -116,85 +184,10 @@ fn render_three_stage_screenshots() {
             slides.swap(0, pos);
         }
 
-        let mut st = AppState {
-            pkg_root,
-            meta,
-            sys,
-            opts: InstallOptions::default(),
-            slides,
-            slide_idx: 0,
-            slide_visual_pos: 0.0,
-            card_from_idx: 0,
-            card_to_idx: 0,
-            card_morph_t: 1.0,
-            card_morph_fwd: true,
-            showcase_rc: RECT::default(),
-            swipe_active: false,
-            swipe_start_x: 0.0,
-            swipe_start_y: 0.0,
-            swipe_dx: 0.0,
-            swipe_dy: 0.0,
-            swipe_max_dist: 0.0,
-            swipe_switched: false,
-            card_x: 0.0,
-            card_y: 0.0,
-            card_vx: 0.0,
-            card_vy: 0.0,
-            last_jelly_ms: now_ms,
-            last_paint_ms: now_ms,
-            showcase_dib: super::showcase_v12::ShowcaseDibCache::default(),
-            dots_track_rc: RECT::default(),
-            dots_first_cx: 0.0,
-            dots_step_x: 0.0,
-            dots_dragging: false,
-            dots_hover_idx: None,
-            screen: Screen::Components,
-            dpi: 96,
-            last_work_w: 0,
-            last_work_h: 0,
-            hover: HitId::None,
-            hits: Vec::new(),
-            progress: 0,
-            status_text: String::new(),
-            install_report: None,
-            error_text: None,
-            uninstall_reboot: false,
-            uninstall_succeeded: false,
-            worker: Arc::new(Mutex::new(WorkerProgress {
-                percent: 0,
-                status: String::new(),
-                crt_lines: Vec::new(),
-                install_res: None,
-                uninstall_res: None,
-            })),
-            window_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            should_reboot_on_exit: false,
-            started_in_uninstall: false,
-            crt_tab: 0,
-            crt_lines: vec![
-                "[INF] Проверка пакета 621.40 ok".to_string(),
-                "[DEV] PCI\\VEN_10DE обнаружен".to_string(),
-                "[SYS] Запуск nv_dispwi.inf".to_string(),
-                "[DRV] Копирование OpenFranken...".to_string(),
-                "[EXT] Установка PhysX 9.23".to_string(),
-            ],
-            crt_stream: "[INF] Проверка пакета 621.40 ok / [DEV] PCI\\VEN_10DE обнаружен / [SYS] Запуск nv_dispi.inf / [DRV] Копирование OpenFranken... / [EXT] Установка PhysX 9.23".to_string(),
-            crt_stream_epoch: 0,
-            crt_char_phases: Vec::new(),
-            crt_revealed_chars: 0,
-            crt_wrap_cache_key: (usize::MAX, 0, 0, 0),
-            crt_wrap_cache: Vec::new(),
-            crt_blink_on: true,
-            install_start_ms: None,
-            install_end_ms: None,
-            copied_until_ms: 0,
-            anim_start_ms: now_ms.saturating_sub(3_200),
-            morph_start_ms: 0,
-            morph_from_idx: 0,
-            morph_to_idx: 0,
-            stage_fx_variant: 1,
-            cat: CatState::new(now_ms),
-        };
+        let avail = ComponentAvailability::detect(&pkg_root);
+        let mut st = make_test_app_state(pkg_root, meta, sys, avail, slides, now_ms);
+        st.crt_stream = "[INF] Проверка пакета 621.40 ok / [DEV] PCI\\VEN_10DE обнаружен / [SYS] Запуск nv_dispi.inf / [DRV] Копирование OpenFranken... / [EXT] Установка PhysX 9.23".to_string();
+        st.anim_start_ms = now_ms.saturating_sub(3_200);
 
         let save_bmp = |path: PathBuf, ptr: *const u8| {
             let pixel_bytes = (cw as usize) * (ch as usize) * 4;
@@ -325,25 +318,6 @@ fn render_three_stage_screenshots() {
 #[test]
 #[ignore]
 fn render_all_showcase_covers() {
-    #[repr(C)]
-    struct BitmapInfoHeader {
-        bi_size: u32,
-        bi_width: i32,
-        bi_height: i32,
-        bi_planes: u16,
-        bi_bit_count: u16,
-        bi_compression: u32,
-        bi_size_image: u32,
-        bi_x_pels: i32,
-        bi_y_pels: i32,
-        bi_clr_used: u32,
-        bi_clr_important: u32,
-    }
-    #[repr(C)]
-    struct BitmapInfo {
-        bmi_header: BitmapInfoHeader,
-        bmi_colors: [u32; 3],
-    }
     extern "system" {
         fn GetDC(hwnd: HWND) -> HDC;
         fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
@@ -412,79 +386,16 @@ fn render_all_showcase_covers() {
         let sys = gpu::detect_system_summary(&meta);
         let now_ms = win32::tick_count();
 
-        let mut st = AppState {
-            pkg_root,
-            meta,
-            sys,
-            opts: InstallOptions::default(),
-            slides,
-            slide_idx: 0,
-            slide_visual_pos: 0.0,
-            card_from_idx: 0,
-            card_to_idx: 0,
-            card_morph_t: 1.0,
-            card_morph_fwd: true,
-            showcase_rc: RECT::default(),
-            swipe_active: false,
-            swipe_start_x: 0.0,
-            swipe_start_y: 0.0,
-            swipe_dx: 0.0,
-            swipe_dy: 0.0,
-            swipe_max_dist: 0.0,
-            swipe_switched: false,
-            card_x: 0.0,
-            card_y: 0.0,
-            card_vx: 0.0,
-            card_vy: 0.0,
-            last_jelly_ms: now_ms,
-            last_paint_ms: now_ms,
-            showcase_dib: super::showcase_v12::ShowcaseDibCache::default(),
-            dots_track_rc: RECT::default(),
-            dots_first_cx: 0.0,
-            dots_step_x: 0.0,
-            dots_dragging: false,
-            dots_hover_idx: None,
-            screen: Screen::Installing,
-            dpi: 96,
-            last_work_w: 0,
-            last_work_h: 0,
-            hover: HitId::None,
-            hits: Vec::new(),
-            progress: 64,
-            status_text: "Установка видеодрайвера NVIDIA (pnputil /add-driver)...".to_string(),
-            install_report: None,
-            error_text: None,
-            uninstall_reboot: false,
-            uninstall_succeeded: false,
-            worker: Arc::new(Mutex::new(WorkerProgress {
-                percent: 64,
-                status: String::new(),
-                crt_lines: Vec::new(),
-                install_res: None,
-                uninstall_res: None,
-            })),
-            window_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            should_reboot_on_exit: false,
-            started_in_uninstall: false,
-            crt_tab: 1,
-            crt_lines: Vec::new(),
-            crt_stream: String::new(),
-            crt_stream_epoch: 0,
-            crt_char_phases: Vec::new(),
-            crt_revealed_chars: 0,
-            crt_wrap_cache_key: (usize::MAX, 0, 0, 0),
-            crt_wrap_cache: Vec::new(),
-            crt_blink_on: true,
-            install_start_ms: Some(now_ms.saturating_sub(28_000)),
-            install_end_ms: None,
-            copied_until_ms: 0,
-            anim_start_ms: now_ms.saturating_sub(3_200),
-            morph_start_ms: 0,
-            morph_from_idx: 1,
-            morph_to_idx: 1,
-            stage_fx_variant: 1,
-            cat: CatState::new(now_ms),
-        };
+        let avail = ComponentAvailability::detect(&pkg_root);
+        let mut st = make_test_app_state(pkg_root, meta, sys, avail, slides, now_ms);
+        st.screen = Screen::Installing;
+        st.progress = 64;
+        st.status_text = "Установка видеодрайвера NVIDIA (pnputil /add-driver)...".to_string();
+        st.crt_tab = 1;
+        st.install_start_ms = Some(now_ms.saturating_sub(28_000));
+        st.anim_start_ms = now_ms.saturating_sub(3_200);
+        st.morph_from_idx = 1;
+        st.morph_to_idx = 1;
         st.push_crt_tokens(&["CERT[Root]=0x0".to_string(), "APPX NVCPL: none".to_string()], 0);
         st.push_crt_tokens(&["MATCH.INF=>nv_dispi.inf".to_string(), "PNP.MOUNT:+oem3.inf[0x0]".to_string()], 1);
         st.push_crt_tokens(&["HDA.PNP:nvhda.inf".to_string()], 2);
@@ -571,7 +482,6 @@ fn dot_scrubbing_snaps_nearest_and_clamps() {
             title: format!("T{i}"),
             quote: "q".to_string(),
             author: String::new(),
-            slide_file: String::new(),
             kind: "classic".to_string(),
             pinned: false,
             cols: 0,
@@ -579,79 +489,19 @@ fn dot_scrubbing_snaps_nearest_and_clamps() {
             grid: Vec::new(),
         })
         .collect();
-    let mut st = AppState {
-        pkg_root: PathBuf::from("."),
-        meta: gpu::PackageMeta::default(),
-        sys: gpu::detect_system_summary(&gpu::PackageMeta::default()),
-        opts: InstallOptions::default(),
+    let meta = gpu::PackageMeta::default();
+    let sys = gpu::detect_system_summary(&meta);
+    let mut st = make_test_app_state(
+        PathBuf::from("."),
+        meta,
+        sys,
+        ComponentAvailability::default(),
         slides,
-        slide_idx: 0,
-        slide_visual_pos: 0.0,
-        card_from_idx: 0,
-        card_to_idx: 0,
-        card_morph_t: 1.0,
-        card_morph_fwd: true,
-        showcase_rc: RECT::default(),
-        swipe_active: false,
-        swipe_start_x: 0.0,
-        swipe_start_y: 0.0,
-        swipe_dx: 0.0,
-        swipe_dy: 0.0,
-        swipe_max_dist: 0.0,
-        swipe_switched: false,
-        card_x: 0.0,
-        card_y: 0.0,
-        card_vx: 0.0,
-        card_vy: 0.0,
-        last_jelly_ms: now_ms,
-        last_paint_ms: now_ms,
-        showcase_dib: super::showcase_v12::ShowcaseDibCache::default(),
-        dots_track_rc: RECT::default(),
-        dots_first_cx: 500.0,
-        dots_step_x: 12.0,
-        dots_dragging: false,
-        dots_hover_idx: None,
-        screen: Screen::Installing,
-        dpi: 96,
-        last_work_w: 0,
-        last_work_h: 0,
-        hover: HitId::None,
-        hits: Vec::new(),
-        progress: 0,
-        status_text: String::new(),
-        install_report: None,
-        error_text: None,
-        uninstall_reboot: false,
-        uninstall_succeeded: false,
-        worker: Arc::new(Mutex::new(WorkerProgress {
-            percent: 0,
-            status: String::new(),
-            crt_lines: Vec::new(),
-            install_res: None,
-            uninstall_res: None,
-        })),
-        window_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        should_reboot_on_exit: false,
-        started_in_uninstall: false,
-        crt_tab: 0,
-        crt_lines: Vec::new(),
-        crt_stream: String::new(),
-        crt_stream_epoch: 0,
-        crt_char_phases: Vec::new(),
-        crt_revealed_chars: 0,
-        crt_wrap_cache_key: (usize::MAX, 0, 0, 0),
-        crt_wrap_cache: Vec::new(),
-        crt_blink_on: true,
-        install_start_ms: None,
-        install_end_ms: None,
-        copied_until_ms: 0,
-        anim_start_ms: now_ms,
-        morph_start_ms: 0,
-        morph_from_idx: 0,
-        morph_to_idx: 0,
-        stage_fx_variant: 1,
-        cat: CatState::new(now_ms),
-    };
+        now_ms,
+    );
+    st.screen = Screen::Installing;
+    st.dots_first_cx = 500.0;
+    st.dots_step_x = 12.0;
     assert_eq!(st.dot_index_for_x(400), 0);
     assert_eq!(st.dot_index_for_x(505), 0); // +5px from dot 0 -> snaps to dot 0
     assert_eq!(st.dot_index_for_x(507), 1); // +7px from dot 0 (closer to 512) -> snaps to dot 1
@@ -704,4 +554,48 @@ fn desk_geometry_and_hit_test_scale_consistently_across_dpi() {
     assert_eq!(super::hit_test(&hits, 50, 35), HitId::BtnCopyLog);
     assert_eq!(super::hit_test(&hits, 5, 35), HitId::None);
     assert_eq!(super::showcase_v12::dib_rgb(0x76, 0xB9, 0x00), 0x0076_B900);
+}
+
+#[test]
+fn component_availability_detects_missing_optional_dirs() {
+    let root = std::env::temp_dir().join("ofd_ui_avail_test");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("Display.NVCPL")).unwrap();
+    std::fs::create_dir_all(root.join("PhysX")).unwrap();
+    std::fs::write(root.join("PhysX").join("physx_manifest.json"), "{}").unwrap();
+
+    let avail = ComponentAvailability::detect(&root);
+    assert!(avail.nvcpl);
+    assert!(!avail.hdaudio);
+    assert!(avail.physx);
+    assert!(!avail.nvpi);
+    assert!(!avail.vcpp);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn current_crt_phase_tracks_nvcpl_and_step9_cleanly() {
+    let meta = gpu::PackageMeta::default();
+    let sys = gpu::detect_system_summary(&meta);
+    let mut st = make_test_app_state(
+        PathBuf::from("."),
+        meta,
+        sys,
+        ComponentAvailability::default(),
+        Vec::new(),
+        0,
+    );
+    st.screen = Screen::Installing;
+    for (pct, exp) in [(5, 0), (32, 1), (64, 2), (75, 3), (90, 4), (97, 5), (100, 6)] {
+        st.progress = pct;
+        assert_eq!(st.current_crt_phase(), exp, "pct={pct} with nvcpl=true");
+    }
+    st.opts.install_nvcpl = false;
+    st.progress = 90;
+    assert_eq!(st.current_crt_phase(), 3);
+    st.progress = 97;
+    assert_eq!(st.current_crt_phase(), 5);
+    st.progress = 100;
+    assert_eq!(st.current_crt_phase(), 6);
 }

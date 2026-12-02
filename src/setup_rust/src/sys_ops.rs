@@ -51,7 +51,8 @@ pub trait SystemOps {
     fn remove_phantom_nvidia_devices(&self) -> usize;
     fn remove_dangling_root_devices(&self, prefixes: &[&str]) -> usize;
     fn resolve_driver_store_location(&self, inf_path: &str) -> Option<PathBuf>;
-    fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]);
+    fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]) -> bool;
+    fn verify_package_cert(&self, cer: &Path, catalog: &Path) -> Result<Option<String>, String>;
 
     fn select_display_inf(
         &self,
@@ -62,8 +63,8 @@ pub trait SystemOps {
         catalog_file: &str,
     ) -> PathBuf;
     fn snapshot_oem_infs(&self, windows_inf_dir: &Path) -> BTreeSet<String>;
-    fn find_nvidia_oem_infs(&self, windows_inf_dir: &Path) -> Vec<String>;
-    fn find_nvidia_display_oem_infs(&self, windows_inf_dir: &Path) -> Vec<String>;
+    fn find_nvidia_oem_infs(&self, windows_inf_dir: &Path, markers: &[String]) -> Vec<String>;
+    fn find_nvidia_display_oem_infs(&self, windows_inf_dir: &Path, markers: &[String]) -> Vec<String>;
 
     fn sh_folder_path(&self, csidl: i32) -> Option<PathBuf>;
     fn program_files_64(&self) -> PathBuf;
@@ -187,8 +188,11 @@ impl SystemOps for LiveWin32Ops {
     fn resolve_driver_store_location(&self, inf_path: &str) -> Option<PathBuf> {
         win32::resolve_driver_store_location(inf_path)
     }
-    fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]) {
-        win32::uninstall_msi_by_upgrade_codes(codes);
+    fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]) -> bool {
+        win32::uninstall_msi_by_upgrade_codes(codes)
+    }
+    fn verify_package_cert(&self, cer: &Path, catalog: &Path) -> Result<Option<String>, String> {
+        win32::verify_package_cer_and_thumbprint(cer, catalog)
     }
 
     fn select_display_inf(
@@ -204,11 +208,11 @@ impl SystemOps for LiveWin32Ops {
     fn snapshot_oem_infs(&self, windows_inf_dir: &Path) -> BTreeSet<String> {
         gpu::snapshot_oem_infs(windows_inf_dir)
     }
-    fn find_nvidia_oem_infs(&self, windows_inf_dir: &Path) -> Vec<String> {
-        gpu::find_nvidia_oem_infs(windows_inf_dir)
+    fn find_nvidia_oem_infs(&self, windows_inf_dir: &Path, markers: &[String]) -> Vec<String> {
+        gpu::find_nvidia_oem_infs(windows_inf_dir, markers)
     }
-    fn find_nvidia_display_oem_infs(&self, windows_inf_dir: &Path) -> Vec<String> {
-        gpu::find_nvidia_display_oem_infs(windows_inf_dir)
+    fn find_nvidia_display_oem_infs(&self, windows_inf_dir: &Path, markers: &[String]) -> Vec<String> {
+        gpu::find_nvidia_display_oem_infs(windows_inf_dir, markers)
     }
 
     fn sh_folder_path(&self, csidl: i32) -> Option<PathBuf> {
@@ -249,6 +253,13 @@ impl SystemOps for LiveWin32Ops {
         fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))
     }
     fn copy_file(&self, src: &Path, dst: &Path) -> Result<u64, String> {
+        if let Ok(meta) = fs::metadata(dst) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(dst, perms);
+            }
+        }
         ofd_core::retry::retry_io(|| fs::copy(src, dst))
             .map_err(|e| format!("{} -> {}: {e}", src.display(), dst.display()))
     }
@@ -658,8 +669,16 @@ impl SystemOps for VirtualOps {
     fn resolve_driver_store_location(&self, inf_path: &str) -> Option<PathBuf> {
         self.driver_store_dirs.borrow().get(&inf_path.to_ascii_lowercase()).cloned()
     }
-    fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]) {
+    fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]) -> bool {
         self.trace.borrow_mut().push(format!("UNINSTALL_MSI {:?}", codes));
+        false
+    }
+    fn verify_package_cert(&self, cer: &Path, _catalog: &Path) -> Result<Option<String>, String> {
+        if self.path_is_file(cer) {
+            Ok(Some("0000000000000000000000000000000000000000".to_string()))
+        } else {
+            Err(format!("Certificate not found: {}", cer.display()))
+        }
     }
 
     fn select_display_inf(
@@ -680,10 +699,10 @@ impl SystemOps for VirtualOps {
     fn snapshot_oem_infs(&self, _windows_inf_dir: &Path) -> BTreeSet<String> {
         self.oem_infs.borrow().clone()
     }
-    fn find_nvidia_oem_infs(&self, _windows_inf_dir: &Path) -> Vec<String> {
+    fn find_nvidia_oem_infs(&self, _windows_inf_dir: &Path, _markers: &[String]) -> Vec<String> {
         self.nv_oem_infs.borrow().clone()
     }
-    fn find_nvidia_display_oem_infs(&self, _windows_inf_dir: &Path) -> Vec<String> {
+    fn find_nvidia_display_oem_infs(&self, _windows_inf_dir: &Path, _markers: &[String]) -> Vec<String> {
         self.nv_display_oems.borrow().clone()
     }
 

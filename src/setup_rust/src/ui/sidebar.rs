@@ -34,6 +34,28 @@ pub(super) fn creeper_mosaic_rgb(c: i32, r: i32, t: f64) -> u32 {
     )
 }
 
+pub(super) fn error_mosaic_rgb(c: i32, r: i32, t: f64) -> u32 {
+    let base_tick = (t * 1.7).floor();
+    let sub = t * 1.7 - base_tick;
+    let seed = hash2_u32(c * 3 + r * 5, 29);
+    let (br, bg, bb) = if seed > 0.68 {
+        (226.0, 68.0, 74.0)
+    } else if seed < 0.26 {
+        (136.0, 28.0, 34.0)
+    } else {
+        (184.0, 44.0, 50.0)
+    };
+    let sp_hash = hash2_u32(c + (base_tick as i32) * 13, r + (base_tick as i32) * 7);
+    let env = if sp_hash > 0.81 { (sub * std::f64::consts::PI).sin() } else { 0.0 };
+    let scale = 0.94 + env * 0.30;
+    let lift = env * 22.0;
+    rgb(
+        clamp_u8(br * scale + lift * 0.9),
+        clamp_u8(bg * scale + lift * 0.4),
+        clamp_u8(bb * scale + lift * 0.4),
+    )
+}
+
 pub(super) fn steel_mosaic_rgb(c: i32, r: i32, t: f64) -> u32 {
     let seed = hash2_u32(c * 5 + r * 3, 41);
     let pulse = 0.5 + 0.5 * (t * 1.5 + seed * std::f64::consts::TAU).sin();
@@ -336,7 +358,7 @@ pub(super) unsafe fn draw_stage_snapshot(
     let rx_start = ex + ew + st.s(7);
 
     let phase_mode = screen_phase_mode(word_idx);
-    let eff_p = if phase_mode == 2 {
+    let eff_p = if phase_mode == 2 || phase_mode == 3 {
         1.0
     } else if phase_mode == 1 {
         progress_f.clamp(0.0, 1.0)
@@ -398,6 +420,8 @@ pub(super) unsafe fn draw_stage_snapshot(
                     comp_mosaic_rgb(px / 3, ri * 3 + 1)
                 } else if phase_mode == 2 {
                     creeper_mosaic_rgb(px / 3, ri * 3 + 1, t)
+                } else if phase_mode == 3 {
+                    error_mosaic_rgb(px / 3, ri * 3 + 1, t)
                 } else {
                     let d_edge = fill_x - (px as f64);
                     if d_edge >= 0.0 {
@@ -429,6 +453,8 @@ pub(super) unsafe fn draw_stage_snapshot(
                 comp_mosaic_rgb(c as i32, r as i32)
             } else if phase_mode == 2 {
                 creeper_mosaic_rgb(c as i32, r as i32, t)
+            } else if phase_mode == 3 {
+                error_mosaic_rgb(c as i32, r as i32, t)
             } else {
                 let d_edge = fill_x - (px as f64);
                 if d_edge >= 0.0 {
@@ -481,6 +507,8 @@ pub(super) unsafe fn draw_stage_snapshot(
             let dist_edge = eff_fill - (gc as f64);
             let col = if phase_mode == 2 {
                 creeper_mosaic_rgb(gc, r as i32, t)
+            } else if phase_mode == 3 {
+                error_mosaic_rgb(gc, r as i32, t)
             } else if phase_mode == 1 {
                 if dist_edge >= 0.0 {
                     if dist_edge < 1.9 {
@@ -505,7 +533,7 @@ pub(super) unsafe fn draw_stage_block(hdc: HDC, st: &AppState, sb_w: i32, stage_
     const SHOCK_DECAY_MS: u64 = 600;
     let y0 = stage_rc.top;
     let box_h = stage_rc.h();
-    let cur_idx = screen_to_word_idx(st.screen);
+    let cur_idx = screen_to_word_idx(st.screen, st.error_text.is_some());
     let prog = (st.progress.min(100) as f64) / 100.0;
 
     let saved = SaveDC(hdc);
@@ -526,7 +554,7 @@ pub(super) unsafe fn draw_stage_block(hdc: HDC, st: &AppState, sb_w: i32, stage_
     } else {
         let u = (elapsed_morph as f64) / (MORPH_DUR_MS as f64);
         let split_at = 0.42;
-        let to_p = if st.morph_to_idx == 2 { 1.0 } else { prog };
+        let to_p = if st.morph_to_idx == 2 || st.morph_to_idx == 5 { 1.0 } else { prog };
         let from_p = if st.morph_from_idx == 1 || st.morph_from_idx == 4 { 1.0 } else { 0.0 };
 
         if u < split_at {
@@ -725,7 +753,6 @@ pub(super) unsafe fn paint_sidebar(hdc: HDC, st: &mut AppState, sb_w: i32, ch: i
         draw_square_box(hdc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, rgb(241, 95, 44), COL_TEXT);
         let f_egg = make_font(st, 11, FW_BOLD, false);
         draw_text(hdc, "♥ BOOSTY: boosty.to/defrag!", RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, f_egg, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        DeleteObject(f_egg as HGDIOBJ);
     }
 }
 
@@ -798,7 +825,17 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
 
         draw_shatterable_line(hdc, st, 100, cx0, ly, lh, "> GPU:", f_log, COL_CRT_DIM, cx1);
         ly += st.s(16);
-        draw_shatterable_line(hdc, st, 101, cx0, ly, st.s(18), &gpu_text, f_log, COL_CRT_PH, cx1);
+        let char_w = text_width(hdc, f_log, "W").max(5);
+        let max_chars = ((cx1 - cx0) / char_w).max(12) as usize;
+        let gpu_chars: Vec<char> = gpu_text.chars().collect();
+        if gpu_chars.len() <= max_chars {
+            draw_shatterable_line(hdc, st, 101, cx0, ly, st.s(16), &gpu_text, f_log, COL_CRT_PH, cx1);
+        } else {
+            let line1: String = gpu_chars[..max_chars].iter().collect();
+            let line2: String = gpu_chars[max_chars..].iter().collect();
+            draw_shatterable_line(hdc, st, 101, cx0, ly, st.s(16), &line1, f_log, COL_CRT_PH, cx1);
+            draw_shatterable_line(hdc, st, 107, cx0, ly + st.s(15), st.s(16), &line2, f_log, COL_CRT_PH, cx1);
+        }
         ly += st.s(36);
 
         draw_shatterable_line(hdc, st, 102, cx0, ly, lh, "> DRIVER:", f_log, COL_CRT_DIM, cx1);
@@ -806,10 +843,12 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
         draw_shatterable_line(hdc, st, 103, cx0, ly, st.s(18), &cur_drv, f_log, COL_CRT_PH, cx1);
         ly += st.s(26);
 
-        draw_shatterable_line(hdc, st, 104, cx0, ly, lh, "> DISK SPACE:", f_log, COL_CRT_DIM, cx1);
-        ly += st.s(16);
-        let unit = tr("ГБ", "GB");
-        draw_shatterable_line(hdc, st, 105, cx0, ly, st.s(18), &format!("~{est_gb:.1} {unit}"), f_log, COL_CRT_PH, cx1);
+        if !st.started_in_uninstall && !matches!(st.screen, Screen::UninstallConfirm | Screen::Uninstalling | Screen::UninstallDone) {
+            draw_shatterable_line(hdc, st, 104, cx0, ly, lh, "> DISK SPACE:", f_log, COL_CRT_DIM, cx1);
+            ly += st.s(16);
+            let unit = tr("ГБ", "GB");
+            draw_shatterable_line(hdc, st, 105, cx0, ly, st.s(18), &format!("~{est_gb:.1} {unit}"), f_log, COL_CRT_PH, cx1);
+        }
 
         let prompt = if st.crt_blink_on { ">_" } else { ">" };
         draw_shatterable_line(hdc, st, 106, cx0, crt.bottom - st.s(22), st.s(16), prompt, f_tab, COL_GREEN, cx1);
@@ -827,18 +866,25 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
                 items.push((2, format!("HD Audio {}", st.meta.hdaudio_version)));
             }
             if st.opts.install_physx || st.opts.install_nvpi || st.opts.install_vcpp {
-                items.push((3, "PhysX + VC++ / ARP".to_string()));
+                items.push((3, "PhysX + NVPI + VC++".to_string()));
             }
             if st.opts.install_nvcpl {
                 items.push((4, tr("Панель NVCPL (Win32)", "Control Panel (Win32)").to_string()));
             }
+            items.push((5, tr("Регистрация / ARP", "ARP / System Config").to_string()));
 
             for (idx, (p_id, label)) in items.iter().enumerate() {
-                let is_active = *p_id == active_phase && matches!(st.screen, Screen::Installing);
+                let has_err = st.error_text.is_some();
+                let is_failed = has_err && *p_id == active_phase;
+                let is_active = !has_err && *p_id == active_phase && matches!(st.screen, Screen::Installing);
                 if is_active {
                     fill_rect(hdc, RECT { left: crt.left + st.s(2), top: ly - st.s(1), right: crt.right - st.s(2), bottom: ly + line_h - st.s(1) }, rgb(13, 37, 20));
+                } else if is_failed {
+                    fill_rect(hdc, RECT { left: crt.left + st.s(2), top: ly - st.s(1), right: crt.right - st.s(2), bottom: ly + line_h - st.s(1) }, rgb(48, 16, 18));
                 }
-                let (mark, col) = if *p_id < active_phase {
+                let (mark, col) = if is_failed {
+                    ("!", rgb(226, 68, 74))
+                } else if *p_id < active_phase {
                     ("✓", rgb(56, 124, 72))
                 } else if is_active {
                     (" ", rgb(66, 255, 122))
@@ -872,6 +918,7 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
         let avail_h = (crt.bottom - st.s(4) - ly).max(line_h);
         let max_lines = (avail_h / line_h).max(1) as usize;
         let max_w = (cx1 - cx0).max(40);
+        let safe_max_w = ((sb_w - st.s(132)).min(cx1) - cx0).max(st.s(40));
         let cursor_w = text_width(hdc, f_log, "_");
 
         let total_chars = st.crt_stream.chars().count();
@@ -893,27 +940,43 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
                     .unwrap_or(st.crt_stream.len());
                 let stream = &st.crt_stream[..end_byte];
                 let limit_w = max_w.saturating_sub(cursor_w);
+                let safe_limit_w = safe_max_w.saturating_sub(cursor_w);
                 let char_w = text_width(hdc, f_log, "W").max(5);
-                let mut wrapped: Vec<Vec<(char, u8)>> = Vec::new();
-                let mut cur: Vec<(char, u8)> = Vec::new();
-                let mut est_w = 0i32;
-                for (ci, ch) in stream.chars().enumerate() {
-                    let ph = st.crt_char_phases.get(ci).copied().unwrap_or(active_phase);
-                    if est_w + char_w > limit_w && !cur.is_empty() {
-                        wrapped.push(cur);
-                        cur = Vec::new();
-                        est_w = 0;
-                        if ch != ' ' {
-                            cur.push((ch, ph));
+                let safe_rows_from_bottom = (((crt.bottom - (ch - st.s(86))) / line_h) + 1).max(0) as usize;
+                let wrap_tokens = |tokens: &[(char, u8)], w_lim: i32| -> Vec<Vec<(char, u8)>> {
+                    let mut lines_out: Vec<Vec<(char, u8)>> = Vec::new();
+                    let mut cur: Vec<(char, u8)> = Vec::new();
+                    let mut est_w = 0i32;
+                    for &(ch_c, ph) in tokens {
+                        if est_w + char_w > w_lim && !cur.is_empty() {
+                            lines_out.push(cur);
+                            cur = Vec::new();
+                            est_w = 0;
+                            if ch_c != ' ' {
+                                cur.push((ch_c, ph));
+                                est_w += char_w;
+                            }
+                        } else if !(cur.is_empty() && ch_c == ' ') {
+                            cur.push((ch_c, ph));
                             est_w += char_w;
                         }
-                    } else if !(cur.is_empty() && ch == ' ') {
-                        cur.push((ch, ph));
-                        est_w += char_w;
                     }
-                }
-                if !cur.is_empty() || wrapped.is_empty() {
-                    wrapped.push(cur);
+                    if !cur.is_empty() || lines_out.is_empty() {
+                        lines_out.push(cur);
+                    }
+                    lines_out
+                };
+                let all_toks: Vec<(char, u8)> = stream
+                    .chars()
+                    .enumerate()
+                    .map(|(ci, ch_c)| (ch_c, st.crt_char_phases.get(ci).copied().unwrap_or(active_phase)))
+                    .collect();
+                let mut wrapped = wrap_tokens(&all_toks, limit_w);
+                // Re-wrap the bottom rows that sit beside the sleeping cat silhouette using `safe_limit_w`.
+                if safe_rows_from_bottom > 0 && wrapped.len() > safe_rows_from_bottom && safe_limit_w < limit_w {
+                    let split_at = wrapped.len().saturating_sub(safe_rows_from_bottom);
+                    let tail_toks: Vec<(char, u8)> = wrapped.drain(split_at..).flatten().collect();
+                    wrapped.extend(wrap_tokens(&tail_toks, safe_limit_w));
                 }
                 st.crt_wrap_cache = wrapped;
                 st.crt_wrap_cache_key = cache_key;
@@ -951,12 +1014,7 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
                 draw_shatterable_glyphs(hdc, st, 300 + idx, cx0, ly, line_h, &row_glyphs, font, pc_safe_right);
                 ly += line_h;
             }
-            DeleteObject(f_log_bold as HGDIOBJ);
         }
-    }
-
-    for f in [f_tab, f_log] {
-        DeleteObject(f as HGDIOBJ);
     }
 }
 

@@ -3,11 +3,57 @@
 
 #![allow(non_camel_case_types, non_snake_case, clippy::upper_case_acronyms)]
 
+pub mod text {
+    //! Shared UTF-16LE / UTF-8 decoding helpers for INFs and Windows console streams.
+
+    /// Decode bytes as UTF-16LE if BOM (`0xFF 0xFE`) or odd-byte NUL heuristic matches.
+    pub fn decode_utf16le_prefix(bytes: &[u8]) -> Option<String> {
+        if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+            let u16s: Vec<u16> = bytes[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return Some(String::from_utf16_lossy(&u16s));
+        }
+        if (bytes.len() >= 8 && bytes[1] == 0 && bytes[3] == 0)
+            || (bytes.len() >= 2
+                && bytes.len() % 2 == 0
+                && bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count() > bytes.len() / 4)
+        {
+            let u16s: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return Some(String::from_utf16_lossy(&u16s));
+        }
+        None
+    }
+
+    pub fn decode_utf16le_or_utf8(bytes: &[u8]) -> String {
+        decode_utf16le_prefix(bytes).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    /// Strip `;` INF comments outside double quotes and trim surrounding whitespace.
+    pub fn strip_inf_comment(line: &str) -> &str {
+        let mut in_quotes = false;
+        for (idx, b) in line.bytes().enumerate() {
+            if b == b'"' {
+                in_quotes = !in_quotes;
+            } else if b == b';' && !in_quotes {
+                return line[..idx].trim();
+            }
+        }
+        line.trim()
+    }
+}
+
 pub mod constants {
     pub const SETUP_MUTEX: &str = r"Local\OpenFrankenDriver_SetupMutex";
     pub const SFX_MUTEX: &str = r"Local\OpenFrankenDriver_SFXMutex";
     pub const SFX_UNPACK_MARKER: &str = ".ofd_sfx_unpack";
     pub const ARP_KEY_PATH: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenFrankenDriver";
+    pub const APP_DIR_NAME: &str = "OpenFrankenDriver";
+    pub const UNINSTALLER_EXE: &str = "uninstaller.exe";
     pub const OFD_MAGIC_START: &[u8] = b";!@OFD@!1";
     pub const OFD_MAGIC_END: &[u8] = b";!@OFD_END@!";
 
@@ -65,6 +111,7 @@ pub mod cli {
         pub help: bool,
         pub version: bool,
         pub verify: bool,
+        pub lang_is_ru: Option<bool>,
         pub package_dir: Option<PathBuf>,
         pub log_file: Option<PathBuf>,
         pub report_json: Option<PathBuf>,
@@ -113,7 +160,13 @@ pub mod cli {
             if matches!(low.as_str(), "--lang" | "-lang" | "/lang") {
                 if i + 1 < args.len() {
                     let next = args[i + 1].trim().to_ascii_lowercase();
-                    if next.starts_with("en") || next.starts_with("ru") {
+                    if next.starts_with("en") {
+                        out.lang_is_ru = Some(false);
+                        i += 2;
+                        continue;
+                    }
+                    if next.starts_with("ru") {
+                        out.lang_is_ru = Some(true);
                         i += 2;
                         continue;
                     }
@@ -130,7 +183,11 @@ pub mod cli {
                 || low.starts_with("/lang:")
             {
                 let val = low.split_once(['=', ':']).map(|x| x.1).unwrap_or("");
-                if !val.starts_with("en") && !val.starts_with("ru") {
+                if val.starts_with("en") {
+                    out.lang_is_ru = Some(false);
+                } else if val.starts_with("ru") {
+                    out.lang_is_ru = Some(true);
+                } else {
                     out.unknown.push(raw.to_string());
                 }
                 i += 1;
@@ -183,6 +240,73 @@ pub mod cli {
         out
     }
 
+    /// Returns true if parsed CLI flags contain mutually exclusive modes or options.
+    pub fn cli_has_conflict(cli: &CliArgs) -> bool {
+        (cli.validate_package && (cli.verify_installed || cli.uninstall || cli.dry_run))
+            || (cli.verify_installed && (cli.uninstall || cli.dry_run))
+            || (cli.nvpi && cli.no_nvpi)
+            || (cli.clean && cli.uninstall)
+    }
+
+    /// Resolve relative `--log-file` and `--report-json` arguments against `base_dir` before forwarding to another working directory.
+    pub fn resolve_forwarded_cli_paths(args: &[String], base_dir: &std::path::Path) -> Vec<String> {
+        const PATH_FLAGS: [&str; 4] = ["--log-file", "/log-file", "--report-json", "/report-json"];
+        let absolutize = |val: &str| -> String {
+            let p = std::path::Path::new(val);
+            if p.is_absolute() {
+                val.to_string()
+            } else {
+                base_dir.join(p).to_string_lossy().into_owned()
+            }
+        };
+
+        let mut out = Vec::with_capacity(args.len());
+        let mut i = 0usize;
+        while i < args.len() {
+            let raw = &args[i];
+            let trimmed = raw.trim();
+            let low = trimmed.to_ascii_lowercase();
+            let mut handled = false;
+            for flag in PATH_FLAGS {
+                if low == flag {
+                    if i + 1 < args.len() {
+                        let next_trim = args[i + 1].trim();
+                        if !next_trim.is_empty() {
+                            out.push(raw.clone());
+                            out.push(absolutize(next_trim));
+                            i += 2;
+                            handled = true;
+                            break;
+                        }
+                    }
+                } else {
+                    for sep in ['=', ':'] {
+                        let pref = format!("{flag}{sep}");
+                        if low.starts_with(&pref) {
+                            let val = trimmed[pref.len()..].trim();
+                            if !val.is_empty() {
+                                out.push(format!("{}{}", &trimmed[..pref.len()], absolutize(val)));
+                            } else {
+                                out.push(raw.clone());
+                            }
+                            i += 1;
+                            handled = true;
+                            break;
+                        }
+                    }
+                    if handled {
+                        break;
+                    }
+                }
+            }
+            if !handled {
+                out.push(raw.clone());
+                i += 1;
+            }
+        }
+        out
+    }
+
     /// Write text to standard output pipe (UTF-8) or interactive Win32 console (UTF-16 via WriteConsoleW).
     pub fn write_console(text: &str) -> bool {
         let normalized = if text.ends_with('\n') {
@@ -219,6 +343,63 @@ pub mod cli {
             ok
         }
     }
+
+    pub fn json_escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 8);
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push(' '),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    pub fn write_json_report(
+        report_path: Option<&std::path::Path>,
+        mode: &str,
+        ok: bool,
+        exit_code: i32,
+        driver_version: &str,
+        details: &[(&str, String)],
+        errors: &[String],
+    ) {
+        let Some(path) = report_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let det_json: String = details
+            .iter()
+            .map(|(k, v)| format!("    \"{}\": \"{}\"", json_escape(k), json_escape(v)))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let err_json: String = errors
+            .iter()
+            .map(|e| format!("    \"{}\"", json_escape(e)))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let body = format!(
+            "{{\n  \"mode\": \"{}\",\n  \"ok\": {},\n  \"exit_code\": {},\n  \"driver_version\": \"{}\",\n  \"details\": {{\n{}\n  }},\n  \"errors\": [\n{}\n  ]\n}}\n",
+            json_escape(mode),
+            if ok { "true" } else { "false" },
+            exit_code,
+            json_escape(driver_version),
+            det_json,
+            err_json,
+        );
+        if let Err(e) = std::fs::write(path, body) {
+            crate::logging::log_line(&format!("WARNING: Failed to write --report-json {}: {e}", path.display()));
+        }
+    }
 }
 
 pub mod i18n {
@@ -230,38 +411,9 @@ pub mod i18n {
         fn GetUserDefaultUILanguage() -> u16;
     }
 
-    /// Detect Russian UI language (primary LANG_RUSSIAN = 0x19) or apply explicit `--lang=en|ru` (last match wins).
-    pub fn init_from_args(args: &[String]) {
-        let mut explicit: Option<bool> = None;
-        let mut i = 0usize;
-        while i < args.len() {
-            let low = args[i].trim().to_ascii_lowercase();
-            if let Some(val) = low
-                .strip_prefix("--lang=")
-                .or_else(|| low.strip_prefix("-lang="))
-                .or_else(|| low.strip_prefix("/lang="))
-                .or_else(|| low.strip_prefix("--lang:"))
-                .or_else(|| low.strip_prefix("-lang:"))
-                .or_else(|| low.strip_prefix("/lang:"))
-            {
-                if val.starts_with("en") {
-                    explicit = Some(false);
-                } else if val.starts_with("ru") {
-                    explicit = Some(true);
-                }
-            } else if (low == "--lang" || low == "-lang" || low == "/lang") && i + 1 < args.len() {
-                let next = args[i + 1].trim().to_ascii_lowercase();
-                if next.starts_with("en") {
-                    explicit = Some(false);
-                    i += 1;
-                } else if next.starts_with("ru") {
-                    explicit = Some(true);
-                    i += 1;
-                }
-            }
-            i += 1;
-        }
-        if let Some(is_ru) = explicit {
+    /// Apply explicit `--lang=en|ru` override or detect Windows UI language (primary LANG_RUSSIAN = 0x19).
+    pub fn init_from_lang(lang_is_ru: Option<bool>) {
+        if let Some(is_ru) = lang_is_ru {
             LANG_IS_RU.store(is_ru, Ordering::Relaxed);
             return;
         }
@@ -331,6 +483,27 @@ pub mod win_types {
     pub struct POINTF {
         pub x: f32,
         pub y: f32,
+    }
+
+    #[repr(C)]
+    pub struct BitmapInfoHeader {
+        pub bi_size: u32,
+        pub bi_width: i32,
+        pub bi_height: i32,
+        pub bi_planes: u16,
+        pub bi_bit_count: u16,
+        pub bi_compression: u32,
+        pub bi_size_image: u32,
+        pub bi_x_pels: i32,
+        pub bi_y_pels: i32,
+        pub bi_clr_used: u32,
+        pub bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    pub struct BitmapInfo {
+        pub bmi_header: BitmapInfoHeader,
+        pub bmi_colors: [u32; 3],
     }
 
     #[repr(C)]
@@ -434,11 +607,6 @@ pub mod win_types {
         #[inline]
         pub fn is_valid_raw(raw: HANDLE) -> bool {
             !raw.is_null() && raw != (-1isize as HANDLE)
-        }
-
-        #[inline]
-        pub fn as_raw(&self) -> HANDLE {
-            self.0
         }
     }
 
@@ -604,7 +772,6 @@ pub mod logging {
     extern "system" {
         fn SHGetFolderPathW(hwnd: HWND, csidl: i32, hToken: HANDLE, dwFlags: u32, pszPath: *mut u16) -> i32;
         fn CreateMutexW(lpMutexAttributes: *const std::ffi::c_void, bInitialOwner: i32, lpName: *const u16) -> HANDLE;
-        fn CloseHandle(hObject: HANDLE) -> i32;
         fn GetLastError() -> u32;
     }
 
@@ -642,7 +809,7 @@ pub mod logging {
     pub fn log_file_path() -> PathBuf {
         LOG_PATH_CACHE
             .get_or_init(|| {
-                let dir = program_data_dir().join("OpenFrankenDriver");
+                let dir = program_data_dir().join(crate::constants::APP_DIR_NAME);
                 if fs::create_dir_all(&dir).is_ok() {
                     dir.join("setup.log")
                 } else {
@@ -697,19 +864,31 @@ pub mod logging {
         fs::read_to_string(log_file_path()).unwrap_or_default()
     }
 
-    pub fn acquire_single_instance_mutex(name: &str) -> Result<HANDLE, ()> {
+    pub fn acquire_single_instance_mutex(name: &str) -> Result<crate::win_types::OwnedHandle, ()> {
         let w = to_wide(name);
         unsafe {
             let h = CreateMutexW(std::ptr::null(), 0, w.as_ptr());
-            if h.is_null() {
+            let Some(owned) = crate::win_types::OwnedHandle::new(h) else {
                 return Err(());
-            }
+            };
             if GetLastError() == 183 /* ERROR_ALREADY_EXISTS */ {
-                CloseHandle(h);
                 return Err(());
             }
-            Ok(h)
+            Ok(owned)
         }
+    }
+
+    pub fn program_files_64() -> std::path::PathBuf {
+        std::env::var_os("ProgramW6432")
+            .or_else(|| std::env::var_os("ProgramFiles"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files"))
+    }
+
+    pub fn program_files_x86() -> std::path::PathBuf {
+        std::env::var_os("ProgramFiles(x86)")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files (x86)"))
     }
 }
 
@@ -739,6 +918,103 @@ pub mod retry {
             }
         }
         unreachable!()
+    }
+}
+
+pub mod fs_win {
+    use std::fs;
+    use std::path::Path;
+
+    use crate::retry::retry_io;
+    use crate::win_types::to_wide;
+
+    extern "system" {
+        fn SetFileAttributesW(lpFileName: *const u16, dwFileAttributes: u32) -> i32;
+    }
+
+    pub fn clear_readonly_if_exists(path: &Path) {
+        if path.exists() {
+            const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+            let w = to_wide(&path.to_string_lossy());
+            unsafe {
+                let _ = SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+            }
+            if let Ok(meta) = fs::metadata(path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(path, perms);
+                }
+            }
+        }
+    }
+
+    pub fn clear_readonly_tree(dir: &Path) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                clear_readonly_if_exists(&p);
+                if p.is_dir() {
+                    clear_readonly_tree(&p);
+                }
+            }
+        }
+    }
+
+    pub fn remove_dir_tree_clearing_readonly(dir: &Path, skip: Option<&Path>) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        let mut all_ok = true;
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if skip == Some(p.as_path()) {
+                continue;
+            }
+            clear_readonly_if_exists(&p);
+            if p.is_dir() {
+                if !remove_dir_tree_clearing_readonly(&p, None) || retry_io(|| fs::remove_dir(&p)).is_err() {
+                    all_ok = false;
+                }
+            } else if retry_io(|| fs::remove_file(&p)).is_err() {
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+
+    pub fn nvidia_root_grandparent(parent: &Path) -> Option<&Path> {
+        parent.parent().filter(|g| {
+            g.file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.eq_ignore_ascii_case("NVIDIA"))
+                .unwrap_or(false)
+        })
+    }
+
+    pub fn dir_only_contains_child(parent: &Path, child: &Path) -> bool {
+        fs::read_dir(parent)
+            .map(|it| {
+                it.flatten().all(|e| {
+                    e.path()
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .zip(child.file_name().and_then(|n| n.to_str()))
+                        .map(|(a, b)| a.eq_ignore_ascii_case(b))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn prune_empty_nvidia_ancestors(dir: &Path) {
+        if let Some(parent) = dir.parent() {
+            if fs::remove_dir(parent).is_ok() {
+                if let Some(gp) = nvidia_root_grandparent(parent) {
+                    let _ = fs::remove_dir(gp);
+                }
+            }
+        }
     }
 }
 
@@ -813,12 +1089,57 @@ mod tests {
         assert_eq!(ok.package_dir.as_deref(), Some(std::path::Path::new(r"C:\Temp\pkg")));
         assert_eq!(ok.log_file.as_deref(), Some(std::path::Path::new(r"C:\Temp\my.log")));
         assert_eq!(ok.report_json.as_deref(), Some(std::path::Path::new(r"C:\Temp\rep.json")));
+        assert_eq!(ok.lang_is_ru, Some(false));
         assert!(ok.unknown.is_empty());
 
         let setup_reject = crate::cli::parse_cli_args(
             &["--verify".into(), "--bogus-flag".into(), "--lang=de".into(), "--package-dir".into()],
             false,
         );
+        assert_eq!(setup_reject.lang_is_ru, None);
         assert_eq!(setup_reject.unknown, vec!["--verify", "--bogus-flag", "--lang=de", "--package-dir"]);
+    }
+
+    #[test]
+    fn cli_conflict_and_path_resolution_work_consistently() {
+        for bad in [
+            vec!["--clean".to_string(), "--uninstall".to_string()],
+            vec!["--verify-installed".to_string(), "--uninstall".to_string()],
+            vec!["--nvpi".to_string(), "--no-nvpi".to_string()],
+            vec!["--validate-package".to_string(), "--dry-run".to_string()],
+        ] {
+            let cli = crate::cli::parse_cli_args(&bad, true);
+            assert!(crate::cli::cli_has_conflict(&cli), "expected conflict for {bad:?}");
+        }
+        let ok = crate::cli::parse_cli_args(&["--silent".into(), "--clean".into(), "--nvpi".into()], true);
+        assert!(!crate::cli::cli_has_conflict(&ok));
+
+        let base = std::path::Path::new(r"C:\CallerWork");
+        let resolved = crate::cli::resolve_forwarded_cli_paths(
+            &[
+                "--silent".into(),
+                "--log-file".into(),
+                "logs\\install.log".into(),
+                "--report-json=out.json".into(),
+                "/log-file:C:\\Abs\\keep.log".into(),
+            ],
+            base,
+        );
+        assert_eq!(
+            resolved,
+            vec![
+                "--silent",
+                "--log-file",
+                r"C:\CallerWork\logs\install.log",
+                r"--report-json=C:\CallerWork\out.json",
+                r"/log-file:C:\Abs\keep.log",
+            ]
+        );
+
+        let bom_utf16 = [0xFFu8, 0xFE, b'O', 0, b'K', 0];
+        assert_eq!(crate::text::decode_utf16le_or_utf8(&bom_utf16), "OK");
+        let no_bom_utf16 = [b'[', 0, b'V', 0, b'e', 0, b'r', 0, b']', 0];
+        assert_eq!(crate::text::decode_utf16le_or_utf8(&no_bom_utf16), "[Ver]");
+        assert_eq!(crate::text::strip_inf_comment(r#"VAL = "Foo;Bar" ; trailing comment"#), r#"VAL = "Foo;Bar""#);
     }
 }

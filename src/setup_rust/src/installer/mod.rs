@@ -1,7 +1,7 @@
 //! Full driver installation pipeline reproducing all verified NVIDIA NVI / Ext phases.
 //! Decoupled from Win32 side-effects via `SystemOps` with transactional `InstallTxn` rollback.
 
-mod cleanup;
+pub(crate) mod cleanup;
 mod nvcpl;
 mod post_install;
 #[cfg(test)]
@@ -16,10 +16,8 @@ use crate::sys_ops::{ARP_KEY_PATH, LiveWin32Ops, SystemOps};
 use crate::win32::{self, RegView};
 
 pub use cleanup::restore_wu_driver_policy_with_ops;
-#[allow(unused_imports)]
-pub use nvcpl::{install_win32_nvcpl, install_win32_nvcpl_with_ops};
-#[allow(unused_imports)]
-pub use post_install::{install_nvpi_tool, install_nvpi_tool_with_ops};
+pub use nvcpl::install_win32_nvcpl_with_ops;
+pub use post_install::install_nvpi_tool_with_ops;
 
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
@@ -55,6 +53,11 @@ pub struct InstallReport {
 }
 
 enum UndoOp {
+    DeleteCert {
+        certutil: PathBuf,
+        store: String,
+        thumbprint: String,
+    },
     DeleteRegTree(String, RegView),
     DeleteRegValue(String, String, RegView),
     RestoreRegDword {
@@ -64,8 +67,29 @@ enum UndoOp {
         view: RegView,
     },
     RemoveDirAll(PathBuf),
+    RestoreDirBackup {
+        bak_dir: PathBuf,
+        dst_dir: PathBuf,
+    },
     UninstallPhysx(Option<PathBuf>),
     RestoreWuPolicySnapshot { prev_excl: u32, prev_search: u32 },
+}
+
+fn validate_nvcpl_required_files(ops: &dyn SystemOps, nvcpl_src: &Path, meta: &PackageMeta) -> Result<(), String> {
+    let missing_req: Vec<&str> = meta
+        .nvcpl_required_files
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !ops.path_is_file(&nvcpl_src.join(f)))
+        .collect();
+    if !missing_req.is_empty() {
+        return Err(format!(
+            "{}: {}",
+            tr("В пакете Display.NVCPL отсутствуют обязательные файлы", "Required files missing in Display.NVCPL"),
+            missing_req.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 struct InstallTxn {
@@ -92,6 +116,9 @@ impl InstallTxn {
         ops.log_line("=== Transaction Rollback Started ===");
         while let Some(op) = self.undo_ops.pop() {
             match op {
+                UndoOp::DeleteCert { certutil, store, thumbprint } => {
+                    let _ = ops.run_hidden_timeout(&certutil, &["-delstore", &store, &thumbprint], 15_000);
+                }
                 UndoOp::RestoreWuPolicySnapshot { prev_excl, prev_search } => {
                     cleanup::apply_wu_policy_snapshot(ops, Some(prev_excl), Some(prev_search));
                 }
@@ -103,9 +130,25 @@ impl InstallTxn {
                     }
                     None => ops.reg_delete_value(&key, &value_name, view),
                 },
-                UndoOp::UninstallPhysx(root) => physx_manifest::uninstall_with_manifest_hint(ops, root.as_deref()),
+                UndoOp::UninstallPhysx(root) => physx_manifest::uninstall_with_ops(ops, root.as_deref()),
                 UndoOp::RemoveDirAll(d) => {
                     let _ = ops.remove_dir_all(&d);
+                }
+                UndoOp::RestoreDirBackup { bak_dir, dst_dir } => {
+                    for existing in ops.list_dir_paths(&dst_dir) {
+                        if ops.path_is_file(&existing) {
+                            let _ = ops.remove_file(&existing);
+                        }
+                    }
+                    let _ = ops.create_dir_all(&dst_dir);
+                    for p in ops.list_dir_paths(&bak_dir) {
+                        if ops.path_is_file(&p) {
+                            if let Some(name) = p.file_name() {
+                                let _ = ops.copy_file(&p, &dst_dir.join(name));
+                            }
+                        }
+                    }
+                    let _ = ops.remove_dir_all(&bak_dir);
                 }
             }
         }
@@ -118,9 +161,39 @@ impl InstallTxn {
 
     fn commit(&mut self, ops: &dyn SystemOps) {
         self.committed = true;
+        for op in self.undo_ops.drain(..) {
+            if let UndoOp::RestoreDirBackup { bak_dir, .. } = op {
+                let _ = ops.remove_dir_all(&bak_dir);
+            }
+        }
         post_install::cleanup_backup_dir_with_ops(ops, self.backup_dir.as_deref());
         self.backup_dir = None;
     }
+}
+
+fn newly_added_nvidia_oems(
+    ops: &dyn SystemOps,
+    windows_inf_dir: &Path,
+    before_infs: &std::collections::BTreeSet<String>,
+    pnp_out: &str,
+    meta: &PackageMeta,
+) -> Vec<String> {
+    let diff: std::collections::BTreeSet<String> = ops
+        .snapshot_oem_infs(windows_inf_dir)
+        .difference(before_infs)
+        .cloned()
+        .collect();
+    if diff.is_empty() {
+        return Vec::new();
+    }
+    let published = crate::gpu::extract_oem_infs_from_output(pnp_out);
+    let nv_all = ops.find_nvidia_oem_infs(windows_inf_dir, &meta.inf_markers_all);
+    diff.into_iter()
+        .filter(|oem| {
+            published.iter().any(|p| p.eq_ignore_ascii_case(oem))
+                || nv_all.iter().any(|nv| nv.eq_ignore_ascii_case(oem))
+        })
+        .collect()
 }
 
 pub fn run_install<F, G>(
@@ -180,9 +253,9 @@ where
 
     // Step 1: Stop active tray/CPL/container processes & services (non-destructive until package stage succeeds!)
     on_progress(5, tr("[1/10] Подготовка системы и остановка служб...", "[1/10] Preparing system & stopping active services..."));
-    cleanup::stop_processes_and_services_pre_stage(ops, opts.clean_install, &mut on_crt);
+    cleanup::stop_processes_and_services_pre_stage(ops, meta, opts.clean_install, &mut on_crt);
 
-    // Step 2: Import FrankenDriver certificate into Root, CA, TrustedPublisher
+    // Step 2: Verify FrankenDriver.cer matches signer and import into Root, CA, TrustedPublisher
     on_progress(12, tr("[2/10] Импорт сертификата подписи каталога...", "[2/10] Importing catalog signing certificate..."));
     let cer = pkg_root.join("FrankenDriver").join("FrankenDriver.cer");
     if !ops.path_is_file(&cer) {
@@ -192,28 +265,67 @@ where
             "FrankenDriver.cer was not found inside the installer package.",
         ).to_string());
     }
+    let catalog_path = pkg_root.join("Display.Driver").join(&meta.catalog_file);
+    let cert_thumbprint = match ops.verify_package_cert(&cer, &catalog_path) {
+        Ok(thumb) => thumb,
+        Err(e) => {
+            on_crt("CERT:MISMATCH");
+            return Err(format!(
+                "{}: {e}",
+                tr("Проверка сертификата FrankenDriver.cer не пройдена", "FrankenDriver.cer verification failed")
+            ));
+        }
+    };
     let certutil = sys32.join("certutil.exe");
     let cer_str = cer.to_string_lossy().into_owned();
+    let thumb_opt = cert_thumbprint.as_deref().filter(|t| !t.is_empty());
     for store in ["Root", "CA", "TrustedPublisher"] {
         let required = store != "CA";
+        let already_present = match thumb_opt {
+            Some(thumb) => matches!(
+                ops.run_hidden_timeout(&certutil, &["-verifystore", store, thumb], 10_000),
+                Ok((0, _, false))
+            ),
+            None => true,
+        };
         match ops.run_hidden_timeout(&certutil, &["-addstore", "-f", store, &cer_str], 15_000) {
-            Ok((0, _, false)) => on_crt(&format!("CERT[{store}]=0x0")),
+            Ok((0, _, false)) => {
+                on_crt(&format!("CERT[{store}]=0x0"));
+                if !already_present {
+                    if let Some(thumb) = thumb_opt {
+                        txn.undo_ops.push(UndoOp::DeleteCert {
+                            certutil: certutil.clone(),
+                            store: store.to_string(),
+                            thumbprint: thumb.to_string(),
+                        });
+                    }
+                }
+            }
             Ok((_, _, true)) => {
                 on_crt(&format!("CERT[{store}]=TIMEOUT"));
                 let msg = format!("{}: certutil ({store}) timeout 15s", tr("Не удалось импортировать сертификат", "Certificate import failed"));
-                if required { return Err(msg); }
+                if required {
+                    txn.rollback(ops, &pnputil);
+                    return Err(msg);
+                }
                 warnings.push(msg);
             }
             Ok((rc, out, false)) => {
                 on_crt(&format!("CERT[{store}]=ERR({rc})"));
                 let msg = format!("{} ({store}, rc={rc}): {}", tr("Не удалось импортировать сертификат", "Certificate import failed"), out.trim());
-                if required { return Err(msg); }
+                if required {
+                    txn.rollback(ops, &pnputil);
+                    return Err(msg);
+                }
                 warnings.push(msg);
             }
             Err(e) => {
                 on_crt(&format!("CERT[{store}]=FAIL"));
                 let msg = format!("certutil ({store}): {e}");
-                if required { return Err(msg); }
+                if required {
+                    txn.rollback(ops, &pnputil);
+                    return Err(msg);
+                }
                 warnings.push(msg);
             }
         }
@@ -282,8 +394,7 @@ where
             ));
         }
     }
-    let after_stage_infs = ops.snapshot_oem_infs(&windows_inf_dir);
-    let newly_staged_only: Vec<String> = after_stage_infs.difference(&before_infs).cloned().collect();
+    let newly_staged_only = newly_added_nvidia_oems(ops, &windows_inf_dir, &before_infs, &stage_out, meta);
     let mut keep_staged_infs = newly_staged_only.clone();
     for published in crate::gpu::extract_oem_infs_from_output(&stage_out) {
         if !keep_staged_infs.iter().any(|x| x.eq_ignore_ascii_case(&published)) {
@@ -293,30 +404,30 @@ where
     txn.new_oems = newly_staged_only;
 
     // Export existing Display OEM(s) to a temporary rollback backup BEFORE replacing Display OEMs
-    txn.backup_dir = post_install::backup_existing_display_oems(ops, &windows_inf_dir, &pnputil, &keep_staged_infs);
+    txn.backup_dir = post_install::backup_existing_display_oems(
+        ops,
+        &windows_inf_dir,
+        &pnputil,
+        &keep_staged_infs,
+        &meta.inf_markers_display,
+    );
     if txn.backup_dir.is_some() {
         on_crt("BACKUP:OLD_DRV[OK]");
     }
 
     // Step 5: Replace Display OEM only (backed up above) and run /install; defer destructive cleanup until display confirm succeeds!
     on_progress(32, tr("[5/10] Установка видеодрайвера NVIDIA (pnputil)...", "[5/10] Installing NVIDIA Display Driver (pnputil)..."));
-    if cleanup::purge_old_nvidia_oems(ops, &windows_inf_dir, &pnputil, &keep_staged_infs, true, &mut on_crt) {
+    if cleanup::purge_old_nvidia_oems(ops, &windows_inf_dir, &pnputil, &keep_staged_infs, true, &meta.inf_markers_display, &mut on_crt) {
         reboot_required = true;
     }
 
     on_crt("PNP.ADD:/install");
     let mut next_tick_ms = 2_000u64;
     let mut next_disk_log_ms = 12_000u64;
-    let mut phase_idx = 0usize;
-    let pnp_phases = [
-        "STORE.STAGE", "CAT.VERIFY", "INF.PARSE", "DRV.COPY", "SYS.REG", "DEV.BIND",
-    ];
     let mut tick_fn = |elapsed_ms: u64| {
         if elapsed_ms >= next_tick_ms {
             let secs = elapsed_ms / 1000;
-            let tag = pnp_phases[phase_idx % pnp_phases.len()];
-            phase_idx += 1;
-            on_crt(&format!("{tag}[{secs}s]"));
+            on_crt(&format!("PNP.INSTALL[{secs}s]"));
             next_tick_ms += 2_000;
         }
         if elapsed_ms >= next_disk_log_ms {
@@ -333,12 +444,13 @@ where
         Ok(res) => res,
         Err(e) => {
             on_crt("PNP.ERR[SPAWN]");
-            txn.new_oems = ops.snapshot_oem_infs(&windows_inf_dir).difference(&before_infs).cloned().collect();
+            txn.new_oems = newly_added_nvidia_oems(ops, &windows_inf_dir, &before_infs, &stage_out, meta);
             txn.rollback(ops, &pnputil);
             return Err(e);
         }
     };
-    txn.new_oems = ops.snapshot_oem_infs(&windows_inf_dir).difference(&before_infs).cloned().collect();
+    let combined_pnp_out = format!("{stage_out}\n{pnp_out}");
+    txn.new_oems = newly_added_nvidia_oems(ops, &windows_inf_dir, &before_infs, &combined_pnp_out, meta);
     if pnp_timed_out {
         on_crt("PNP.ERR[TIMEOUT]");
         txn.rollback(ops, &pnputil);
@@ -353,24 +465,32 @@ where
         259 => {
             ops.log_line("Warning: pnputil /add-driver /install returned 259 (ERROR_NO_MORE_ITEMS).");
             if !sys.hwids.is_empty() {
-                if !ops.has_active_nvidia_display_driver() {
+                let devs = ops.check_nvidia_gpu_devnode_status();
+                let has_code14 = devs.iter().any(|(_, _, prob)| *prob == 14);
+                let all_disabled = !devs.is_empty() && devs.iter().all(|(_, _, prob)| *prob == 22);
+                if has_code14 {
+                    reboot_required = true;
+                }
+                if !ops.has_active_nvidia_display_driver() && !has_code14 && !all_disabled {
                     txn.rollback(ops, &pnputil);
                     return Err(tr(
                         "pnputil сообщил, что подходящий драйвер не был установлен для найденного GPU (код 259).",
                         "pnputil reported no driver update was applied to the detected GPU (exit 259).",
                     ).to_string());
                 }
-                if let Some(active_ver) = ops.active_nvidia_display_version() {
-                    if !active_ver.eq_ignore_ascii_case(&meta.driver_version) {
-                        txn.rollback(ops, &pnputil);
-                        return Err(format!(
-                            "{} ({active_ver} != {}).",
-                            tr(
-                                "pnputil завершил установку с кодом 259, но в системе осталась прежняя версия драйвера",
-                                "pnputil exited 259 and left a mismatched driver version active"
-                            ),
-                            meta.driver_version
-                        ));
+                if !has_code14 && !all_disabled {
+                    if let Some(active_ver) = ops.active_nvidia_display_version() {
+                        if !crate::gpu::nvidia_versions_match(&active_ver, &meta.driver_version) {
+                            txn.rollback(ops, &pnputil);
+                            return Err(format!(
+                                "{} ({active_ver} != {}).",
+                                tr(
+                                    "pnputil завершил установку с кодом 259, но в системе осталась прежняя версия драйвера",
+                                    "pnputil exited 259 and left a mismatched driver version active"
+                                ),
+                                meta.driver_version
+                            ));
+                        }
                     }
                 }
             }
@@ -399,34 +519,54 @@ where
 
     // Step 6: Verify display installation FIRST, then safely run destructive legacy/clean purge + configure NGXCore, NVCPL policies, MSI interrupts
     on_progress(52, tr("[6/10] Проверка установки, DLSS / NGXCore и прерываний...", "[6/10] Verifying install, DLSS / NGXCore & interrupts..."));
-    if let Err(e) = post_install::confirm_display_install(
+    match post_install::confirm_display_install(
         ops,
         &sys32,
         &meta.display_verify_files,
         !sys.hwids.is_empty(),
-        reboot_required,
-        install_step_reboot_pending,
+        install_step_reboot_pending || reboot_required,
         sb,
+        &meta.catalog_file,
     ) {
-        on_crt("VERIFY:FAIL");
-        txn.rollback(ops, &pnputil);
-        return Err(e);
+        Ok(saw_code14) => {
+            if saw_code14 {
+                reboot_required = true;
+            }
+        }
+        Err(e) => {
+            on_crt("VERIFY:FAIL");
+            txn.rollback(ops, &pnputil);
+            return Err(e);
+        }
     }
     on_crt("VERIFY:nvinfo+devnode[OK]");
 
     // Now that the display driver is confirmed healthy, perform deferred cache/legacy/clean cleanup safely
     if opts.clean_install {
-        cleanup::cleanup_legacy_and_caches(ops, true);
+        // Pre-validate downstream NVCPL inputs before destructive --clean purge so a bad package cannot wipe existing components.
+        if opts.install_nvcpl && ops.path_is_dir(&pkg_root.join("Display.NVCPL")) {
+            if let Err(e) = validate_nvcpl_required_files(ops, &pkg_root.join("Display.NVCPL"), meta) {
+                txn.rollback(ops, &pnputil);
+                return Err(e);
+            }
+        }
+        cleanup::cleanup_legacy_and_caches(ops, meta, true);
         on_crt("CACHE.PURGE:NV+GL+DRS");
-        if cleanup::purge_old_nvidia_oems(ops, &windows_inf_dir, &pnputil, &keep_staged_infs, false, &mut on_crt) {
+        let mut keep_after_install = keep_staged_infs.clone();
+        for o in &active_oems {
+            if !keep_after_install.iter().any(|x| x.eq_ignore_ascii_case(o)) {
+                keep_after_install.push(o.clone());
+            }
+        }
+        if cleanup::purge_old_nvidia_oems(ops, &windows_inf_dir, &pnputil, &keep_after_install, false, &meta.inf_markers_all, &mut on_crt) {
             reboot_required = true;
         }
         cleanup::cleanup_existing_driver_after_stage(ops, meta, &mut on_crt);
         let _ = ops.remove_phantom_nvidia_devices();
     } else {
-        cleanup::cleanup_legacy_and_caches(ops, false);
-        on_crt("CACHE.PURGE:NV+GL+DRS");
-        let _ = cleanup::cleanup_conflicting_official_arp(ops, meta);
+        cleanup::cleanup_legacy_and_caches(ops, meta, false);
+        on_crt("CACHE.PURGE:NV+GL");
+        let _ = cleanup::cleanup_official_arp_entries(ops, meta, false);
         on_crt("ARP.CLEAN:CONFLICTS");
     }
 
@@ -451,14 +591,19 @@ where
         on_crt("REG:NVTweak.DCH_UI=1");
     }
 
-    ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
-    on_crt("REG.DEL:NGXCore");
-    txn.undo_ops.push(UndoOp::DeleteRegTree(
-        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore".to_string(),
-        RegView::Native64,
-    ));
-    if let Err(e) = post_install::configure_ngx_core(ops, &active_oems, &windows_inf_dir, inf_name, &mut on_crt) {
-        warnings.push(e);
+    match post_install::configure_ngx_core(
+        ops,
+        &active_oems,
+        &windows_inf_dir,
+        inf_name,
+        &meta.display_inf,
+        &mut on_crt,
+    ) {
+        Ok(()) => txn.undo_ops.push(UndoOp::DeleteRegTree(
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore".to_string(),
+            RegView::Native64,
+        )),
+        Err(e) => warnings.push(e),
     }
 
     if ops.check_and_fix_msi_interrupt_mode() {
@@ -467,13 +612,17 @@ where
     } else {
         on_crt("MSI.CHK:VEN_10DE[OK]");
     }
-    let removed_root = ops.remove_dangling_root_devices(&["ROOT\\NVMODULETRACKER", "ROOT\\NVVHCI"]);
+    let dangling_refs: Vec<&str> = meta.dangling_root_devices.iter().map(String::as_str).collect();
+    let removed_root = if dangling_refs.is_empty() {
+        0
+    } else {
+        ops.remove_dangling_root_devices(&dangling_refs)
+    };
     on_crt(&format!("DEV.PRUNE:ROOT={removed_root}"));
 
     // Optional USB Type-C Policy Controller for Turing RTX 20xx VirtualLink GPUs
     if sys.has_ppc_hw {
         let mut ppc_installed_any = false;
-        let mut ppc_reboot = false;
         for ppc_inf_name in &meta.ppc_infs {
             let ppc_inf = pkg_root.join("PPC").join(ppc_inf_name);
             if !ops.path_is_file(&ppc_inf) {
@@ -495,7 +644,6 @@ where
                         if !txn.new_oems.contains(oem) { txn.new_oems.push(oem.clone()); }
                     }
                     reboot_required = true;
-                    ppc_reboot = true;
                     ppc_installed_any = true;
                     on_crt("PPC.OK[REBOOT]");
                 }
@@ -505,7 +653,6 @@ where
             }
         }
         if ppc_installed_any {
-            let _ = ppc_reboot;
             installed.push("NVIDIA USB-C PPC (VirtualLink)".to_string());
         }
     }
@@ -566,14 +713,17 @@ where
     if opts.install_physx && ops.path_is_file(&pkg_root.join("PhysX").join("physx_manifest.json")) {
         on_progress(75, tr("[8/10] Установка NVIDIA PhysX (32+64 реестр)...", "[8/10] Installing NVIDIA PhysX (x86+x64 registry)..."));
         on_crt("PHX.UNINST:OLD_MSI");
-        let phx_cnt = match physx_manifest::install_with_ops(ops, pkg_root) {
+        let (phx_cnt, phx_msi_reboot) = match physx_manifest::install_with_ops(ops, pkg_root) {
             Ok(c) => c,
             Err(e) => {
-                physx_manifest::uninstall_with_manifest_hint(ops, Some(pkg_root));
+                physx_manifest::uninstall_with_ops(ops, Some(pkg_root));
                 txn.rollback(ops, &pnputil);
                 return Err(e);
             }
         };
+        if phx_msi_reboot {
+            reboot_required = true;
+        }
         txn.undo_ops.push(UndoOp::UninstallPhysx(Some(pkg_root.to_path_buf())));
         on_crt(&format!("PHX.STAGE:{phx_cnt}_FILES"));
         installed.push(format!("NVIDIA PhysX {}", meta.physx_version));
@@ -603,64 +753,103 @@ where
         on_crt("VC++.DONE[OK]");
     }
 
-    txn.undo_ops.push(UndoOp::RemoveDirAll(ops.program_files_64().join("OpenFrankenDriver")));
-    txn.undo_ops.push(UndoOp::DeleteRegTree(ARP_KEY_PATH.to_string(), RegView::Native64));
+    let app_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);
+    let had_existing_ofd = ops.reg_key_exists(ARP_KEY_PATH, RegView::Native64)
+        || ops.path_is_file(&app_dir.join(ofd_core::constants::UNINSTALLER_EXE));
+    let prev_arp_wu_applied = ops.reg_read_dword(ARP_KEY_PATH, "BlockWuApplied", RegView::Native64);
+    if !had_existing_ofd {
+        txn.undo_ops.push(UndoOp::RemoveDirAll(app_dir));
+        txn.undo_ops.push(UndoOp::DeleteRegTree(ARP_KEY_PATH.to_string(), RegView::Native64));
+    } else {
+        txn.undo_ops.push(UndoOp::RestoreRegDword {
+            key: ARP_KEY_PATH.to_string(),
+            value_name: "BlockWuApplied".to_string(),
+            prev: prev_arp_wu_applied,
+            view: RegView::Native64,
+        });
+    }
 
     let was_wu_blocked = ops.reg_read_dword(ARP_KEY_PATH, "BlockWuApplied", RegView::Native64) == Some(1);
     if opts.block_wu {
+        if had_existing_ofd {
+            for val_name in ["PrevExcludeWUDrivers", "PrevSearchOrderConfig"] {
+                let prev_snap = ops.reg_read_dword(ARP_KEY_PATH, val_name, RegView::Native64);
+                txn.undo_ops.push(UndoOp::RestoreRegDword {
+                    key: ARP_KEY_PATH.to_string(),
+                    value_name: val_name.to_string(),
+                    prev: prev_snap,
+                    view: RegView::Native64,
+                });
+            }
+        }
         let (prev_excl, prev_search) = cleanup::apply_wu_driver_block(ops, &mut warnings);
         txn.undo_ops.push(UndoOp::RestoreWuPolicySnapshot { prev_excl, prev_search });
         on_crt("POLICY:WU_DRV_BLOCK=1");
     } else if was_wu_blocked {
+        let wu_pol = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+        let drv_search = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching";
+        let cur_excl = ops.reg_read_dword(wu_pol, "ExcludeWUDriversInQualityUpdate", RegView::Native64).unwrap_or(u32::MAX);
+        let cur_search = ops.reg_read_dword(drv_search, "SearchOrderConfig", RegView::Native64).unwrap_or(u32::MAX);
+        txn.undo_ops.push(UndoOp::RestoreWuPolicySnapshot { prev_excl: cur_excl, prev_search: cur_search });
         restore_wu_driver_policy_with_ops(ops);
         on_crt("POLICY:WU_DRV_BLOCK=0");
     }
 
-    if let Err(e) = post_install::register_arp_and_uninstaller(ops, pkg_root, meta, opts) {
-        txn.rollback(ops, &pnputil);
-        return Err(e);
-    }
-    on_crt("UNINST.COPY:uninstaller.exe");
-    on_crt("ARP.REG:OpenFrankenDriver");
-
-    // Step 10: Remove Store NVCPL AppX (after checking Win32 payload!) and deploy Classic Win32 NVIDIA Control Panel strictly LAST.
+    // Step 9: Deploy Classic Win32 NVIDIA Control Panel strictly before finalizing ARP / uninstaller.exe
+    // so an NVCPL failure rolls back cleanly without clobbering an existing installation's uninstaller/ARP.
     if opts.install_nvcpl && ops.path_is_dir(&pkg_root.join("Display.NVCPL")) {
-        on_progress(94, tr("[10/10] Установка классической Панели управления NVIDIA...", "[10/10] Installing classic NVIDIA Control Panel..."));
+        on_progress(90, tr("[9/10] Установка классической Панели управления NVIDIA...", "[9/10] Installing classic NVIDIA Control Panel..."));
         let nvcpl_src = pkg_root.join("Display.NVCPL");
-        let missing_req: Vec<&str> = meta
-            .nvcpl_required_files
-            .iter()
-            .map(String::as_str)
-            .filter(|f| !ops.path_is_file(&nvcpl_src.join(f)))
-            .collect();
-        if !missing_req.is_empty() {
+        if let Err(e) = validate_nvcpl_required_files(ops, &nvcpl_src, meta) {
             txn.rollback(ops, &pnputil);
-            return Err(format!(
-                "{}: {}",
-                tr("В пакете Display.NVCPL отсутствуют обязательные файлы", "Required files missing in Display.NVCPL"),
-                missing_req.join(", ")
-            ));
+            return Err(e);
         }
-        on_crt("APPX.SCAN:NVIDIAControlPanel");
-        let appx_msg = nvcpl::remove_store_nvcpl_if_present(ops, &sys32, &meta.nvcpl_store_pfn);
-        on_crt(appx_msg);
-        txn.undo_ops.push(UndoOp::RemoveDirAll(
-            ops.program_files_64().join("NVIDIA Corporation").join("Control Panel Client"),
-        ));
-        txn.undo_ops.push(UndoOp::DeleteRegTree(
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\nvcplui.exe".to_string(),
-            RegView::Native64,
-        ));
-        txn.undo_ops.push(UndoOp::DeleteRegTree(
-            r"HKLM\SOFTWARE\Classes\DesktopBackground\Shell\NvControlPanel".to_string(),
-            RegView::Native64,
-        ));
+        let nvcpl_dst = ops.program_files_64().join("NVIDIA Corporation").join("Control Panel Client");
+        if !ops.path_is_file(&nvcpl_dst.join("nvcplui.exe")) {
+            txn.undo_ops.push(UndoOp::RemoveDirAll(nvcpl_dst));
+            txn.undo_ops.push(UndoOp::DeleteRegTree(
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\nvcplui.exe".to_string(),
+                RegView::Native64,
+            ));
+            txn.undo_ops.push(UndoOp::DeleteRegTree(
+                r"HKLM\SOFTWARE\Classes\DesktopBackground\Shell\NvControlPanel".to_string(),
+                RegView::Native64,
+            ));
+        } else {
+            let bak_dir = ops.temp_dir().join(format!("ofd_nvcpl_bak_{}", ops.pid()));
+            let _ = ops.remove_dir_all(&bak_dir);
+            if ops.create_dir_all(&bak_dir).is_ok() {
+                let mut backed_any = false;
+                for p in ops.list_dir_paths(&nvcpl_dst) {
+                    if ops.path_is_file(&p) {
+                        if let Some(name) = p.file_name() {
+                            if ops.copy_file(&p, &bak_dir.join(name)).is_ok() {
+                                backed_any = true;
+                            }
+                        }
+                    }
+                }
+                if backed_any {
+                    txn.undo_ops.push(UndoOp::RestoreDirBackup { bak_dir, dst_dir: nvcpl_dst });
+                } else {
+                    let _ = ops.remove_dir_all(&bak_dir);
+                }
+            }
+        }
         if let Err(e) = install_win32_nvcpl_with_ops(ops, pkg_root, meta, &mut on_crt) {
             txn.rollback(ops, &pnputil);
             return Err(e);
         }
         installed.push(tr("Панель управления NVIDIA (Win32)", "NVIDIA Control Panel (Win32)").to_string());
     }
+
+    on_progress(97, tr("[10/10] Регистрация OpenFrankenDriver...", "[10/10] Registering OpenFrankenDriver..."));
+    if let Err(e) = post_install::register_arp_and_uninstaller(ops, pkg_root, meta, opts, cert_thumbprint.as_deref()) {
+        txn.rollback(ops, &pnputil);
+        return Err(e);
+    }
+    on_crt("UNINST.COPY:uninstaller.exe");
+    on_crt("ARP.REG:OpenFrankenDriver");
 
     txn.commit(ops);
 
@@ -673,6 +862,8 @@ where
             ops.log_line(&format!("Post-install GPU check: {inst} -> Status=0x{st:08X}, Problem={prob}"));
             if *prob == 14 {
                 reboot_required = true;
+            } else if *prob == 22 {
+                // Intentionally disabled GPU (CM_PROB_DISABLED) is non-fatal.
             } else if *prob != 0 {
                 warnings.push(format!(
                     "{} {inst} -> Windows Error {prob}",
@@ -680,7 +871,7 @@ where
                 ));
             }
         }
-        let max_prob = gpu_stats.iter().map(|(_, _, p)| *p).max().unwrap_or(0);
+        let max_prob = gpu_stats.iter().map(|(_, _, p)| if *p == 22 { 0 } else { *p }).max().unwrap_or(0);
         let tag = if max_prob == 0 { "RUNNING" } else if max_prob == 14 { "REBOOT" } else { "WARN" };
         on_crt(&format!("DEV_STATUS=0x{max_prob:X}[{tag}]"));
     }
@@ -698,7 +889,7 @@ where
 /// Schedule deletion of an SFX-created unpack directory (and empty parent) on setup.exe exit.
 /// Strictly requires `.ofd_sfx_unpack` marker so user-extracted folders are never wiped!
 pub fn schedule_temp_unpack_cleanup_if_sfx(pkg_root: &Path, on_reboot: bool) {
-    if !pkg_root.join(".ofd_sfx_unpack").is_file() {
+    if !pkg_root.join(ofd_core::constants::SFX_UNPACK_MARKER).is_file() {
         return;
     }
     if on_reboot {

@@ -23,10 +23,18 @@ where
     ops.log_line("=== Starting OpenFrankenDriver Uninstall ===");
     let pkg_dir = ops.program_files_64().join("OpenFrankenDriver");
     let pkg_meta_path = pkg_dir.join("package_meta.json");
-    let pkg_meta = if ops.path_is_file(&pkg_meta_path) {
+    let exe_pkg_meta = ops
+        .current_exe_path()
+        .and_then(|p| p.parent().map(|d| d.join("Showcase").join("package_meta.json")));
+    let chosen_meta_path = if ops.path_is_file(&pkg_meta_path) {
+        Some(pkg_meta_path)
+    } else {
+        exe_pkg_meta.filter(|p| ops.path_is_file(p))
+    };
+    let pkg_meta = if let Some(ref mp) = chosen_meta_path {
         match ops
-            .read_to_string(&pkg_meta_path)
-            .and_then(|txt| crate::gpu::parse_package_meta_json_str(&txt, &pkg_meta_path.display().to_string()))
+            .read_to_string(mp)
+            .and_then(|txt| crate::gpu::parse_package_meta_json_str(&txt, &mp.display().to_string()))
         {
             Ok(m) => m,
             Err(e) => {
@@ -40,11 +48,7 @@ where
 
     // 1. Stop processes & container service
     on_progress(15, tr("[1/5] Остановка служб и Панели управления NVIDIA...", "[1/5] Stopping services and NVIDIA Control Panel..."));
-    ops.terminate_processes_by_name("nvcplui.exe");
-    ops.terminate_processes_by_name("NvGpuUtilization.exe");
-    ops.terminate_processes_by_name("nvidiaProfileInspector.exe");
-    ops.stop_service("NVDisplay.ContainerLocalSystem", 12_000);
-    ops.stop_service("nvsvc", 5_000);
+    crate::installer::cleanup::stop_nv_cpl_and_container_services(ops);
 
     // 2. Remove Win32 Control Panel Client + shortcuts + registry
     on_progress(30, tr("[2/5] Удаление классической Панели управления NVIDIA...", "[2/5] Removing classic NVIDIA Control Panel..."));
@@ -52,23 +56,31 @@ where
 
     // 3. Remove PhysX (files, x86/x64 registry, PATH)
     on_progress(50, tr("[3/5] Удаление NVIDIA PhysX...", "[3/5] Removing NVIDIA PhysX..."));
-    physx_manifest::uninstall_with_ops(ops);
+    physx_manifest::uninstall_with_ops(ops, None);
 
-    // 4. Uninstall all NVIDIA Display, HDAudio & PPC OEM drivers via pnputil (with 30s timeout guard)
+    // 4. Uninstall all NVIDIA Display, HDAudio & PPC OEM drivers via pnputil (with 120s timeout guard)
     on_progress(75, tr("[4/5] Удаление драйверов из DriverStore (pnputil)...", "[4/5] Removing drivers from DriverStore (pnputil)..."));
     let pnputil = sys32.join("pnputil.exe");
-    let oems = ops.find_nvidia_oem_infs(&windows_inf_dir);
+    let oems = ops.find_nvidia_oem_infs(&windows_inf_dir, &pkg_meta.inf_markers_all);
     let mut failed_oems = Vec::new();
     for oem in oems {
-        match ops.run_hidden_timeout(&pnputil, &["/delete-driver", &oem, "/uninstall", "/force"], 30_000) {
+        match ops.run_hidden_timeout(&pnputil, &["/delete-driver", &oem, "/uninstall", "/force"], 120_000) {
             Ok((3010, _, false)) => reboot_required = true,
             Ok((_, _, true)) => {
-                ops.log_line(&format!("Warning: pnputil /delete-driver {oem} timed out 30s"));
-                failed_oems.push(format!("{oem} (timeout 30s)"));
+                if ops.path_is_file(&windows_inf_dir.join(&oem)) {
+                    ops.log_line(&format!("Warning: pnputil /delete-driver {oem} timed out 120s"));
+                    failed_oems.push(format!("{oem} (timeout 120s)"));
+                } else {
+                    ops.log_line(&format!("pnputil /delete-driver {oem} timed out 120s, but {oem} is already gone."));
+                }
             }
             Ok((rc, out, false)) if rc != 0 => {
-                ops.log_line(&format!("Warning: pnputil /delete-driver {oem} exited {rc}: {}", out.trim()));
-                failed_oems.push(format!("{oem} (rc={rc})"));
+                if rc == 5 || ops.path_is_file(&windows_inf_dir.join(&oem)) {
+                    ops.log_line(&format!("Warning: pnputil /delete-driver {oem} exited {rc}: {}", out.trim()));
+                    failed_oems.push(format!("{oem} (rc={rc})"));
+                } else {
+                    ops.log_line(&format!("pnputil /delete-driver {oem} exited {rc}, and {oem} is no longer present."));
+                }
             }
             Err(e) => {
                 ops.log_line(&format!("Warning: pnputil /delete-driver {oem}: {e}"));
@@ -89,40 +101,40 @@ where
         return Err(msg);
     }
 
-    // 5. Clear NGXCore, plugin flags, caches, and ARP entry
+    // 5. Clear NGXCore, plugin flags, caches, leftover ProgramData/registry keys, and ARP entry
     on_progress(92, tr("[5/5] Очистка реестра, кэшей шейдеров и записи удаления...", "[5/5] Cleaning registry, shader caches, and ARP entry..."));
-    ops.reg_delete_tree(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
     for plugin_key in &pkg_meta.disable_load_services {
         ops.reg_delete_value(plugin_key, "DisableLoad", RegView::Native64);
     }
+    crate::installer::cleanup::cleanup_nvidia_driver_registry(ops, false);
+    crate::installer::cleanup::cleanup_nvidia_uninstall_leftovers(ops);
 
     // Restore Windows Update driver policy ONLY if OpenFrankenDriver applied it
     if ops.reg_read_dword(ARP_KEY_PATH, "BlockWuApplied", RegView::Native64) == Some(1) {
         crate::installer::restore_wu_driver_policy_with_ops(ops);
     }
+    if let Some(thumb) = ops.reg_read_string(ARP_KEY_PATH, "CertThumbprint", RegView::Native64) {
+        let thumb = thumb.trim();
+        if !thumb.is_empty() {
+            let certutil = sys32.join("certutil.exe");
+            for store in ["Root", "CA", "TrustedPublisher"] {
+                let _ = ops.run_hidden_timeout(&certutil, &["-delstore", store, thumb], 15_000);
+            }
+            ops.log_line(&format!("Removed OpenFrankenDriver certificate {thumb} from Root/CA/TrustedPublisher."));
+        }
+    }
     ops.reg_delete_tree(ARP_KEY_PATH, RegView::Native64);
 
-    let app_dir = ops.program_files_64().join("OpenFrankenDriver");
+    let app_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);
     if let Some(cur) = ops.current_exe_path() {
         if !is_same_or_subpath(&cur, &app_dir) {
             let _ = ops.remove_dir_all(&app_dir);
         }
     }
 
-    if let Some(la) = ops.sh_folder_path(win32::CSIDL_LOCAL_APPDATA) {
-        let _ = ops.remove_dir_all(&la.join("NVIDIA").join("DXCache"));
-        let _ = ops.remove_dir_all(&la.join("NVIDIA").join("GLCache"));
-        if let Some(parent) = la.parent() {
-            let locallow = parent.join("LocalLow").join("NVIDIA");
-            let _ = ops.remove_dir_all(&locallow.join("DXCache"));
-            let _ = ops.remove_dir_all(&locallow.join("GLCache"));
-            let _ = ops.remove_dir_all(&locallow.join("PerDriverVersion"));
-        }
-    }
-    if let Some(ra) = ops.sh_folder_path(win32::CSIDL_APPDATA) {
-        let _ = ops.remove_dir_all(&ra.join("NVIDIA").join("GLCache"));
-        let _ = ops.remove_dir_all(&ra.join("NVIDIA").join("ComputeCache"));
-    }
+    let la = ops.sh_folder_path(win32::CSIDL_LOCAL_APPDATA);
+    let ra = ops.sh_folder_path(win32::CSIDL_APPDATA);
+    crate::installer::cleanup::cleanup_shader_caches(ops, la.as_deref(), ra.as_deref(), true);
 
     on_progress(100, tr("Удаление завершено.", "Uninstallation complete."));
     ops.log_line("=== Uninstall Complete ===");
@@ -287,5 +299,45 @@ mod tests {
             ops.reg_read_dword(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching", "SearchOrderConfig", RegView::Native64),
             Some(1)
         );
+    }
+
+    #[test]
+    fn full_uninstall_cleans_programdata_registry_empty_roots_and_preserves_cuda() {
+        let ops = VirtualOps::new_empty();
+        // Seed driver-only leftovers found in TestWin10 audit
+        ops.seed_file(Path::new(r"C:\ProgramData\NVIDIA\NVDisplay.ContainerLocalSystem.log"), b"log");
+        ops.seed_file(Path::new(r"C:\ProgramData\NVIDIA\NGX\models\nvngx_config.txt"), b"cfg");
+        ops.seed_file(Path::new(r"C:\ProgramData\NVIDIA Corporation\Drs\nvdrsdb0.bin"), b"drs");
+        ops.seed_file(Path::new(r"C:\ProgramData\NVIDIA Corporation\GameSessionTelemetry\telemetryPlugin_1120.log"), b"");
+        ops.seed_dir(Path::new(r"C:\Program Files (x86)\NVIDIA Corporation"));
+        ops.seed_dir(Path::new(r"C:\NVIDIA\OpenFrankenDriver"));
+
+        ops.reg_set_string(r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters\Global\DrsPath", "NVDRS_PATH", r"C:\ProgramData", RegView::Native64).unwrap();
+        ops.reg_ensure_key(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NvApp", RegView::Native64).unwrap();
+        ops.reg_set_dword(r"HKCU\SOFTWARE\NVIDIA Corporation\Global\CoProcManager", "ShowContextMenu", 1, RegView::Native64).unwrap();
+        ops.reg_set_dword(r"HKCU\SOFTWARE\NVIDIA Corporation\NVControlPanel2\Client", "launchsource", 4, RegView::Native64).unwrap();
+
+        // Seed user/CUDA assets that MUST survive
+        let cuda_sample = Path::new(r"C:\ProgramData\NVIDIA Corporation\CUDA Samples\test.cu");
+        ops.seed_file(cuda_sample, b"__global__ void k() {}");
+        ops.reg_set_string(r"HKLM\SOFTWARE\NVIDIA Corporation\GPU Computing Toolkit\CUDA\v12.8", "Ver", "12.8", RegView::Native64).unwrap();
+
+        run_uninstall_with_ops(&ops, |_, _| {}).expect("uninstall should succeed");
+
+        assert!(!ops.path_is_file(Path::new(r"C:\ProgramData\NVIDIA\NVDisplay.ContainerLocalSystem.log")));
+        assert!(!ops.path_is_dir(Path::new(r"C:\ProgramData\NVIDIA")));
+        assert!(!ops.path_is_file(Path::new(r"C:\ProgramData\NVIDIA Corporation\Drs\nvdrsdb0.bin")));
+        assert!(!ops.path_is_file(Path::new(r"C:\ProgramData\NVIDIA Corporation\GameSessionTelemetry\telemetryPlugin_1120.log")));
+        assert!(!ops.path_is_dir(Path::new(r"C:\Program Files (x86)\NVIDIA Corporation")));
+        assert!(!ops.path_is_dir(Path::new(r"C:\NVIDIA")));
+
+        assert!(!ops.reg_key_exists(r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters\Global\DrsPath", RegView::Native64));
+        assert!(!ops.reg_key_exists(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NvApp", RegView::Native64));
+        assert!(!ops.reg_key_exists(r"HKCU\SOFTWARE\NVIDIA Corporation\Global\CoProcManager", RegView::Native64));
+        assert!(!ops.reg_key_exists(r"HKCU\SOFTWARE\NVIDIA Corporation\NVControlPanel2\Client", RegView::Native64));
+
+        // CUDA must remain intact
+        assert!(ops.path_is_file(cuda_sample));
+        assert!(ops.reg_key_exists(r"HKLM\SOFTWARE\NVIDIA Corporation\GPU Computing Toolkit\CUDA\v12.8", RegView::Native64));
     }
 }

@@ -331,10 +331,62 @@ impl CatState {
     }
 }
 
+/// Package-present optional components matching installer directory checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ComponentAvailability {
+    pub(crate) nvcpl: bool,
+    pub(crate) hdaudio: bool,
+    pub(crate) physx: bool,
+    pub(crate) nvpi: bool,
+    pub(crate) vcpp: bool,
+}
+
+impl Default for ComponentAvailability {
+    fn default() -> Self {
+        Self { nvcpl: true, hdaudio: true, physx: true, nvpi: true, vcpp: true }
+    }
+}
+
+impl ComponentAvailability {
+    pub(crate) fn detect(pkg_root: &std::path::Path) -> Self {
+        Self {
+            nvcpl: pkg_root.join("Display.NVCPL").is_dir(),
+            hdaudio: pkg_root.join("HDAudio").is_dir(),
+            physx: pkg_root.join("PhysX").join("physx_manifest.json").is_file(),
+            nvpi: pkg_root.join("NVProfileInspector").join("nvidiaProfileInspector.exe").is_file(),
+            vcpp: pkg_root.join("MSVCRT").is_dir(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FontCache {
+    pub(super) dpi: i32,
+    pub(super) entries: Vec<((bool, i32, i32, bool), HFONT)>,
+}
+
+impl FontCache {
+    pub(super) unsafe fn clear(&mut self) {
+        for (_, f) in self.entries.drain(..) {
+            if !f.is_null() {
+                DeleteObject(f as HGDIOBJ);
+            }
+        }
+        self.dpi = 0;
+    }
+}
+
+impl Drop for FontCache {
+    fn drop(&mut self) {
+        unsafe { self.clear(); }
+    }
+}
+
 pub(super) struct AppState {
     pub(super) pkg_root: PathBuf,
     pub(super) meta: PackageMeta,
     pub(super) sys: SystemSummary,
+    pub(super) avail: ComponentAvailability,
     pub(super) opts: InstallOptions,
     pub(super) slides: Vec<SlideItem>,
     pub(super) slide_idx: usize,
@@ -358,6 +410,10 @@ pub(super) struct AppState {
     pub(super) last_jelly_ms: u64,
     pub(super) last_paint_ms: u64,
     pub(super) showcase_dib: super::showcase_v12::ShowcaseDibCache,
+    pub(super) backbuf_bmp: HBITMAP,
+    pub(super) backbuf_w: i32,
+    pub(super) backbuf_h: i32,
+    pub(super) fonts: FontCache,
     pub(super) dots_track_rc: RECT,
     pub(super) dots_first_cx: f32,
     pub(super) dots_step_x: f32,
@@ -380,7 +436,6 @@ pub(super) struct AppState {
     pub(super) should_reboot_on_exit: bool,
     pub(super) started_in_uninstall: bool,
     pub(super) crt_tab: u8, // 0 = Система, 1 = Live MM:SS log
-    pub(super) crt_lines: Vec<String>,
     pub(super) crt_stream: String,
     pub(super) crt_stream_epoch: u64,
     pub(super) crt_char_phases: Vec<u8>,
@@ -409,9 +464,11 @@ impl AppState {
     }
 
     pub(super) fn current_crt_phase(&self) -> u8 {
-        if matches!(self.screen, Screen::Done | Screen::UninstallDone) || self.progress >= 100 {
+        if self.error_text.is_none() && (matches!(self.screen, Screen::Done | Screen::UninstallDone) || self.progress >= 100) {
+            6
+        } else if self.progress >= 97 {
             5
-        } else if self.progress >= 94 {
+        } else if self.progress >= 90 && self.opts.install_nvcpl {
             4
         } else if self.progress >= 75 {
             3
@@ -464,24 +521,14 @@ impl AppState {
     }
 
     pub(super) fn estimated_install_mb(&self) -> u64 {
-        let mut total = self.meta.estimated_mb;
-        let c = &self.meta.component_sizes_mb;
-        if !self.opts.install_physx {
-            total = total.saturating_sub(c.physx);
-        }
-        if !self.opts.install_hdaudio {
-            total = total.saturating_sub(c.hdaudio);
-        }
-        if !self.opts.install_nvcpl {
-            total = total.saturating_sub(c.nvcpl);
-        }
-        if !self.opts.install_vcpp {
-            total = total.saturating_sub(c.vcpp);
-        }
-        if !self.opts.install_nvpi {
-            total = total.saturating_sub(c.nvpi);
-        }
-        total
+        let vc_needed = self.avail.vcpp && !(self.sys.vc_x64_ok && self.sys.vc_x86_ok);
+        self.meta.estimate_install_mb(
+            self.avail.nvcpl && self.opts.install_nvcpl,
+            self.avail.hdaudio && self.opts.install_hdaudio,
+            self.avail.physx && self.opts.install_physx,
+            vc_needed && self.opts.install_vcpp,
+            self.avail.nvpi && self.opts.install_nvpi,
+        )
     }
 
     pub(super) fn dot_index_for_x(&self, x: i32) -> usize {

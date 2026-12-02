@@ -13,18 +13,26 @@ pub struct EnumDevice {
     pub instance_id: String,
     pub desc: String,
     pub class_name: String,
+    pub is_display_class_guid: bool,
     pub is_display_gpu: bool,
     pub hwids: Vec<String>,
     pub driver_key: String,
     pub dev_inst: u32,
 }
 
-fn is_pci_display_device(class_name: &str, hwids: &[String], compat_ids: &[String]) -> bool {
+fn is_display_class_guid(g: &GUID) -> bool {
+    g.data1 == 0x4d36_e968
+        && g.data2 == 0xe325
+        && g.data3 == 0x11ce
+        && g.data4 == [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18]
+}
+
+fn is_pci_display_device(class_name: &str, display_guid: bool, hwids: &[String], compat_ids: &[String]) -> bool {
     let cls = class_name.trim().to_ascii_lowercase();
     if cls == "media" || cls == "usb" || cls == "hdc" {
         return false;
     }
-    if cls == "display" {
+    if display_guid || cls == "display" {
         return true;
     }
     let has_non_display_cc = hwids.iter().chain(compat_ids.iter()).any(|id| {
@@ -71,11 +79,13 @@ pub fn enum_pci_nvidia_devices(present_only: bool) -> Vec<EnumDevice> {
             let driver_key = read_dev_prop_str(devs, &did, SPDRP_DRIVER).unwrap_or_default();
             let hwids = read_dev_prop_multi_sz(devs, &did, SPDRP_HARDWAREID);
             let compat_ids = read_dev_prop_multi_sz(devs, &did, SPDRP_COMPATIBLEIDS);
-            let is_display_gpu = is_pci_display_device(&class_name, &hwids, &compat_ids);
+            let display_guid = is_display_class_guid(&did.class_guid);
+            let is_display_gpu = is_pci_display_device(&class_name, display_guid, &hwids, &compat_ids);
             out.push(EnumDevice {
                 instance_id: inst,
                 desc,
                 class_name,
+                is_display_class_guid: display_guid,
                 is_display_gpu,
                 hwids,
                 driver_key,
@@ -240,12 +250,16 @@ pub fn check_and_fix_msi_interrupt_mode() -> bool {
         let msi_key = format!(r"{dev_params_key}\Interrupt Management\MessageSignaledInterruptProperties");
         if reg_read_dword(&msi_key, "MSISupported", RegView::Native64) == Some(1) {
             log_line(&format!("RMIntrDisableMsixOnNextReload active on {}; disabling MSISupported", dev.instance_id));
-            if reg_set_dword(&msi_key, "MSISupported", 0, RegView::Native64).is_ok() {
-                if !restart_device_by_instance(&dev.instance_id) {
+            match reg_set_dword(&msi_key, "MSISupported", 0, RegView::Native64) {
+                Ok(()) => {
+                    if !restart_device_by_instance(&dev.instance_id) {
+                        needs_reboot = true;
+                    }
+                }
+                Err(e) => {
+                    log_line(&format!("WARNING: could not set MSISupported=0 on {} ({e}); reboot required.", dev.instance_id));
                     needs_reboot = true;
                 }
-            } else {
-                needs_reboot = true;
             }
         }
     }
@@ -261,7 +275,7 @@ fn restart_device_by_instance(instance_id: &str) -> bool {
         }
         let mut did: SP_DEVINFO_DATA = std::mem::zeroed();
         did.cb_size = std::mem::size_of::<SP_DEVINFO_DATA>() as u32;
-        let ok = if SetupDiOpenDeviceInfoW(devs, w_inst.as_ptr(), std::ptr::null_mut(), 0, &mut did) != 0 {
+        let mut ok = if SetupDiOpenDeviceInfoW(devs, w_inst.as_ptr(), std::ptr::null_mut(), 0, &mut did) != 0 {
             let params = SP_PROPCHANGE_PARAMS {
                 class_install_header: SP_CLASSINSTALL_HEADER {
                     cb_size: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
@@ -279,6 +293,19 @@ fn restart_device_by_instance(instance_id: &str) -> bool {
         } else {
             false
         };
+        if ok {
+            let mut dev_params: SP_DEVINSTALL_PARAMS_W = std::mem::zeroed();
+            dev_params.cb_size = std::mem::size_of::<SP_DEVINSTALL_PARAMS_W>() as u32;
+            if SetupDiGetDeviceInstallParamsW(devs, &did, &mut dev_params) != 0
+                && (dev_params.flags & (DI_NEEDREBOOT | DI_NEEDRESTART)) != 0
+            {
+                log_line(&format!(
+                    "MSI restart on {instance_id} flagged DI_NEEDREBOOT/DI_NEEDRESTART (Flags=0x{:08X}); reboot required.",
+                    dev_params.flags
+                ));
+                ok = false;
+            }
+        }
         SetupDiDestroyDeviceInfoList(devs);
         ok
     }
@@ -305,7 +332,8 @@ pub fn resolve_driver_store_location(inf_path_or_oem: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn uninstall_msi_by_upgrade_codes(upgrade_codes: &[&str]) {
+pub fn uninstall_msi_by_upgrade_codes(upgrade_codes: &[&str]) -> bool {
+    let mut reboot_required = false;
     unsafe {
         let mut prev_hwnd: HWND = std::ptr::null_mut();
         let prev_ui = MsiSetInternalUI(2 /* INSTALLUILEVEL_NONE */, &mut prev_hwnd);
@@ -324,9 +352,13 @@ pub fn uninstall_msi_by_upgrade_codes(upgrade_codes: &[&str]) {
                 idx += 1;
             }
         }
+        let reboot_suppress = to_wide("REBOOT=ReallySuppress");
         for (code, prod, prod_buf) in targets {
             log_line(&format!("Uninstalling old MSI product {prod} (UpgradeCode {code})"));
-            let rc = MsiConfigureProductExW(prod_buf.as_ptr(), 0, 2 /* INSTALLSTATE_ABSENT */, std::ptr::null());
+            let rc = MsiConfigureProductExW(prod_buf.as_ptr(), 0, 2 /* INSTALLSTATE_ABSENT */, reboot_suppress.as_ptr());
+            if rc == 3010 || rc == 1641 {
+                reboot_required = true;
+            }
             if rc != 0 {
                 log_line(&format!("MsiConfigureProductExW({prod}) returned {rc}"));
             }
@@ -335,6 +367,7 @@ pub fn uninstall_msi_by_upgrade_codes(upgrade_codes: &[&str]) {
             let _ = MsiSetInternalUI(prev_ui, &mut prev_hwnd);
         }
     }
+    reboot_required
 }
 
 /// Collect basic Windows OS build, display version, and Secure Boot state for logs.
@@ -355,20 +388,20 @@ pub fn read_windows_diag_info() -> (String, String, Option<u32>) {
     (format!("{build}.{ubr}"), disp, sb)
 }
 
-/// Returns `(has_active, formatted_nvidia_version)` for present PCI VEN_10DE Display GPUs
-/// (device Class == "Display", has a bound `driver_key`, not Problem 28/52, and not Microsoft Basic Display Adapter).
+/// Returns `(has_active, formatted_nvidia_version)` for healthy (`Problem == 0`) PCI VEN_10DE Display GPUs
+/// (device Class == "Display", has a bound `driver_key`, and not Microsoft Basic Display Adapter).
 pub fn active_nvidia_display_state() -> (bool, Option<String>) {
     for dev in enum_pci_nvidia_devices(true) {
         if !dev.is_display_gpu {
             continue;
         }
-        if !dev.class_name.trim().eq_ignore_ascii_case("Display") || dev.driver_key.trim().is_empty() {
+        if !(dev.is_display_class_guid || dev.class_name.trim().eq_ignore_ascii_case("Display")) || dev.driver_key.trim().is_empty() {
             continue;
         }
         let mut st = 0u32;
         let mut prob = 0u32;
         let cr = unsafe { CM_Get_DevNode_Status(&mut st, &mut prob, dev.dev_inst, 0) };
-        if cr != 0 || prob == 28 || prob == 52 {
+        if cr != 0 || prob != 0 {
             continue;
         }
         let drv_reg = format!(r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{}", dev.driver_key);

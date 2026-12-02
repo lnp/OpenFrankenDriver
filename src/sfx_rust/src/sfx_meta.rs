@@ -50,41 +50,53 @@ pub fn find_pe_end(head: &[u8]) -> Result<usize, String> {
 }
 
 pub fn parse_version_from_exe_name(exe_path: &Path) -> Option<String> {
-    if let Some(stem) = exe_path.file_stem().and_then(|s| s.to_str()) {
-        let bytes = stem.as_bytes();
-        for w in bytes.windows(6) {
-            if w[0].is_ascii_digit()
-                && w[1].is_ascii_digit()
-                && w[2].is_ascii_digit()
-                && w[3] == b'.'
-                && w[4].is_ascii_digit()
-                && w[5].is_ascii_digit()
-            {
-                if let Ok(s) = std::str::from_utf8(w) {
-                    return Some(s.to_string());
+    let stem = exe_path.file_stem()?.to_str()?;
+    let b = stem.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let major_len = i - start;
+        if (major_len == 3 || major_len == 4)
+            && i + 3 <= b.len()
+            && b[i] == b'.'
+            && b[i + 1].is_ascii_digit()
+            && b[i + 2].is_ascii_digit()
+            && (i + 3 == b.len() || !b[i + 3].is_ascii_digit())
+        {
+            let mut end = i + 3;
+            if end + 1 < b.len() && b[end] == b'.' && b[end + 1].is_ascii_digit() {
+                let mut h_end = end + 2;
+                while h_end < b.len() && b[h_end].is_ascii_digit() {
+                    h_end += 1;
                 }
+                end = h_end;
             }
+            return Some(stem[start..end].to_string());
         }
     }
     None
 }
 
-pub fn decode_7z_magic() -> [u8; 6] {
-    // Obfuscated bytes so our own .rdata doesn't hold literal 7z signature
-    let enc = [
-        0x37u8 ^ 0x5A,
-        0x7Au8 ^ 0x5A,
-        0xBCu8 ^ 0x5A,
-        0xAFu8 ^ 0x5A,
-        0x27u8 ^ 0x5A,
-        0x1Cu8 ^ 0x5A,
-    ];
-    let mut out = [0u8; 6];
-    for i in 0..6 {
-        out[i] = enc[i] ^ 0x5A;
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
     }
-    out
+    !crc
 }
+
+pub const SEVENZ_MAGIC: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 
 pub fn inspect_sfx_exe(exe_path: &Path) -> Result<SfxMeta, String> {
     let mut f = File::open(exe_path)
@@ -111,11 +123,17 @@ pub fn inspect_sfx_exe(exe_path: &Path) -> Result<SfxMeta, String> {
     f.read_exact(&mut overlay)
         .map_err(|e| format!("Read overlay failed: {e}"))?;
 
-    let magic = decode_7z_magic();
+    let magic = SEVENZ_MAGIC;
     let rel_7z = overlay
-        .windows(6)
-        .position(|w| w == magic)
-        .ok_or_else(|| tr("Сигнатура 7z архива не найдена после PE-заголовка.", "7z archive signature not found after PE overlay.").to_string())?;
+        .windows(32)
+        .position(|w| {
+            if &w[..6] != &magic || w[6] != 0x00 || w[7] != 0x04 {
+                return false;
+            }
+            let hdr_crc = u32::from_le_bytes(w[8..12].try_into().unwrap());
+            crc32_ieee(&w[12..32]) == hdr_crc
+        })
+        .ok_or_else(|| tr("Сигнатура или заголовок 7z архива не найдены после PE-заголовка.", "Valid 7z archive StartHeader not found after PE overlay.").to_string())?;
     let archive_offset = pe_end + rel_7z as u64;
 
     if archive_offset + 32 > file_len {
