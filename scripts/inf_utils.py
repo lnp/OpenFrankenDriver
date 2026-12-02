@@ -231,14 +231,92 @@ def filter_copyinf_tokens(rhs, dropped_targets_lower):
 
 
 def compressed_variants(basename):
-    """Return Windows cabinet compressed filename variants (e.g. foo.dl_, nvinfo.p_, nvinfo.pb_)."""
-    stem, ext = os.path.splitext(basename.lower())
+    """Return Windows cabinet compressed filename variants (e.g. foo.dl_, nvinfo.p_, nvinfo.pb_, nvidia-smi_)."""
+    low = basename.lower()
+    stem, ext = os.path.splitext(low)
     out = set()
     if len(ext) >= 3:
         out.add(stem + ext[:-1] + "_")
     if len(ext) >= 2:
         out.add(stem + ext + "_")
+    elif not ext and stem:
+        out.add(stem + "_")
     return out
+
+
+_SDF_SUFFIX_MAP = {
+    ".dl_": ".dll",
+    ".ex_": ".exe",
+    ".sy_": ".sys",
+    ".da_": ".dat",
+    ".bi_": ".bin",
+    ".tx_": ".txt",
+    ".xm_": ".xml",
+    ".pb_": ".pb",
+    ".cu_": ".cubin",
+}
+
+
+def collect_sdf_decompressed_map(driver_dir):
+    """Collect SourceDisksFiles target names (and compressed aliases) for arbitrary .??_ catalog expansion."""
+    direct_out = {}
+    by_stem = {}
+    if not os.path.isdir(driver_dir):
+        return direct_out, by_stem
+    for fn in sorted(os.listdir(driver_dir)):
+        if not fn.lower().endswith(".inf"):
+            continue
+        try:
+            lines, _ = read_inf_lines_auto(os.path.join(driver_dir, fn))
+        except OSError:
+            continue
+        sections = parse_inf_sections(lines)
+        for sec_name, rows in sections.items():
+            if not sec_name.startswith("sourcedisksfiles"):
+                continue
+            for row in rows:
+                if "=" not in row:
+                    continue
+                lhs = row.split("=", 1)[0].strip().strip('"')
+                if not lhs:
+                    continue
+                low = lhs.lower()
+                tgt_stem, tgt_ext = os.path.splitext(low)
+                if low.endswith("_") and (not tgt_ext or len(tgt_ext) >= 5):
+                    direct_out.setdefault(low, lhs[:-1])
+                if tgt_stem:
+                    cands = by_stem.setdefault(tgt_stem, [])
+                    if lhs not in cands:
+                        cands.append(lhs)
+    return direct_out, by_stem
+
+
+def decompressed_name_for(fname, sdf_map=None):
+    """Resolve decompressed filename for a compressed `.??_` / extensionless `_` payload."""
+    low = fname.lower()
+    if not (low.endswith("_") and len(low) >= 2):
+        return None
+    stem, ext = os.path.splitext(fname)
+    low_ext = ext.lower()
+    if isinstance(sdf_map, tuple) and len(sdf_map) == 2:
+        direct_out, by_stem = sdf_map
+        if low in direct_out:
+            return direct_out[low]
+        if not low_ext:
+            plain_stem = stem[:-1]
+            for tgt in by_stem.get(plain_stem.lower(), []):
+                if tgt.lower() == plain_stem.lower():
+                    return tgt
+        else:
+            ext_prefix = low_ext[:-1]
+            for tgt in by_stem.get(stem.lower(), []):
+                tgt_low = tgt.lower()
+                tgt_ext = os.path.splitext(tgt_low)[1]
+                if tgt_low != low and tgt_ext.startswith(ext_prefix):
+                    return stem + os.path.splitext(tgt)[1]
+    if low_ext in _SDF_SUFFIX_MAP:
+        return stem + _SDF_SUFFIX_MAP[low_ext]
+    return None
 
 
 def extract_inf_catalog_file(all_sections, default=None):

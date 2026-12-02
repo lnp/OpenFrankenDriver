@@ -47,7 +47,7 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::None, true, true, false,
         tr("Видеодрайвер NVIDIA (Display.Driver)", "NVIDIA Display Driver (Display.Driver)"),
-        tr("Обязательный компонент: ядро, CUDA, Vulkan, DLSS, мутанты и Error 43", "Required: WHQL kernel, CUDA, Vulkan, DLSS, mutants & Code 43 bypass"),
+        tr("Обязательный компонент: видеодрайвер, CUDA, Vulkan, DLSS, мутанты и Error 43", "Required: Display driver, CUDA, Vulkan, DLSS, mutants & Code 43 bypass"),
         f_row_t, f_row_s,
     );
     y += rh + gap;
@@ -98,17 +98,18 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     );
     y += rh + gap;
 
-    let vc_disabled = !st.avail.vcpp;
-    let vc_sub = if st.sys.vc_x64_ok && st.sys.vc_x86_ok {
-        tr("Уже установлен в системе (пропуск при установке)", "Already installed on system (will be skipped)")
-    } else if !st.avail.vcpp {
+    let vc_already_ok = st.sys.vc_x64_ok && st.sys.vc_x86_ok;
+    let vc_disabled = !st.avail.vcpp || vc_already_ok;
+    let vc_sub = if !st.avail.vcpp {
         missing_msg
+    } else if vc_already_ok {
+        tr("Уже установлен в системе (пропуск при установке)", "Already installed on system (will be skipped)")
     } else {
         tr("Установит отсутствующие библиотеки VC++ x64 / x86 тихо", "Silently installs missing VC++ x64 / x86 redistributables")
     };
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkVcpp,
-        !vc_disabled && st.opts.install_vcpp, vc_disabled, false,
+        st.avail.vcpp && (vc_already_ok || st.opts.install_vcpp), vc_disabled, false,
         &format!("Visual C++ Runtime 2015–2022 ({})", st.meta.vcpp_version),
         vc_sub,
         f_row_t, f_row_s,
@@ -195,12 +196,10 @@ pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i3
             right: dots_right.round() as i32 + pad_x,
             bottom: dots_cy.round() as i32 + pad_y,
         };
-        st.dots_track_rc = track_rc;
         st.dots_first_cx = dots_first_cx;
         st.dots_step_x = dot_step;
         st.hits.push(HitRect { id: HitId::DotTrack, rect: track_rc });
     } else {
-        st.dots_track_rc = RECT::default();
         st.dots_first_cx = 0.0;
         st.dots_step_x = 0.0;
     }
@@ -224,7 +223,7 @@ pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i3
         let txt_w = (tx1 - tx0).max(st.s(180));
 
         // Measure auto-fitted title height (1..2 lines, shrinking font cleanly so long titles never clip)
-        let mut chosen_font = make_font(st, 20, FW_BOLD, false);
+        let mut chosen_font_opt: Option<HFONT> = None;
         let mut title_h = st.s(26);
         for px in [21, 19, 17, 15] {
             let cand = make_font(st, px, FW_BOLD, false);
@@ -235,11 +234,12 @@ pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i3
             SelectObject(hdc, old_f);
             let single_h = st.s(px + 8);
             if calc.h() <= single_h || px == 15 {
-                chosen_font = cand;
+                chosen_font_opt = Some(cand);
                 title_h = calc.h().min(st.s(54));
                 break;
             }
         }
+        let chosen_font = chosen_font_opt.unwrap_or_else(|| make_font(st, 15, FW_BOLD, false));
 
         // Measure quote height cleanly
         let quote_str = if crate::i18n::is_ru() {
@@ -476,7 +476,7 @@ pub(super) unsafe fn paint_screen_uninstall_confirm(hdc: HDC, st: &mut AppState,
     );
     draw_text(hdc, msg, RECT { left: box_rc.left + st.s(18), top: box_rc.top + st.s(18), right: box_rc.right - st.s(18), bottom: box_rc.bottom - st.s(18) }, f_txt, COL_TEXT, DT_LEFT | DT_WORDBREAK);
 
-    let back_lbl = if st.started_in_uninstall { tr("Отмена", "Cancel") } else { tr("Назад", "Back") };
+    let back_lbl = tr("Отмена", "Cancel");
     let del_lbl = tr("Удалить полностью", "Uninstall Everything");
     let bw_del = btn_width(hdc, f_btn, del_lbl, 180, st);
     let bw_back = btn_width(hdc, f_btn, back_lbl, 110, st);

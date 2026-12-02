@@ -16,7 +16,7 @@ pub(super) fn configure_ngx_core<G: FnMut(&str)>(
     selected_inf_name: &str,
     primary_inf_name: &str,
     on_crt: &mut G,
-) -> Result<(), String> {
+) -> Result<(Option<String>, Option<u32>, Option<crate::sys_ops::BgCmd>), String> {
     let selected_low = selected_inf_name.to_ascii_lowercase();
     let primary_low = primary_inf_name.to_ascii_lowercase();
     let mut store_dir: Option<PathBuf> = None;
@@ -57,32 +57,45 @@ pub(super) fn configure_ngx_core<G: FnMut(&str)>(
     };
     on_crt(&format!("Store: {short_dir}"));
 
-    let updater = dir.join("nvngx_update.exe");
-    if ops.path_is_file(&updater) {
-        match ops.run_hidden_timeout(&updater, &["-forced_update"], 4_000) {
-            Ok((0, _, false)) => on_crt("NGX: nvngx_update OK"),
-            Ok((_, _, true)) => on_crt("NGX: timeout 4s (offln)"),
-            Ok((rc, _, false)) => {
-                ops.log_line(&format!("nvngx_update.exe returned non-zero {rc} (non-fatal per NVI onError=ignore)"));
-                on_crt(&format!("NGX: skipped (rc={rc})"));
-            }
-            Err(e) => {
-                ops.log_line(&format!("nvngx_update.exe launch warning: {e}"));
-                on_crt("NGX: skipped (err)");
-            }
-        }
-    } else {
-        on_crt("NGX: no updater (builtin)");
-    }
-
     let ngx_key = r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore";
-    ops.reg_delete_tree(ngx_key, RegView::Native64);
-    on_crt("REG.DEL:NGXCore");
+    let prev_full_path = ops.reg_read_string(ngx_key, "FullPath", RegView::Native64);
+    let prev_installed = ops.reg_read_dword(ngx_key, "Installed", RegView::Native64);
     ops.reg_set_string(ngx_key, "FullPath", &dir.to_string_lossy(), RegView::Native64)?;
     ops.reg_set_dword(ngx_key, "Installed", 1, RegView::Native64)?;
     ops.log_line(&format!("NGXCore configured: FullPath={}", dir.display()));
     on_crt("NGXCore reg FullPath OK");
-    Ok(())
+
+    let updater = dir.join("nvngx_update.exe");
+    let bg_task = if ops.path_is_file(&updater) {
+        Some(ops.spawn_hidden_timeout(&updater, &["-forced_update"], 4_000))
+    } else {
+        on_crt("NGX: no updater (builtin)");
+        None
+    };
+
+    Ok((prev_full_path, prev_installed, bg_task))
+}
+
+pub(super) fn finish_ngx_update_bg<G: FnMut(&str)>(
+    ops: &dyn SystemOps,
+    task: Option<crate::sys_ops::BgCmd>,
+    on_crt: &mut G,
+) {
+    let Some(t) = task else {
+        return;
+    };
+    match t.wait() {
+        Ok((0, _, false)) => on_crt("NGX: nvngx_update OK"),
+        Ok((_, _, true)) => on_crt("NGX: timeout 4s (offln)"),
+        Ok((rc, _, false)) => {
+            ops.log_line(&format!("nvngx_update.exe returned non-zero {rc} (non-fatal per NVI onError=ignore)"));
+            on_crt(&format!("NGX: skipped (rc={rc})"));
+        }
+        Err(e) => {
+            ops.log_line(&format!("nvngx_update.exe launch warning: {e}"));
+            on_crt("NGX: skipped (err)");
+        }
+    }
 }
 
 fn find_latest_nv_driverstore(ops: &dyn SystemOps, selected_inf_low: &str, primary_inf_low: &str) -> Option<PathBuf> {
@@ -107,8 +120,10 @@ pub(super) fn confirm_display_install(
     verify_files: &[String],
     gpu_present: bool,
     install_step_reboot_pending: bool,
+    purge_reboot_pending: bool,
     secure_boot: Option<u32>,
     catalog_file: &str,
+    expected_driver_version: &str,
 ) -> Result<bool, String> {
     if !gpu_present {
         ops.log_line("Confirm-install: no NVIDIA PCI GPU detected; staged INF without active hardware binding.");
@@ -166,6 +181,8 @@ pub(super) fn confirm_display_install(
     }
     if install_step_reboot_pending || saw_code14 {
         ops.log_line("Confirm-install: reboot pending (3010 / Code 14); deferring System32 binary and active driver check until reboot.");
+    } else if all_disabled {
+        ops.log_line("Confirm-install: all NVIDIA GPUs are disabled (Code 22); skipping System32 binary and active driver binding check.");
     } else {
         for f in verify_files {
             let p = sys32.join(f);
@@ -176,13 +193,32 @@ pub(super) fn confirm_display_install(
                 ));
             }
         }
-        if all_disabled {
-            ops.log_line("Confirm-install: all NVIDIA GPUs are disabled (Code 22); skipping active driver binding check.");
-        } else if !ops.has_active_nvidia_display_driver() {
+        let (active_ok, active_ver) = ops.active_nvidia_display_state();
+        if !active_ok {
             return Err(tr(
                 "Confirm-install не пройден: видеодрайвер NVIDIA не привязался к GPU (остался базовый драйвер Windows).",
                 "Confirm-install failed: NVIDIA display driver did not bind to the GPU (Windows Basic Display Adapter remains active).",
             ).to_string());
+        }
+        if let Some(ref ver) = active_ver {
+            if !expected_driver_version.is_empty()
+                && expected_driver_version != "0.00"
+                && !crate::gpu::nvidia_versions_match(ver, expected_driver_version)
+            {
+                if purge_reboot_pending {
+                    ops.log_line(&format!(
+                        "Confirm-install: old version ({ver} != {expected_driver_version}) remains resident pending reboot from OEM purge."
+                    ));
+                    return Ok(true);
+                }
+                return Err(format!(
+                    "{} ({ver} != {expected_driver_version}).",
+                    tr(
+                        "Confirm-install не пройден: в системе осталась прежняя версия видеодрайвера",
+                        "Confirm-install failed: mismatched NVIDIA display driver version remains active",
+                    )
+                ));
+            }
         }
     }
     Ok(saw_code14)
@@ -299,6 +335,9 @@ pub fn install_nvpi_tool_with_ops<G: FnMut(&str)>(
         let src = src_dir.join(f);
         let dst = dst_dir.join(f);
         if ops.path_is_file(&src) {
+            if let Some(parent) = dst.parent() {
+                let _ = ops.create_dir_all(parent);
+            }
             let bytes = ops
                 .copy_file(&src, &dst)
                 .map_err(|e| format!("{} {f}: {e}", tr("Не удалось скопировать", "Failed to copy")))?;
@@ -307,18 +346,22 @@ pub fn install_nvpi_tool_with_ops<G: FnMut(&str)>(
     }
 
     let exe_path = dst_dir.join("nvidiaProfileInspector.exe");
-    if let Some(programs) = ops.sh_folder_path(win32::CSIDL_COMMON_PROGRAMS) {
-        let nv_dir = programs.join("NVIDIA Corporation");
-        let _ = ops.create_dir_all(&nv_dir);
-        let lnk = nv_dir.join("NVIDIA Profile Inspector.lnk");
-        let _ = ops.remove_file(&lnk);
-        match ops.create_shortcut(&lnk, &exe_path, &dst_dir, &exe_path, "NVIDIA Profile Inspector") {
-            Ok(_) => ops.log_line(&format!("Created StartMenu NVPI shortcut: {}", lnk.display())),
-            Err(e) => ops.log_line(&format!("StartMenu NVPI shortcut failed: {e}")),
+    if ops.path_is_file(&exe_path) {
+        if let Some(programs) = ops.sh_folder_path(win32::CSIDL_COMMON_PROGRAMS) {
+            let nv_dir = programs.join("NVIDIA Corporation");
+            let _ = ops.create_dir_all(&nv_dir);
+            let lnk = nv_dir.join("NVIDIA Profile Inspector.lnk");
+            let _ = ops.remove_file(&lnk);
+            match ops.create_shortcut(&lnk, &exe_path, &dst_dir, &exe_path, "NVIDIA Profile Inspector") {
+                Ok(_) => ops.log_line(&format!("Created StartMenu NVPI shortcut: {}", lnk.display())),
+                Err(e) => ops.log_line(&format!("StartMenu NVPI shortcut failed: {e}")),
+            }
         }
+        ops.log_line("NVPI.LNK:StartMenu ok");
+        on_crt("NVPI.LNK:StartMenu[OK]");
+    } else {
+        ops.log_line(&format!("NVPI shortcut skipped: missing {}", exe_path.display()));
     }
-    ops.sh_notify_assoc_changed();
-    on_crt("NVPI.LNK:StartMenu[OK]");
     Ok(())
 }
 
@@ -363,7 +406,9 @@ pub(super) fn register_arp_and_uninstaller(
     pkg_root: &Path,
     meta: &PackageMeta,
     opts: &InstallOptions,
+    vc_needed: bool,
     cert_thumbprint: Option<&str>,
+    cert_added_mask: Option<u32>,
 ) -> Result<(), String> {
     let app_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);
     ops.create_dir_all(&app_dir)
@@ -392,7 +437,7 @@ pub(super) fn register_arp_and_uninstaller(
         opts.install_nvcpl && ops.path_is_dir(&pkg_root.join("Display.NVCPL")),
         opts.install_hdaudio && ops.path_is_dir(&pkg_root.join("HDAudio")),
         opts.install_physx && ops.path_is_dir(&pkg_root.join("PhysX")),
-        opts.install_vcpp && ops.path_is_dir(&pkg_root.join("MSVCRT")),
+        opts.install_vcpp && vc_needed && ops.path_is_dir(&pkg_root.join("MSVCRT")),
         opts.install_nvpi && ops.path_is_dir(&pkg_root.join("NVProfileInspector")),
     );
     let est_kb = (est_mb.saturating_mul(1024)).min(u32::MAX as u64) as u32;
@@ -414,6 +459,9 @@ pub(super) fn register_arp_and_uninstaller(
     ops.reg_set_dword(ARP_KEY_PATH, "InstallNvpi", opts.install_nvpi as u32, RegView::Native64)?;
     if let Some(thumb) = cert_thumbprint.filter(|t| !t.is_empty()) {
         let _ = ops.reg_set_string(ARP_KEY_PATH, "CertThumbprint", thumb, RegView::Native64);
+    }
+    if let Some(mask) = cert_added_mask {
+        let _ = ops.reg_set_dword(ARP_KEY_PATH, "CertAddedMask", mask, RegView::Native64);
     }
     Ok(())
 }

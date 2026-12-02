@@ -12,7 +12,7 @@ use sevenz_turbo::{ArchiveEntry, ArchiveLimits, ArchiveReader, NtTime, Password,
 
 use ofd_core::constants::SFX_UNPACK_MARKER;
 pub use ofd_core::fs_win::clear_readonly_if_exists;
-use ofd_core::fs_win::{prune_empty_nvidia_ancestors, remove_dir_tree_clearing_readonly};
+use ofd_core::fs_win::{is_real_dir, is_reparse_point, prune_empty_nvidia_ancestors, remove_dir_tree_clearing_readonly};
 use ofd_core::i18n::{is_ru, tr};
 use ofd_core::retry::retry_io;
 use ofd_core::win_types::to_wide;
@@ -36,7 +36,6 @@ pub struct UiShared {
     pub total_bytes: AtomicU64,
     pub cancel: AtomicBool,
     pub done: AtomicBool,
-    pub succeeded: AtomicBool,
     pub window_alive: AtomicBool,
 }
 
@@ -50,7 +49,6 @@ impl UiShared {
             total_bytes: AtomicU64::new(1),
             cancel: AtomicBool::new(false),
             done: AtomicBool::new(false),
-            succeeded: AtomicBool::new(false),
             window_alive: AtomicBool::new(true),
         })
     }
@@ -237,6 +235,14 @@ pub fn extract_archive(
             .map(|mut it| it.next().is_none())
             .unwrap_or(false);
     let already_sfx_owned = meta.install_dir.join(SFX_UNPACK_MARKER).is_file();
+    for ancestor in meta.install_dir.ancestors().take(4) {
+        if is_reparse_point(ancestor) {
+            return Err(format!(
+                "Refusing to extract through NTFS junction/reparse point: {}",
+                ancestor.display()
+            ));
+        }
+    }
     fs::create_dir_all(&meta.install_dir).map_err(|e| {
         format!(
             "{} {}: {e}",
@@ -247,6 +253,22 @@ pub fn extract_archive(
     if !existed_before || dir_empty || already_sfx_owned {
         let _ = fs::write(meta.install_dir.join(SFX_UNPACK_MARKER), b"1\n");
     }
+
+    let ensure_safe_subdir = |dir: &Path| -> Result<(), String> {
+        let mut cur = meta.install_dir.clone();
+        if let Ok(rel) = dir.strip_prefix(&meta.install_dir) {
+            for comp in rel.components() {
+                cur.push(comp);
+                if is_reparse_point(&cur) {
+                    return Err(format!(
+                        "Refusing to traverse NTFS junction/reparse point: {}",
+                        cur.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
 
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     created_dirs.insert(meta.install_dir.clone());
@@ -268,6 +290,7 @@ pub fn extract_archive(
 
         if entry.is_directory() {
             if created_dirs.insert(dest_path.clone()) {
+                ensure_safe_subdir(&dest_path).map_err(|msg| sevenz_turbo::Error::Other(msg.into()))?;
                 retry_io(|| fs::create_dir_all(&dest_path))?;
             }
             return Ok(true);
@@ -293,8 +316,14 @@ pub fn extract_archive(
         }
         if let Some(parent) = dest_path.parent() {
             if created_dirs.insert(parent.to_path_buf()) {
+                ensure_safe_subdir(parent).map_err(|msg| sevenz_turbo::Error::Other(msg.into()))?;
                 retry_io(|| fs::create_dir_all(parent))?;
             }
+        }
+        if is_reparse_point(&dest_path) {
+            return Err(sevenz_turbo::Error::Other(
+                format!("Refusing to overwrite symlink/reparse point: {}", dest_path.display()).into(),
+            ));
         }
 
         let mut out = retry_io(|| match File::create(&dest_path) {
@@ -333,7 +362,7 @@ pub fn extract_archive(
 /// Deletes the `.ofd_sfx_unpack` marker LAST so a partial/locked cleanup never revokes ownership.
 pub fn cleanup_partial_unpack_dir(dir: &Path) {
     let marker = dir.join(SFX_UNPACK_MARKER);
-    if !dir.is_dir() || !marker.is_file() {
+    if !is_real_dir(dir) || !marker.is_file() {
         return;
     }
     let all_ok = remove_dir_tree_clearing_readonly(dir, Some(&marker));
@@ -343,6 +372,10 @@ pub fn cleanup_partial_unpack_dir(dir: &Path) {
             && ofd_core::retry::retry_io(|| fs::remove_dir(dir)).is_ok()
         {
             prune_empty_nvidia_ancestors(dir);
+        } else {
+            ofd_core::fs_win::schedule_dir_delete_on_reboot(dir, true, Some(&marker));
         }
+    } else {
+        ofd_core::fs_win::schedule_dir_delete_on_reboot(dir, true, Some(&marker));
     }
 }

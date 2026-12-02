@@ -24,25 +24,50 @@ def _get_rustc_version():
     return _RUSTC_VER_CACHE
 
 
-def compute_engine_source_hash(repo_dir):
-    """Compute deterministic SHA-256 over Rust toolchain/flags, workspace sources, and baked V12+ asset."""
+def compute_engine_source_hash(repo_dir, package="open_franken_setup"):
+    """Compute deterministic SHA-256 over Rust toolchain/flags and only the crate inputs needed by `package`."""
     h = hashlib.sha256()
+    pkg = package or "open_franken_setup"
+    pkg_tag = "" if pkg == "open_franken_setup" else f"|pkg={pkg}"
     h.update(
-        f"rustc={_get_rustc_version()}|rustflags={os.environ.get('RUSTFLAGS', '').strip()}\x00".encode("utf-8")
+        f"rustc={_get_rustc_version()}|rustflags={os.environ.get('RUSTFLAGS', '').strip()}{pkg_tag}\x00".encode("utf-8")
     )
-    src_root = os.path.join(repo_dir, "src")
+    ws_root = os.path.join(repo_dir, "src")
     files = []
-    if os.path.isdir(src_root):
-        for root, dirs, names in os.walk(src_root):
-            dirs[:] = sorted(d for d in dirs if d.lower() != "target")
-            for fn in sorted(names):
-                if fn.lower().endswith(_HASH_EXTS):
-                    files.append(os.path.join(root, fn))
-    v12_pack = os.path.join(repo_dir, "data", "showcase_v12.bin")
-    if os.path.isfile(v12_pack):
-        files.append(v12_pack)
+    for top_file in ("Cargo.toml", "Cargo.lock"):
+        p = os.path.join(ws_root, top_file)
+        if os.path.isfile(p):
+            files.append(p)
 
-    for path in sorted(files):
+    if pkg == "open_franken_sfx":
+        scan_dirs = [
+            os.path.join(ws_root, ".cargo"),
+            os.path.join(ws_root, "crates", "ofd_core"),
+            os.path.join(ws_root, "sfx_rust"),
+        ]
+    elif pkg == "open_franken_setup":
+        scan_dirs = [
+            os.path.join(ws_root, ".cargo"),
+            os.path.join(ws_root, "crates", "ofd_core"),
+            os.path.join(ws_root, "setup_rust"),
+        ]
+    else:
+        scan_dirs = [ws_root]
+
+    for sdir in scan_dirs:
+        if os.path.isdir(sdir):
+            for root, dirs, names in os.walk(sdir):
+                dirs[:] = sorted(d for d in dirs if d.lower() != "target")
+                for fn in sorted(names):
+                    if fn.lower().endswith(_HASH_EXTS):
+                        files.append(os.path.join(root, fn))
+
+    if pkg != "open_franken_sfx":
+        v12_pack = os.path.join(repo_dir, "data", "showcase_v12.bin")
+        if os.path.isfile(v12_pack):
+            files.append(v12_pack)
+
+    for path in sorted(set(files)):
         rel = os.path.relpath(path, repo_dir).replace("\\", "/")
         h.update(rel.encode("utf-8"))
         h.update(b"\x00")
@@ -50,6 +75,41 @@ def compute_engine_source_hash(repo_dir):
             for chunk in iter(lambda: f.read(65536), b""):
                 h.update(chunk)
     return h.hexdigest()[:16]
+
+
+def get_engine_pair_hashes(repo_dir):
+    """Return `(setup_hash, sfx_hash)` for the current workspace."""
+    return (
+        compute_engine_source_hash(repo_dir, "open_franken_setup"),
+        compute_engine_source_hash(repo_dir, "open_franken_sfx"),
+    )
+
+
+def _engine_tested_stamp_path(repo_dir, cache_dir=None):
+    resolved_cache = os.path.abspath(cache_dir) if cache_dir else os.path.join(repo_dir, "build_cache")
+    sh, xh = get_engine_pair_hashes(repo_dir)
+    return os.path.join(resolved_cache, "engine", f".tested_{sh}_{xh}.stamp"), sh, xh
+
+
+def are_engines_cached_and_tested(repo_dir, cache_dir=None):
+    """Return True when both setup.exe and sfx_stub.exe are cached and tested for current sources."""
+    resolved_cache = os.path.abspath(cache_dir) if cache_dir else os.path.join(repo_dir, "build_cache")
+    stamp_path, sh, xh = _engine_tested_stamp_path(repo_dir, resolved_cache)
+    setup_bin = os.path.join(resolved_cache, "engine", sh, "setup.exe")
+    sfx_bin = os.path.join(resolved_cache, "engine", xh, "sfx_stub.exe")
+    return (
+        os.path.isfile(stamp_path)
+        and os.path.isfile(setup_bin) and os.path.getsize(setup_bin) > 0
+        and os.path.isfile(sfx_bin) and os.path.getsize(sfx_bin) > 0
+    )
+
+
+def mark_engines_tested(repo_dir, cache_dir=None):
+    """Write tested stamp for current `(setup_hash, sfx_hash)` pair inside engine cache."""
+    stamp_path, _, _ = _engine_tested_stamp_path(repo_dir, cache_dir)
+    os.makedirs(os.path.dirname(stamp_path), exist_ok=True)
+    with open(stamp_path, "w", encoding="utf-8") as f:
+        f.write("ok\n")
 
 
 def _build_rust_binary(repo_dir, package, exe_name, crate_subdir, offline=False):
@@ -93,15 +153,24 @@ def _build_rust_binary(repo_dir, package, exe_name, crate_subdir, offline=False)
     raise RuntimeError(f"Compiled {exe_name} not found in any expected target dir: {candidates}")
 
 
-def _prune_old_engine_caches(cache_dir, current_hash, keep_max=3):
+def _prune_old_engine_caches(cache_dir, preserve_hashes, keep_max=4):
     """Keep the most recent `keep_max` engine hash folders so build_cache stays bounded."""
     engine_root = os.path.join(cache_dir, "engine")
     if not os.path.isdir(engine_root):
         return
+    preserve = {preserve_hashes} if isinstance(preserve_hashes, str) else set(preserve_hashes)
     entries = []
     for name in os.listdir(engine_root):
         full = os.path.join(engine_root, name)
-        if name == current_hash or not os.path.isdir(full):
+        if os.path.isfile(full) and name.startswith(".tested_") and name.endswith(".stamp"):
+            parts = name[len(".tested_"):-len(".stamp")].split("_")
+            if not all(p in preserve for p in parts):
+                try:
+                    os.remove(full)
+                except OSError:
+                    pass
+            continue
+        if name in preserve or not os.path.isdir(full):
             continue
         try:
             entries.append((os.path.getmtime(full), full))
@@ -110,17 +179,6 @@ def _prune_old_engine_caches(cache_dir, current_hash, keep_max=3):
     entries.sort(reverse=True)
     for _, old_dir in entries[max(0, keep_max - 1):]:
         shutil.rmtree(old_dir, ignore_errors=True)
-
-
-def is_engine_cached(repo_dir, cache_dir=None):
-    """Return True when both setup.exe and sfx_stub.exe exist in build_cache/engine/<src_hash>/."""
-    resolved_cache = os.path.abspath(cache_dir) if cache_dir else os.path.join(repo_dir, "build_cache")
-    src_hash = compute_engine_source_hash(repo_dir)
-    engine_dir = os.path.join(resolved_cache, "engine", src_hash)
-    return all(
-        os.path.isfile(os.path.join(engine_dir, name)) and os.path.getsize(os.path.join(engine_dir, name)) > 0
-        for name in ("setup.exe", "sfx_stub.exe")
-    )
 
 
 def resolve_rust_binary(
@@ -144,7 +202,7 @@ def resolve_rust_binary(
     cache_path = None
     src_hash = None
     if cache_dir:
-        src_hash = compute_engine_source_hash(repo_dir)
+        src_hash = compute_engine_source_hash(repo_dir, package=package)
         engine_dir = os.path.join(cache_dir, "engine", src_hash)
         cache_path = os.path.join(engine_dir, exe_name)
         if not rebuild_engine and os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
@@ -157,7 +215,7 @@ def resolve_rust_binary(
         tmp = f"{cache_path}.{os.getpid()}.tmp"
         shutil.copy2(built, tmp)
         os.replace(tmp, cache_path)
-        _prune_old_engine_caches(cache_dir, src_hash)
+        _prune_old_engine_caches(cache_dir, set(get_engine_pair_hashes(repo_dir)))
     return built
 
 

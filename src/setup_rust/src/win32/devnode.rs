@@ -157,6 +157,24 @@ unsafe fn read_dev_prop_multi_sz(devs: HANDLE, did: &SP_DEVINFO_DATA, prop: u32)
     res
 }
 
+unsafe fn remove_devnode(devs: HANDLE, did: &SP_DEVINFO_DATA) -> bool {
+    let mut params = SP_REMOVEDEVICE_PARAMS {
+        class_install_header: SP_CLASSINSTALL_HEADER {
+            cb_size: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
+            install_function: DIF_REMOVE,
+        },
+        scope: DI_REMOVEDEVICE_GLOBAL,
+        hw_profile: 0,
+    };
+    SetupDiSetClassInstallParamsW(
+        devs,
+        did,
+        &mut params as *mut SP_REMOVEDEVICE_PARAMS as *const SP_CLASSINSTALL_HEADER,
+        std::mem::size_of::<SP_REMOVEDEVICE_PARAMS>() as u32,
+    ) != 0
+        && SetupDiCallClassInstaller(DIF_REMOVE, devs, did) != 0
+}
+
 /// Remove phantom (disconnected / non-present) NVIDIA PCI & HDAudio devices.
 pub fn remove_phantom_nvidia_devices() -> usize {
     let mut removed = 0usize;
@@ -181,17 +199,9 @@ pub fn remove_phantom_nvidia_devices() -> usize {
             let mut st = 0u32;
             let mut prob = 0u32;
             let cm = CM_Get_DevNode_Status(&mut st, &mut prob, did.dev_inst, 0);
-            if cm == CR_NO_SUCH_DEVNODE {
-                let hdr = SP_CLASSINSTALL_HEADER {
-                    cb_size: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
-                    install_function: DIF_REMOVE,
-                };
-                if SetupDiSetClassInstallParamsW(devs, &did, &hdr, std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32) != 0
-                    && SetupDiCallClassInstaller(DIF_REMOVE, devs, &did) != 0
-                {
-                    log_line(&format!("Removed phantom device: {inst_up}"));
-                    removed += 1;
-                }
+            if cm == CR_NO_SUCH_DEVNODE && remove_devnode(devs, &did) {
+                log_line(&format!("Removed phantom device: {inst_up}"));
+                removed += 1;
             }
         }
         SetupDiDestroyDeviceInfoList(devs);
@@ -217,17 +227,9 @@ pub fn remove_dangling_root_devices(prefixes: &[&str]) -> usize {
                 continue;
             }
             let inst_up = from_wide(&id_buf).to_ascii_uppercase();
-            if prefixes.iter().any(|p| inst_up.starts_with(&p.to_ascii_uppercase())) {
-                let hdr = SP_CLASSINSTALL_HEADER {
-                    cb_size: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
-                    install_function: DIF_REMOVE,
-                };
-                if SetupDiSetClassInstallParamsW(devs, &did, &hdr, std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32) != 0
-                    && SetupDiCallClassInstaller(DIF_REMOVE, devs, &did) != 0
-                {
-                    log_line(&format!("Removed dangling virtual device: {inst_up}"));
-                    removed += 1;
-                }
+            if prefixes.iter().any(|p| inst_up.starts_with(&p.to_ascii_uppercase())) && remove_devnode(devs, &did) {
+                log_line(&format!("Removed dangling virtual device: {inst_up}"));
+                removed += 1;
             }
         }
         SetupDiDestroyDeviceInfoList(devs);
@@ -355,7 +357,15 @@ pub fn uninstall_msi_by_upgrade_codes(upgrade_codes: &[&str]) -> bool {
         let reboot_suppress = to_wide("REBOOT=ReallySuppress");
         for (code, prod, prod_buf) in targets {
             log_line(&format!("Uninstalling old MSI product {prod} (UpgradeCode {code})"));
-            let rc = MsiConfigureProductExW(prod_buf.as_ptr(), 0, 2 /* INSTALLSTATE_ABSENT */, reboot_suppress.as_ptr());
+            let mut rc = MsiConfigureProductExW(prod_buf.as_ptr(), 0, 2 /* INSTALLSTATE_ABSENT */, reboot_suppress.as_ptr());
+            for _ in 0..4 {
+                if rc != 1618 {
+                    break;
+                }
+                log_line(&format!("MSI mutex busy (1618) while uninstalling {prod}; retrying..."));
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                rc = MsiConfigureProductExW(prod_buf.as_ptr(), 0, 2 /* INSTALLSTATE_ABSENT */, reboot_suppress.as_ptr());
+            }
             if rc == 3010 || rc == 1641 {
                 reboot_required = true;
             }
@@ -421,14 +431,6 @@ pub fn active_nvidia_display_state() -> (bool, Option<String>) {
         }
     }
     (false, None)
-}
-
-pub fn has_active_nvidia_display_driver() -> bool {
-    active_nvidia_display_state().0
-}
-
-pub fn active_nvidia_display_version() -> Option<String> {
-    active_nvidia_display_state().1
 }
 
 /// Query CM_Get_DevNode_Status for present PCI Display VEN_10DE GPUs (excluding Audio/USB-C functions).

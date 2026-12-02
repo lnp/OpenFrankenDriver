@@ -46,11 +46,8 @@ fn make_test_app_state(
         last_jelly_ms: now_ms,
         last_paint_ms: now_ms,
         showcase_dib: super::showcase_v12::ShowcaseDibCache::default(),
-        backbuf_bmp: std::ptr::null_mut(),
-        backbuf_w: 0,
-        backbuf_h: 0,
+        backbuf: Default::default(),
         fonts: FontCache::default(),
-        dots_track_rc: RECT::default(),
         dots_first_cx: 0.0,
         dots_step_x: 0.0,
         dots_dragging: false,
@@ -298,9 +295,9 @@ fn render_three_stage_screenshots() {
         st.cat.x = 76.0;
         st.cat.y = floor_y;
         st.cat.hearts = vec![
-            HeartParticle { x: 66.0, y: floor_y - 32.0, vx: -8.0, vy: -22.0, size: 11.0, life: 0.9, tint_idx: 0 },
-            HeartParticle { x: 82.0, y: floor_y - 44.0, vx: 6.0, vy: -26.0, size: 12.0, life: 0.8, tint_idx: 2 },
-            HeartParticle { x: 74.0, y: floor_y - 24.0, vx: 2.0, vy: -19.0, size: 10.0, life: 0.9, tint_idx: 1 },
+            HeartParticle { x: 66.0, y: floor_y - 32.0, vx: -8.0, vy: -22.0, life: 0.9, tint_idx: 0 },
+            HeartParticle { x: 82.0, y: floor_y - 44.0, vx: 6.0, vy: -26.0, life: 0.8, tint_idx: 2 },
+            HeartParticle { x: 74.0, y: floor_y - 24.0, vx: 2.0, vy: -19.0, life: 0.9, tint_idx: 1 },
         ];
         render_frame(&mut st, "stage3_done.bmp");
 
@@ -594,8 +591,133 @@ fn current_crt_phase_tracks_nvcpl_and_step9_cleanly() {
     st.opts.install_nvcpl = false;
     st.progress = 90;
     assert_eq!(st.current_crt_phase(), 3);
+    st.opts.install_physx = false;
+    st.opts.install_nvpi = false;
+    st.opts.install_vcpp = true;
+    st.sys.vc_x64_ok = true;
+    st.sys.vc_x86_ok = true;
+    assert_eq!(st.current_crt_phase(), 2);
+    st.opts.install_vcpp = false;
+    assert_eq!(st.current_crt_phase(), 2);
+    st.opts.install_hdaudio = false;
+    assert_eq!(st.current_crt_phase(), 1);
     st.progress = 97;
     assert_eq!(st.current_crt_phase(), 5);
     st.progress = 100;
     assert_eq!(st.current_crt_phase(), 6);
+
+    st.cat.caught = Some(CaughtRibbon {
+        glyph_idx: 0,
+        is_red: false,
+        mode: CatchPlayMode::BunnyKicks,
+        vx: 10.0,
+        vy: 20.0,
+        nodes_x: [100.0; 6],
+        nodes_y: [200.0; 6],
+    });
+    st.cat.hearts.push(HeartParticle {
+        x: 50.0,
+        y: 80.0,
+        vx: 4.0,
+        vy: -8.0,
+        life: 1.0,
+        tint_idx: 0,
+    });
+    st.cat.rain_init = true;
+    super::rescale_cat_for_dpi(&mut st, 96, 192);
+    assert!((st.cat.caught.as_ref().unwrap().nodes_x[0] - 200.0).abs() < 0.01);
+    assert!((st.cat.hearts[0].y - 160.0).abs() < 0.01);
+}
+
+#[test]
+fn ui_renders_all_screens_to_memory_dc() {
+    extern "system" {
+        fn GetDC(hwnd: HWND) -> HDC;
+        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        fn CreateDIBSection(
+            hdc: HDC,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> HBITMAP;
+        fn GdiFlush() -> i32;
+    }
+
+    unsafe {
+        let mut gp_token: usize = 0;
+        let gp_in = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: 0,
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        let _ = GdiplusStartup(&mut gp_token, &gp_in, std::ptr::null_mut());
+
+        let (cw, ch, sb_w) = (900i32, 580i32, 284i32);
+        let scr_dc = GetDC(std::ptr::null_mut());
+        let mem = CreateCompatibleDC(scr_dc);
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: cw,
+                bi_height: -ch,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0,
+                bi_size_image: (cw * ch * 4) as u32,
+                bi_x_pels: 0,
+                bi_y_pels: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0; 3],
+        };
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(scr_dc, &bmi, 0, &mut bits_ptr, std::ptr::null_mut(), 0);
+        assert!(!dib.is_null() && !bits_ptr.is_null());
+        let old_bmp = SelectObject(mem, dib as HGDIOBJ);
+        SetBkMode(mem, TRANSPARENT);
+
+        let meta = gpu::PackageMeta::default();
+        let sys = gpu::detect_system_summary(&meta);
+        let now_ms = win32::tick_count();
+        let slides = crate::slides::load_from_package(&PathBuf::from("."), 1);
+        let mut st = make_test_app_state(
+            PathBuf::from("."),
+            meta,
+            sys,
+            ComponentAvailability::default(),
+            slides,
+            now_ms,
+        );
+        st.push_crt_tokens(&["MATCH.INF=>nv_dispi.inf".to_string()], 1);
+        st.crt_revealed_chars = st.crt_stream.chars().count();
+
+        let cr = RECT { left: 0, top: 0, right: cw, bottom: ch };
+        let px_bytes = (cw * ch * 4) as usize;
+        for (idx, screen) in [Screen::Components, Screen::Installing, Screen::Done].into_iter().enumerate() {
+            st.screen = screen;
+            st.progress = if matches!(screen, Screen::Installing) { 55 } else { 100 };
+            st.hits.clear();
+            fill_rect(mem, cr, COL_BG);
+            paint_header(mem, &mut st, sb_w, cw);
+            paint_sidebar(mem, &mut st, sb_w, ch);
+            paint_content(mem, &mut st, sb_w, cw, ch);
+            draw_square_border(mem, cr, COL_OUTER_BORDER);
+            GdiFlush();
+            let px = std::slice::from_raw_parts(bits_ptr as *const u8, px_bytes);
+            assert!(px.iter().any(|&b| b != 0), "blank frame rendered for screen #{idx}");
+        }
+
+        drop(st);
+        SelectObject(mem, old_bmp);
+        DeleteObject(dib as HGDIOBJ);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), scr_dc);
+        if gp_token != 0 {
+            GdiplusShutdown(gp_token);
+        }
+    }
 }

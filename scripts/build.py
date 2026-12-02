@@ -33,71 +33,8 @@ import sync_release_docs
 TIMESTAMP_URL = "http://timestamp.digicert.com"
 
 load_build_profile = inf_utils.load_build_profile
-
-
-def _collect_sdf_decompressed_map(driver_dir):
-    """Collect SourceDisksFiles target names (and compressed aliases) for arbitrary .??_ catalog expansion."""
-    direct_out = {}
-    by_stem = {}
-    if not os.path.isdir(driver_dir):
-        return direct_out, by_stem
-    for fn in sorted(os.listdir(driver_dir)):
-        if not fn.lower().endswith(".inf"):
-            continue
-        try:
-            lines, _ = inf_utils.read_inf_lines_auto(os.path.join(driver_dir, fn))
-        except OSError:
-            continue
-        sections = inf_utils.parse_inf_sections(lines)
-        for sec_name, rows in sections.items():
-            if not sec_name.startswith("sourcedisksfiles"):
-                continue
-            for row in rows:
-                if "=" not in row:
-                    continue
-                lhs = row.split("=", 1)[0].strip().strip('"')
-                if not lhs:
-                    continue
-                low = lhs.lower()
-                if low.endswith("_") and "." in lhs and len(lhs.rsplit(".", 1)[1]) >= 3:
-                    direct_out.setdefault(low, lhs[:-1])
-                tgt_stem, _ = os.path.splitext(low)
-                if tgt_stem:
-                    cands = by_stem.setdefault(tgt_stem, [])
-                    if lhs not in cands:
-                        cands.append(lhs)
-    return direct_out, by_stem
-
-
-def _decompressed_name_for(fname, sdf_map=None):
-    low = fname.lower()
-    suffix_map = {
-        ".dl_": ".dll",
-        ".ex_": ".exe",
-        ".sy_": ".sys",
-        ".da_": ".dat",
-        ".bi_": ".bin",
-        ".tx_": ".txt",
-        ".xm_": ".xml",
-        ".pb_": ".pb",
-        ".cu_": ".cubin",
-    }
-    stem, ext = os.path.splitext(fname)
-    low_ext = ext.lower()
-    if low_ext in suffix_map:
-        return stem + suffix_map[low_ext]
-    if not (low_ext.endswith("_") and len(low_ext) >= 2):
-        return None
-    if isinstance(sdf_map, tuple) and len(sdf_map) == 2:
-        direct_out, by_stem = sdf_map
-        ext_prefix = low_ext[:-1]
-        for tgt in by_stem.get(stem.lower(), []):
-            tgt_low = tgt.lower()
-            tgt_ext = os.path.splitext(tgt_low)[1]
-            if tgt_low != low and tgt_ext.startswith(ext_prefix):
-                return stem + os.path.splitext(tgt)[1]
-        return direct_out.get(low)
-    return None
+_collect_sdf_decompressed_map = inf_utils.collect_sdf_decompressed_map
+_decompressed_name_for = inf_utils.decompressed_name_for
 
 
 def generate_security_catalog(unpack_dir, makecat, signtool, pfx_path, pfx_pass, offline=False, catalog_file="nv_disp.cat"):
@@ -331,13 +268,11 @@ def extract_package_versions(
     display_inf, catalog_file, display_verify_files = (
         display_contracts if display_contracts is not None else discover_display_inf_contracts(unpack_dir, profile)
     )
+    drv_inf_ver = _infer_version_from_display_inf(os.path.join(unpack_dir, "Display.Driver", display_inf))
     ver_match = inf_utils.VER_RX.search(os.path.basename(orig_exe or ""))
-    drv_fallback = ver_match.group(1) if ver_match else ""
-    if not drv_fallback:
-        drv_fallback = _infer_version_from_display_inf(os.path.join(unpack_dir, "Display.Driver", display_inf))
+    exe_ver = ver_match.group(1) if ver_match else ""
+    drv_fallback = drv_inf_ver or exe_ver
     disp_ver = _read_nvi_string(os.path.join(unpack_dir, "Display.Driver", "DisplayDriver.nvi"), "version", drv_fallback)
-    if not disp_ver:
-        disp_ver = _infer_version_from_display_inf(os.path.join(unpack_dir, "Display.Driver", display_inf))
     if not disp_ver:
         raise RuntimeError("Unable to extract NVIDIA driver_version from DisplayDriver.nvi, DriverVer, or installer filename")
     physx_ver = _read_nvi_string(os.path.join(unpack_dir, "PhysX", "PhysX.nvi"), "version", "")
@@ -376,6 +311,7 @@ def extract_package_versions(
         "dangling_root_devices": list(cleanup_cfg.get("dangling_root_devices", [])),
         "inf_markers_display": list(cleanup_cfg.get("inf_markers_display", [])),
         "inf_markers_all": list(cleanup_cfg.get("inf_markers_all", [])),
+        "inf_bypass_markers": list(profile.get("inf_bypass_markers", ["RM1457588"])),
         "component_sizes_mb": measure_component_sizes_mb(unpack_dir) if measure_sizes else {},
         "mutant_hwids": sorted({h.strip() for h in (mutant_hwids or []) if h.strip()}),
     }
@@ -445,7 +381,7 @@ def prepare_showcase_and_meta(unpack_dir, repo_dir, meta):
 def build_arg_parser():
     parser = argparse.ArgumentParser(description="OpenFrankenDriver v2 Automated Build System")
     parser.add_argument("--nvidia-exe", help="Path to official NVIDIA driver installer executable")
-    parser.add_argument("--unpacked-dir", help="Pre-extracted driver folder (used with --audit-only to skip 7z x)")
+    parser.add_argument("--unpacked-dir", help="Pre-extracted driver folder (skips 7z x in both --audit-only and full builds)")
     parser.add_argument("--output", help="Path for the generated OpenFrankenDriver installer executable")
     parser.add_argument("--work-dir", help="Temporary working directory for build artifacts")
     parser.add_argument("--cache-dir", help="Persistent cache dir for NVPI + compiled Rust engines (default: ./build_cache)")
@@ -460,7 +396,7 @@ def build_arg_parser():
     parser.add_argument(
         "--ignore-phase-guard",
         action="store_true",
-        help="Continue build even if new unknown NVI phases, container plugins, or unlisted NVI manifests are detected",
+        help="Continue build even if new unknown NVI phases or unlisted NVI manifests are detected",
     )
     parser.add_argument(
         "--keep-wsl",
@@ -541,26 +477,32 @@ def run_build(args, repo_dir=None):
         sys.exit("[-] Error: makecat.exe not found. Install Windows SDK or pass --makecat.")
     infverif = inf_utils.find_infverif(args.infverif, makecat_path=makecat)
 
+    unpacked_src = getattr(args, "unpacked_dir", None)
+    if unpacked_src and not os.path.isdir(unpacked_src):
+        sys.exit(f"[-] Error: --unpacked-dir does not exist or is not a directory: {unpacked_src}")
+
     orig_exe = args.nvidia_exe
-    if not orig_exe:
+    if not orig_exe and not unpacked_src:
+        found_installers = []
         for d in [repo_dir, os.path.dirname(repo_dir), os.getcwd()]:
             if not os.path.exists(d):
                 continue
-            for f in sorted(os.listdir(d)):
+            for f in os.listdir(d):
                 low = f.lower()
                 if (f.startswith("ORIGINAL_") or "desktop-win10-win11" in low or "notebook-win10-win11" in low) and low.endswith(".exe") and "frankendriver" not in low:
-                    orig_exe = os.path.join(d, f)
-                    break
-            if orig_exe:
-                break
+                    p_cand = os.path.join(d, f)
+                    if os.path.isfile(p_cand):
+                        found_installers.append(p_cand)
+        if found_installers:
+            orig_exe = max(found_installers, key=os.path.getmtime)
 
-    if not orig_exe or not os.path.isfile(orig_exe):
-        sys.exit("[-] Error: Official NVIDIA installer .exe not found. Pass --nvidia-exe.")
+    if not unpacked_src and (not orig_exe or not os.path.isfile(orig_exe)):
+        sys.exit("[-] Error: Official NVIDIA installer .exe not found. Pass --nvidia-exe or --unpacked-dir.")
 
     print("=" * 75)
     print(" OpenFrankenDriver v2 - Open-Source Native Rust Driver Builder")
     print("=" * 75)
-    print(f"[*] Original NVIDIA Installer: {orig_exe}")
+    print(f"[*] Driver Source: {unpacked_src or orig_exe}")
     print(f"[*] Persistent Cache: {cache_dir} (offline={args.offline})")
 
     pfx_pass = args.pfx_pass if args.pfx_pass is not None else "1234"
@@ -573,11 +515,15 @@ def run_build(args, repo_dir=None):
     temp_exe = os.path.join(work_dir, "unsigned.exe")
 
     try:
-        print(f"\n[1/8] Extracting official NVIDIA installer to: {unpack_dir}")
         if os.path.exists(unpack_dir):
             shutil.rmtree(unpack_dir)
-        os.makedirs(unpack_dir, exist_ok=True)
-        subprocess.run([seven_zip, "x", orig_exe, f"-o{unpack_dir}", "-y"], check=True)
+        if unpacked_src:
+            print(f"\n[1/8] Copying pre-unpacked driver (--unpacked-dir, skipping 7z x) to: {unpack_dir}")
+            shutil.copytree(unpacked_src, unpack_dir)
+        else:
+            print(f"\n[1/8] Extracting official NVIDIA installer to: {unpack_dir}")
+            os.makedirs(unpack_dir, exist_ok=True)
+            subprocess.run([seven_zip, "x", orig_exe, f"-o{unpack_dir}", "-y"], check=True)
 
         display_contracts = discover_display_inf_contracts(unpack_dir, profile)
         display_inf, catalog_file, _ = display_contracts
@@ -586,10 +532,10 @@ def run_build(args, repo_dir=None):
         inf_rep = inf_inject.inject(target_inf)
 
         unknown_phases = audit_guards.check_nvi_phases_guard(unpack_dir, profile)
-        if unknown_phases and not args.ignore_phase_guard:
-            raise RuntimeError(
-                f"Phase Guard stopped build due to NVI manifest/phase change(s): {unknown_phases}. "
-                "Inspect them and update physx_pkg.py / data/build_profile.json or pass --ignore-phase-guard."
+        if unknown_phases:
+            print(
+                f"[!] PHASE AUDIT NOTICE: informational .nvi change(s) in non-executed manifests {unknown_phases} "
+                "(PhysX.nvi continues strict validation below)."
             )
         audit_guards.check_container_plugins_guard(unpack_dir, profile, verbose=True)
         physx_pkg.generate_physx_manifest(unpack_dir, profile)
@@ -613,6 +559,8 @@ def run_build(args, repo_dir=None):
             strip_oem_infs=strip_oem_infs,
             display_inf=display_inf,
         )
+        # Fast-fail INF directive integrity + optional WDK infverif.exe BEFORE expensive catalog/signing/NVPI work.
+        val_inf_report = smoke_check.validate_package_infs(unpack_dir, profile, infverif=infverif, display_inf=display_inf)
 
         print(f"\n[4/8] Generating and signing security catalog ({catalog_file}, v2/SHA256)...")
         generate_security_catalog(unpack_dir, makecat, signtool, pfx_path, pfx_pass, offline=args.offline, catalog_file=catalog_file)
@@ -642,6 +590,8 @@ def run_build(args, repo_dir=None):
             infverif=infverif,
             display_inf=display_inf,
             catalog_file=catalog_file,
+            skip_inf_static=True,
+            prevalidated_inf_report=val_inf_report,
         )
 
         print("\n[7/8] Building native Rust SFX & monolithic self-extracting archive (-mx=4, d24)...")

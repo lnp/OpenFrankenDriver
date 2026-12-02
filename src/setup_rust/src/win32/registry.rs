@@ -73,6 +73,7 @@ pub fn reg_read_string_checked(path: &str, value_name: &str, view: RegView) -> R
                 return Ok(Some(String::new()));
             }
             let mut buf = vec![0u8; cb as usize + 2];
+            cb = buf.len() as u32;
             let rc2 = unsafe {
                 RegQueryValueExW(h, w_val.as_ptr(), std::ptr::null_mut(), &mut typ, buf.as_mut_ptr(), &mut cb)
             };
@@ -234,8 +235,8 @@ pub fn reg_delete_tree(path: &str, view: RegView) {
     };
     let w_sub = to_wide(sub);
     let mut h: HKEY = std::ptr::null_mut();
-    // Avoid KEY_ALL_ACCESS (which demands WRITE_DAC/WRITE_OWNER and fails with ACCESS_DENIED on SYSTEM-owned NVIDIA keys).
-    let access = DELETE | KEY_READ | KEY_WRITE | view.sam();
+    // Avoid KEY_ALL_ACCESS / KEY_WRITE (which fail with ACCESS_DENIED on SYSTEM-owned NVIDIA keys); RegDeleteTreeW only needs read-enum + DELETE.
+    let access = DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | view.sam();
     if unsafe { RegOpenKeyExW(root, w_sub.as_ptr(), 0, access, &mut h) } == ERROR_SUCCESS {
         unsafe {
             RegDeleteTreeW(h, std::ptr::null());

@@ -587,19 +587,19 @@ pub(super) unsafe fn draw_stage_block(hdc: HDC, st: &AppState, sb_w: i32, stage_
 }
 
 
-/// Draw monospace glyphs with per-character colors & Variant 5 ("Вихрь Лапки") paw scatter!
-pub(super) unsafe fn draw_shatterable_glyphs(
+/// Per-character paw-scatter pass ("Вихрь Лапки") used when glyphs shatter or sit near the cat's paw.
+unsafe fn draw_shatterable_iter<I: Iterator<Item = (char, u32)>>(
     hdc: HDC,
     st: &mut AppState,
     row_id: usize,
     x0: i32,
     y0: i32,
     line_h: i32,
-    glyphs: &[(char, u32)],
+    char_w: i32,
+    chars: I,
     font: HFONT,
     max_right: i32,
 ) {
-    let char_w = text_width(hdc, font, "M").max(5);
     let paw_x = st.cat.paw_tip_x;
     let paw_y = st.cat.paw_tip_y;
     let paw_on = st.cat.paw_touching;
@@ -607,7 +607,7 @@ pub(super) unsafe fn draw_shatterable_glyphs(
     let scale = (st.dpi as f64) / 96.0;
 
     let mut cur_x = x0;
-    for (ci, &(ch, col)) in glyphs.iter().enumerate() {
+    for (ci, (ch, col)) in chars.enumerate() {
         if cur_x + char_w > max_right {
             break;
         }
@@ -657,6 +657,52 @@ pub(super) unsafe fn draw_shatterable_glyphs(
     }
 }
 
+/// Draw monospace glyphs with per-character colors & Variant 5 ("Вихрь Лапки") paw scatter!
+pub(super) unsafe fn draw_shatterable_glyphs(
+    hdc: HDC,
+    st: &mut AppState,
+    row_id: usize,
+    x0: i32,
+    y0: i32,
+    line_h: i32,
+    glyphs: &[(char, u32)],
+    font: HFONT,
+    max_right: i32,
+) {
+    let char_w = text_width(hdc, font, "M").max(5);
+    let cy = (y0 + line_h / 2) as f64;
+    let has_row_shatter = st.cat.shattered.iter().any(|s| s.row == row_id);
+    let near_paw = st.cat.paw_touching && (cy - st.cat.paw_tip_y).abs() < st.s(32) as f64;
+    if !has_row_shatter && !near_paw {
+        // Fast path: when no glyphs in this row are shattered or near the cat's paw, batch same-color spans in one DrawTextW call.
+        let mut cur_x = x0;
+        let mut i = 0usize;
+        let mut run = String::new();
+        while i < glyphs.len() && cur_x + char_w <= max_right {
+            let run_col = glyphs[i].1;
+            let run_x = cur_x;
+            run.clear();
+            while i < glyphs.len() && glyphs[i].1 == run_col && cur_x + char_w <= max_right {
+                run.push(glyphs[i].0);
+                cur_x += char_w;
+                i += 1;
+            }
+            if run.bytes().any(|b| b != b' ') {
+                draw_text(
+                    hdc,
+                    &run,
+                    RECT { left: run_x, top: y0, right: (cur_x + char_w).min(max_right + char_w), bottom: y0 + line_h },
+                    font,
+                    run_col,
+                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+        return;
+    }
+    draw_shatterable_iter(hdc, st, row_id, x0, y0, line_h, char_w, glyphs.iter().copied(), font, max_right);
+}
+
 pub(super) unsafe fn draw_shatterable_line(
     hdc: HDC,
     st: &mut AppState,
@@ -669,8 +715,23 @@ pub(super) unsafe fn draw_shatterable_line(
     col: u32,
     max_right: i32,
 ) {
-    let glyphs: Vec<(char, u32)> = text.chars().map(|ch| (ch, col)).collect();
-    draw_shatterable_glyphs(hdc, st, row_id, x0, y0, line_h, &glyphs, font, max_right);
+    let char_w = text_width(hdc, font, "M").max(5);
+    let cy = (y0 + line_h / 2) as f64;
+    let has_row_shatter = st.cat.shattered.iter().any(|s| s.row == row_id);
+    let near_paw = st.cat.paw_touching && (cy - st.cat.paw_tip_y).abs() < st.s(32) as f64;
+    if !has_row_shatter && !near_paw {
+        // Zero-allocation fast path for monochrome non-shattering lines.
+        let max_chars = ((max_right - x0).max(0) / char_w) as usize;
+        let end_byte = text.char_indices().nth(max_chars).map_or(text.len(), |(b, _)| b);
+        let prefix = &text[..end_byte];
+        if prefix.bytes().any(|b| b != b' ') {
+            let count = prefix.chars().count() as i32;
+            let right = (x0 + count * char_w + char_w).min(max_right + char_w);
+            draw_text(hdc, prefix, RECT { left: x0, top: y0, right, bottom: y0 + line_h }, font, col, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        return;
+    }
+    draw_shatterable_iter(hdc, st, row_id, x0, y0, line_h, char_w, text.chars().map(|ch| (ch, col)), font, max_right);
 }
 
 pub(super) unsafe fn paint_sidebar(hdc: HDC, st: &mut AppState, sb_w: i32, ch: i32) {
@@ -865,8 +926,19 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
             if st.opts.install_hdaudio {
                 items.push((2, format!("HD Audio {}", st.meta.hdaudio_version)));
             }
-            if st.opts.install_physx || st.opts.install_nvpi || st.opts.install_vcpp {
-                items.push((3, "PhysX + NVPI + VC++".to_string()));
+            let install_vcpp_needed = st.opts.install_vcpp && !(st.sys.vc_x64_ok && st.sys.vc_x86_ok);
+            if st.opts.install_physx || st.opts.install_nvpi || install_vcpp_needed {
+                let mut parts = Vec::with_capacity(3);
+                if st.opts.install_physx {
+                    parts.push("PhysX");
+                }
+                if st.opts.install_nvpi {
+                    parts.push("NVPI");
+                }
+                if install_vcpp_needed {
+                    parts.push("VC++");
+                }
+                items.push((3, parts.join(" + ")));
             }
             if st.opts.install_nvcpl {
                 items.push((4, tr("Панель NVCPL (Win32)", "Control Panel (Win32)").to_string()));
@@ -972,9 +1044,11 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
                     .map(|(ci, ch_c)| (ch_c, st.crt_char_phases.get(ci).copied().unwrap_or(active_phase)))
                     .collect();
                 let mut wrapped = wrap_tokens(&all_toks, limit_w);
-                // Re-wrap the bottom rows that sit beside the sleeping cat silhouette using `safe_limit_w`.
-                if safe_rows_from_bottom > 0 && wrapped.len() > safe_rows_from_bottom && safe_limit_w < limit_w {
-                    let split_at = wrapped.len().saturating_sub(safe_rows_from_bottom);
+                // Re-wrap only rows that actually intersect the sleeping cat zone near the bottom of the CRT box.
+                let safe_start_row = max_lines.saturating_sub(safe_rows_from_bottom);
+                let overlap_rows = wrapped.len().saturating_sub(safe_start_row).min(safe_rows_from_bottom);
+                if overlap_rows > 0 && safe_limit_w < limit_w {
+                    let split_at = wrapped.len().saturating_sub(overlap_rows);
                     let tail_toks: Vec<(char, u8)> = wrapped.drain(split_at..).flatten().collect();
                     wrapped.extend(wrap_tokens(&tail_toks, safe_limit_w));
                 }
@@ -986,22 +1060,25 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
             let start_idx = total.saturating_sub(max_lines);
             let slice_start = start_idx;
             let f_log_bold = make_mono_font(st, 10, FW_BOLD);
+            let mut row_glyphs: Vec<(char, u32)> = Vec::new();
             for idx in 0..(total - slice_start) {
                 let is_last = slice_start + idx + 1 == total;
-                let mut row_glyphs: Vec<(char, u32)> = st.crt_wrap_cache[slice_start + idx]
-                    .iter()
-                    .map(|&(ch, ph)| {
-                        let col = if ph < active_phase {
-                            // Completed component above is checked [✓] -> dim ONLY its log tokens!
-                            rgb(53, 111, 66)
-                        } else if is_last {
-                            rgb(168, 255, 146)
-                        } else {
-                            COL_CRT_PH
-                        };
-                        (ch, col)
-                    })
-                    .collect();
+                row_glyphs.clear();
+                row_glyphs.extend(
+                    st.crt_wrap_cache[slice_start + idx]
+                        .iter()
+                        .map(|&(ch, ph)| {
+                            let col = if ph < active_phase {
+                                // Completed component above is checked [✓] -> dim ONLY its log tokens!
+                                rgb(53, 111, 66)
+                            } else if is_last {
+                                rgb(168, 255, 146)
+                            } else {
+                                COL_CRT_PH
+                            };
+                            (ch, col)
+                        }),
+                );
                 if is_last && show_cursor {
                     row_glyphs.push(('_', rgb(168, 255, 146)));
                 }

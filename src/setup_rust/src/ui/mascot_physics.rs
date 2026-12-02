@@ -19,14 +19,13 @@ pub(super) unsafe fn spawn_hearts(st: &mut AppState, count: usize) {
             y: top_y - ry * 10.0 * scale,
             vx: r_vx * 44.0 * scale,
             vy: (-36.0 - r_vy * 48.0) * scale,
-            size: ((9.0 + (i % 4) as f64 * 1.4) * scale) as f32,
             life: 1.2 + (i % 3) as f64 * 0.2,
             tint_idx: i,
         });
     }
 }
 
-pub(super) unsafe fn poke_cat(hwnd: HWND, st: &mut AppState) {
+pub(super) unsafe fn poke_cat(st: &mut AppState) {
     let now_ms = win32::tick_count();
     st.cat.poke_times_ms.retain(|&ts| now_ms.saturating_sub(ts) <= 5_000);
     st.cat.poke_times_ms.push(now_ms);
@@ -37,9 +36,7 @@ pub(super) unsafe fn poke_cat(hwnd: HWND, st: &mut AppState) {
         spawn_hearts(st, 22);
         st.cat.boosty_banner_t = 4.5;
         st.cat.poke_times_ms.clear();
-        let op = to_wide("open");
-        let url = to_wide("https://boosty.to/defrag");
-        ShellExecuteW(hwnd, op.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
+        win32::open_url_external("https://boosty.to/defrag");
     } else {
         let cnt = match streak {
             1 => 4,
@@ -691,11 +688,9 @@ pub(super) unsafe fn tick_cat_and_matrix(hwnd: HWND, st: &mut AppState) {
                 c.step_vel = step / dt;
                 c.hind_step_phase += step.abs() * 0.22;
                 c.hip_sway = c.hind_step_phase.sin() * 2.5 * scale;
-                c.lean_ang += ((delta_x * 0.003).clamp(-0.16, 0.16) - c.lean_ang) * (dt * 10.0).min(1.0);
             } else {
                 c.step_vel *= 0.82;
                 c.hip_sway = (t * 2.0).sin() * 0.9 * scale;
-                c.lean_ang += ((mdx * 0.002) - c.lean_ang) * (dt * 8.0).min(1.0);
             }
 
             c.poke_wait -= dt;

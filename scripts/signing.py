@@ -6,6 +6,22 @@ import sys
 import time
 
 
+def verify_authenticode_thumbprint(target_file, cer_path):
+    """Verify via PowerShell that target_file Authenticode signer matches cer_path and is valid."""
+    t_q = os.path.abspath(target_file).replace("'", "''")
+    c_q = os.path.abspath(cer_path).replace("'", "''")
+    ps = (
+        f"$cer = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{c_q}'); "
+        f"$sig = Get-AuthenticodeSignature -FilePath '{t_q}'; "
+        "if (-not $sig.SignerCertificate) { throw 'No Authenticode signer certificate' }; "
+        "if ($sig.Status -eq 'HashMismatch' -or $sig.Status -eq 'NotSigned') { throw \"Invalid signature status: $($sig.Status)\" }; "
+        "if ($sig.SignerCertificate.Thumbprint -ne $cer.Thumbprint) { throw \"Signer thumbprint mismatch: $($sig.SignerCertificate.Thumbprint) != $($cer.Thumbprint)\" }"
+    )
+    res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout or "Authenticode thumbprint check failed").strip())
+
+
 def resolve_signing_certs(repo_dir, pfx_arg=None, pfx_pass="1234"):
     """Resolve PFX/CER or automatically create certs/OpenFrankenDriver.{pfx,cer} via create_cert.ps1."""
     if pfx_arg:
@@ -41,7 +57,8 @@ def resolve_signing_certs(repo_dir, pfx_arg=None, pfx_pass="1234"):
             )
             pfx_path = default_pfx
 
-    cer_path = os.path.splitext(pfx_path)[0] + ".cer"
+    pfx_path = os.path.abspath(pfx_path)
+    cer_path = os.path.abspath(os.path.splitext(pfx_path)[0] + ".cer")
     pfx_q = pfx_path.replace("'", "''")
     pass_q = pfx_pass.replace("'", "''")
     if os.path.isfile(cer_path):

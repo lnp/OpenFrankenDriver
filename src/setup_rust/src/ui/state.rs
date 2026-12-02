@@ -151,7 +151,6 @@ pub(super) struct HeartParticle {
     pub(super) y: f64,
     pub(super) vx: f64,
     pub(super) vy: f64,
-    pub(super) size: f32,
     pub(super) life: f64,
     pub(super) tint_idx: usize,
 }
@@ -186,7 +185,6 @@ pub(super) struct CatState {
     pub(super) hop_from_x: f64,
     pub(super) hop_from_y: f64,
     pub(super) hop_p: f64,
-    pub(super) paw_lift: f64,
     pub(super) rear_amt: f64,
     pub(super) belly_roll: f64,
     pub(super) pending_belly_t: f64,
@@ -195,7 +193,6 @@ pub(super) struct CatState {
     pub(super) step_vel: f64,
     pub(super) walk_cycle: f64,
     pub(super) hip_sway: f64,
-    pub(super) lean_ang: f64,
     pub(super) active_paw: i32,
     pub(super) paw_extend: f64,
     pub(super) poke_flick: f64,
@@ -258,7 +255,6 @@ impl CatState {
             hop_from_x: dg.sleep_x,
             hop_from_y: dg.sleep_y,
             hop_p: 0.0,
-            paw_lift: 0.0,
             rear_amt: 0.0,
             belly_roll: 0.0,
             pending_belly_t: 0.0,
@@ -267,7 +263,6 @@ impl CatState {
             step_vel: 0.0,
             walk_cycle: 0.0,
             hip_sway: 0.0,
-            lean_ang: 0.0,
             active_paw: 1,
             paw_extend: 0.0,
             poke_flick: 0.0,
@@ -349,12 +344,16 @@ impl Default for ComponentAvailability {
 
 impl ComponentAvailability {
     pub(crate) fn detect(pkg_root: &std::path::Path) -> Self {
+        Self::detect_with_ops(&crate::sys_ops::LiveWin32Ops, pkg_root)
+    }
+
+    pub(crate) fn detect_with_ops(ops: &dyn crate::sys_ops::SystemOps, pkg_root: &std::path::Path) -> Self {
         Self {
-            nvcpl: pkg_root.join("Display.NVCPL").is_dir(),
-            hdaudio: pkg_root.join("HDAudio").is_dir(),
-            physx: pkg_root.join("PhysX").join("physx_manifest.json").is_file(),
-            nvpi: pkg_root.join("NVProfileInspector").join("nvidiaProfileInspector.exe").is_file(),
-            vcpp: pkg_root.join("MSVCRT").is_dir(),
+            nvcpl: ops.path_is_dir(&pkg_root.join("Display.NVCPL")),
+            hdaudio: ops.path_is_dir(&pkg_root.join("HDAudio")),
+            physx: ops.path_is_file(&pkg_root.join("PhysX").join("physx_manifest.json")),
+            nvpi: ops.path_is_file(&pkg_root.join("NVProfileInspector").join("nvidiaProfileInspector.exe")),
+            vcpp: ops.path_is_dir(&pkg_root.join("MSVCRT")),
         }
     }
 }
@@ -410,11 +409,8 @@ pub(super) struct AppState {
     pub(super) last_jelly_ms: u64,
     pub(super) last_paint_ms: u64,
     pub(super) showcase_dib: super::showcase_v12::ShowcaseDibCache,
-    pub(super) backbuf_bmp: HBITMAP,
-    pub(super) backbuf_w: i32,
-    pub(super) backbuf_h: i32,
+    pub(super) backbuf: ofd_core::gdi_shared::BackBuffer,
     pub(super) fonts: FontCache,
-    pub(super) dots_track_rc: RECT,
     pub(super) dots_first_cx: f32,
     pub(super) dots_step_x: f32,
     pub(super) dots_dragging: bool,
@@ -464,15 +460,17 @@ impl AppState {
     }
 
     pub(super) fn current_crt_phase(&self) -> u8 {
+        let vc_needed = self.opts.install_vcpp && !(self.sys.vc_x64_ok && self.sys.vc_x86_ok);
+        let has_step3 = self.opts.install_physx || self.opts.install_nvpi || vc_needed;
         if self.error_text.is_none() && (matches!(self.screen, Screen::Done | Screen::UninstallDone) || self.progress >= 100) {
             6
         } else if self.progress >= 97 {
             5
         } else if self.progress >= 90 && self.opts.install_nvcpl {
             4
-        } else if self.progress >= 75 {
+        } else if self.progress >= 75 && has_step3 {
             3
-        } else if self.progress >= 64 {
+        } else if self.progress >= 64 && self.opts.install_hdaudio {
             2
         } else if self.progress >= 32 {
             1

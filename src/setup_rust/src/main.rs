@@ -6,6 +6,7 @@ mod gpu;
 pub(crate) use ofd_core::i18n;
 mod installer;
 mod json_mini;
+mod package_meta;
 mod physx_manifest;
 mod shortcut;
 mod slides;
@@ -14,11 +15,11 @@ mod ui;
 mod uninstaller;
 mod win32;
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::i18n::tr;
 use crate::installer::InstallOptions;
+use crate::sys_ops::{LiveWin32Ops, SystemOps};
 use crate::win32::RegView;
 
 fn resolve_package_root(override_dir: Option<&Path>) -> PathBuf {
@@ -35,37 +36,33 @@ fn resolve_package_root(override_dir: Option<&Path>) -> PathBuf {
 
 use ofd_core::cli::write_json_report;
 
-fn run_validate_package_mode(pkg_root: &Path, report_path: Option<&Path>) -> i32 {
+fn run_validate_package_mode_with_ops(
+    ops: &dyn SystemOps,
+    pkg_root: &Path,
+    report_path: Option<&Path>,
+) -> i32 {
     let mut errors: Vec<String> = Vec::new();
     let mut details: Vec<(&str, String)> = Vec::new();
     details.push(("package_root", pkg_root.display().to_string()));
 
     let mut drv_ver = String::new();
-    match gpu::try_load_package_meta(pkg_root) {
+    match package_meta::try_load_package_meta_with_ops(ops, pkg_root) {
         Ok(meta) => {
             drv_ver = meta.driver_version.clone();
             details.push(("display_inf", meta.display_inf.clone()));
             details.push(("catalog_file", meta.catalog_file.clone()));
 
             let cer = pkg_root.join("FrankenDriver").join("FrankenDriver.cer");
-            if !cer.is_file() {
+            if !ops.path_is_file(&cer) {
                 errors.push(format!("Missing certificate: {}", cer.display()));
             }
             let inf = pkg_root.join("Display.Driver").join(&meta.display_inf);
-            if !inf.is_file() {
+            if !ops.path_is_file(&inf) {
                 errors.push(format!("Missing display INF: {}", inf.display()));
             } else {
-                match fs::read(&inf) {
+                match ops.read_bytes(&inf) {
                     Ok(bytes) => {
-                        let txt = gpu::decode_inf_text(&bytes);
-                        let has_rm1 = txt.lines().any(|line| {
-                            let clean = ofd_core::text::strip_inf_comment(line);
-                            let cols: Vec<&str> = clean.split(',').map(|s| s.trim()).collect();
-                            cols.len() >= 5
-                                && cols[2].eq_ignore_ascii_case("RM1457588")
-                                && matches!(cols[4].to_ascii_lowercase().as_str(), "1" | "0x1" | "0x00000001")
-                        });
-                        if !has_rm1 {
+                        if !gpu::inf_bytes_have_active_bypass(&bytes, &meta.inf_bypass_markers) {
                             errors.push(format!("INF missing active RM1457588=1 Error 43 bypass: {}", inf.display()));
                         }
                     }
@@ -74,31 +71,28 @@ fn run_validate_package_mode(pkg_root: &Path, report_path: Option<&Path>) -> i32
             }
             if !meta.catalog_file.is_empty() {
                 let cat = pkg_root.join("Display.Driver").join(&meta.catalog_file);
-                if !cat.is_file() {
+                if !ops.path_is_file(&cat) {
                     errors.push(format!("Missing catalog file: {}", cat.display()));
                 }
             }
             for req_f in &meta.nvcpl_required_files {
                 let fp = pkg_root.join("Display.NVCPL").join(req_f);
-                if !fp.is_file() {
+                if !ops.path_is_file(&fp) {
                     errors.push(format!("Missing required Win32 NVCPL file: {}", fp.display()));
                 }
             }
-            if meta.nvcpl_required_files.is_empty() && pkg_root.join("Display.NVCPL").is_dir() {
+            if meta.nvcpl_required_files.is_empty() && ops.path_is_dir(&pkg_root.join("Display.NVCPL")) {
                 let nvcpl_exe = pkg_root.join("Display.NVCPL").join("nvcplui.exe");
-                if !nvcpl_exe.is_file() {
+                if !ops.path_is_file(&nvcpl_exe) {
                     errors.push(format!("Missing Win32 NVCPL: {}", nvcpl_exe.display()));
                 }
             }
-            if pkg_root.join("PhysX").is_dir() {
+            if ops.path_is_dir(&pkg_root.join("PhysX")) {
                 let pm = pkg_root.join("PhysX").join("physx_manifest.json");
-                if !pm.is_file() {
+                if !ops.path_is_file(&pm) {
                     errors.push(format!("Missing PhysX manifest: {}", pm.display()));
                 } else {
-                    match fs::read_to_string(&pm).and_then(|txt| {
-                        physx_manifest::parse_manifest(&txt)
-                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                    }) {
+                    match ops.read_to_string(&pm).and_then(|txt| physx_manifest::parse_manifest(&txt)) {
                         Ok(parsed) => {
                             details.push(("physx_files", parsed.copy_files.len().to_string()));
                         }
@@ -106,10 +100,30 @@ fn run_validate_package_mode(pkg_root: &Path, report_path: Option<&Path>) -> i32
                     }
                 }
             }
-            for hda in &meta.hdaudio_infs {
-                let hp = pkg_root.join("HDAudio").join(hda);
-                if pkg_root.join("HDAudio").is_dir() && !hp.is_file() {
-                    errors.push(format!("Missing HDAudio INF: {}", hp.display()));
+            if ops.path_is_dir(&pkg_root.join("HDAudio")) {
+                let hda_list: Vec<String> = if meta.hdaudio_infs.is_empty() {
+                    vec!["nvhda.inf".to_string()]
+                } else {
+                    meta.hdaudio_infs.clone()
+                };
+                for hda in &hda_list {
+                    let hp = pkg_root.join("HDAudio").join(hda);
+                    if !ops.path_is_file(&hp) {
+                        errors.push(format!("Missing HDAudio INF: {}", hp.display()));
+                    }
+                }
+            }
+            if ops.path_is_dir(&pkg_root.join("NVProfileInspector")) {
+                let nvpi_req: Vec<&str> = if meta.nvpi_files.is_empty() {
+                    vec!["nvidiaProfileInspector.exe"]
+                } else {
+                    meta.nvpi_files.iter().map(|s| s.as_str()).collect()
+                };
+                for nf in nvpi_req {
+                    let np = pkg_root.join("NVProfileInspector").join(nf);
+                    if !ops.path_is_file(&np) {
+                        errors.push(format!("Missing NVProfileInspector file: {}", np.display()));
+                    }
                 }
             }
         }
@@ -121,32 +135,49 @@ fn run_validate_package_mode(pkg_root: &Path, report_path: Option<&Path>) -> i32
     write_json_report(report_path, "validate-package", ok, code, &drv_ver, &details, &errors);
     if ok {
         let msg = format!("OK: package valid (version={}, root={})", drv_ver, pkg_root.display());
-        win32::log_line(&msg);
+        ops.log_line(&msg);
         ofd_core::cli::write_console(&msg);
     } else {
         let msg = format!("VALIDATE FAILED: {}", errors.join(" | "));
-        win32::log_line(&msg);
+        ops.log_line(&msg);
         ofd_core::cli::write_console(&msg);
     }
     code
 }
 
-fn run_verify_installed_mode(pkg_root: &Path, check_nvcpl: bool, report_path: Option<&Path>) -> i32 {
+fn run_verify_installed_mode_with_ops(
+    ops: &dyn SystemOps,
+    pkg_root: &Path,
+    check_nvcpl: bool,
+    report_path: Option<&Path>,
+) -> i32 {
     let mut errors: Vec<String> = Vec::new();
     let mut details: Vec<(&str, String)> = Vec::new();
 
-    let expected_ver = gpu::try_load_package_meta(pkg_root)
-        .map(|m| m.driver_version)
+    let expected_meta = package_meta::try_load_package_meta_with_ops(ops, pkg_root);
+    let expected_ver = expected_meta
+        .as_ref()
+        .map(|m| m.driver_version.clone())
         .unwrap_or_default();
-    let active_ver = win32::active_nvidia_display_version().unwrap_or_default();
+    let active_ver = ops.active_nvidia_display_state().1.unwrap_or_default();
     details.push(("expected_version", expected_ver.clone()));
     details.push(("active_driver_version", active_ver.clone()));
 
-    let devs = win32::check_nvidia_gpu_devnode_status();
+    let devs = ops.check_nvidia_gpu_devnode_status();
     let pending = devs.iter().any(|(_, _, p)| *p == 14);
-    if active_ver.is_empty() && !pending {
+    let all_disabled = !devs.is_empty() && devs.iter().all(|(_, _, p)| *p == 22);
+    if active_ver.is_empty() && !pending && !all_disabled {
         errors.push("No active NVIDIA display driver found".to_string());
-    } else if !expected_ver.is_empty() && !gpu::nvidia_versions_match(&active_ver, &expected_ver) {
+    } else if all_disabled && active_ver.is_empty() {
+        let markers = expected_meta
+            .as_ref()
+            .map(|m| m.inf_markers_display.clone())
+            .unwrap_or_default();
+        let inf_dir = ops.windows_inf_dir();
+        if ops.find_nvidia_display_oem_infs(&inf_dir, &markers).is_empty() {
+            errors.push("No NVIDIA Display OEM INF installed while all GPUs are disabled (Code 22)".to_string());
+        }
+    } else if !all_disabled && !expected_ver.is_empty() && !gpu::nvidia_versions_match(&active_ver, &expected_ver) {
         if pending {
             details.push(("version_pending_reboot", "true".to_string()));
         } else {
@@ -169,28 +200,30 @@ fn run_verify_installed_mode(pkg_root: &Path, check_nvcpl: bool, report_path: Op
         }
     }
 
-    let ngx_ok = win32::reg_key_exists(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
+    let ngx_ok = ops.reg_key_exists(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
     details.push(("ngxcore_present", ngx_ok.to_string()));
     if !ngx_ok {
         errors.push("NGXCore registry key missing".to_string());
     }
 
-    let svc_ok = win32::is_service_running("NVDisplay.ContainerLocalSystem");
+    let svc_ok = ops.is_service_running("NVDisplay.ContainerLocalSystem");
     details.push(("nvdisplay_container_running", svc_ok.to_string()));
 
-    let installed_nvcpl_flag = win32::reg_read_dword(crate::sys_ops::ARP_KEY_PATH, "InstallNvcpl", RegView::Native64);
+    let installed_nvcpl_flag = ops.reg_read_dword(crate::sys_ops::ARP_KEY_PATH, "InstallNvcpl", RegView::Native64);
     let effective_check_nvcpl = check_nvcpl && installed_nvcpl_flag != Some(0);
     if !svc_ok && !pending && effective_check_nvcpl && devs.iter().any(|(_, _, p)| *p == 0) {
         errors.push("NVDisplay.ContainerLocalSystem service is not running".to_string());
     }
 
     if effective_check_nvcpl {
-        let nvcpl_exe = win32::program_files_64()
+        let nvcpl_exe = ops
+            .program_files_64()
             .join("NVIDIA Corporation")
             .join("Control Panel Client")
             .join("nvcplui.exe");
-        let nvcpl_ok = nvcpl_exe.is_file()
-            && fs::read(&nvcpl_exe)
+        let nvcpl_ok = ops.path_is_file(&nvcpl_exe)
+            && ops
+                .read_bytes(&nvcpl_exe)
                 .map(|b| b.len() >= 2 && &b[..2] == b"MZ")
                 .unwrap_or(false);
         details.push(("nvcpl_exe_valid", nvcpl_ok.to_string()));
@@ -201,10 +234,12 @@ fn run_verify_installed_mode(pkg_root: &Path, check_nvcpl: bool, report_path: Op
         details.push(("nvcpl_exe_valid", "skipped".to_string()));
     }
 
-    let physx_dir = win32::program_files_x86().join("NVIDIA Corporation").join("PhysX");
-    details.push(("physx_present", physx_dir.is_dir().to_string()));
+    let physx_dir = ops.program_files_x86().join("NVIDIA Corporation").join("PhysX");
+    details.push(("physx_present", ops.path_is_dir(&physx_dir).to_string()));
 
-    let arp_ver = win32::reg_read_string(crate::sys_ops::ARP_KEY_PATH, "DisplayVersion", RegView::Native64).unwrap_or_default();
+    let arp_ver = ops
+        .reg_read_string(crate::sys_ops::ARP_KEY_PATH, "DisplayVersion", RegView::Native64)
+        .unwrap_or_default();
     details.push(("arp_version", arp_ver.clone()));
     if arp_ver.is_empty() {
         errors.push("OpenFrankenDriver ARP Uninstall entry missing".to_string());
@@ -216,11 +251,11 @@ fn run_verify_installed_mode(pkg_root: &Path, check_nvcpl: bool, report_path: Op
     write_json_report(report_path, "verify-installed", ok, code, ver_out, &details, &errors);
     if ok {
         let msg = format!("OK: installed driver verified (version={}, container_running={})", ver_out, svc_ok);
-        win32::log_line(&msg);
+        ops.log_line(&msg);
         ofd_core::cli::write_console(&msg);
     } else {
         let msg = format!("VERIFY FAILED: {}", errors.join(" | "));
-        win32::log_line(&msg);
+        ops.log_line(&msg);
         ofd_core::cli::write_console(&msg);
     }
     code
@@ -255,7 +290,10 @@ fn main() {
         win32::log_line(&format!("FATAL PANIC: {info}"));
     }));
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let args = std::env::current_dir()
+        .map(|cwd| ofd_core::cli::resolve_forwarded_cli_paths(&raw_args, &cwd))
+        .unwrap_or(raw_args);
     let cli = ofd_core::cli::parse_cli_args(&args, false);
     i18n::init_from_lang(cli.lang_is_ru);
 
@@ -304,16 +342,31 @@ fn main() {
     }
 
     if cli.validate_package {
-        let code = run_validate_package_mode(&pkg_root, cli.report_json.as_deref());
+        let code = run_validate_package_mode_with_ops(&LiveWin32Ops, &pkg_root, cli.report_json.as_deref());
         std::process::exit(code);
     }
     if cli.verify_installed {
-        let code = run_verify_installed_mode(&pkg_root, !cli.no_nvcpl, cli.report_json.as_deref());
+        let code = run_verify_installed_mode_with_ops(&LiveWin32Ops, &pkg_root, !cli.no_nvcpl, cli.report_json.as_deref());
         std::process::exit(code);
     }
 
     let is_uninstall = cli.uninstall;
     let is_silent = cli.silent;
+
+    if std::env::var_os("OFD_SFX_PARENT").is_none()
+        && ofd_core::logging::is_mutex_present(ofd_core::constants::SFX_MUTEX)
+    {
+        let msg = tr(
+            "Распаковщик OpenFrankenDriver уже запущен.",
+            "OpenFrankenDriver extractor is already running.",
+        );
+        win32::log_line(msg);
+        write_json_report(cli.report_json.as_deref(), "mutex-busy", false, 1, "", &[], &[msg.to_string()]);
+        if !is_silent {
+            win32::show_error_box("openfrankendriver", msg);
+        }
+        std::process::exit(1);
+    }
 
     let _instance_mutex = match win32::acquire_single_instance_mutex(ofd_core::constants::SETUP_MUTEX) {
         Ok(h) => h,
@@ -341,7 +394,10 @@ fn main() {
     let is_dry_run = cli.dry_run;
     let no_vcpp = cli.no_vcpp;
     let meta = if is_uninstall {
-        gpu::load_package_meta(&pkg_root)
+        gpu::try_load_package_meta(&pkg_root).unwrap_or_else(|_| {
+            let installed_dir = win32::program_files_64().join(ofd_core::constants::APP_DIR_NAME);
+            gpu::load_package_meta(&installed_dir)
+        })
     } else {
         match gpu::try_load_package_meta(&pkg_root) {
             Ok(m) => m,
@@ -371,20 +427,29 @@ fn main() {
             }
         }
     };
-    let sys = gpu::detect_system_summary(&meta);
+    let dry_opt = is_dry_run.then(|| sys_ops::VirtualOps::for_dry_run(&pkg_root, &meta));
+    let session_ops: &dyn sys_ops::SystemOps = dry_opt
+        .as_ref()
+        .map(|d| d as &dyn sys_ops::SystemOps)
+        .unwrap_or(&sys_ops::LiveWin32Ops);
+    let sys = if is_uninstall && (is_silent || is_dry_run) {
+        gpu::SystemSummary::default()
+    } else {
+        gpu::detect_system_summary_with_ops(session_ops, &meta)
+    };
 
-    let (os_build, os_disp, sb) = win32::read_windows_diag_info();
+    let (os_build, os_disp, sb) = session_ops.read_windows_diag_info();
     let sb_str = sb.map(|v| v.to_string()).unwrap_or_else(|| "?".to_string());
     win32::reset_session_log(&[
         format!("=== OpenFrankenDriver {} Session (Uninstall={}, Silent={}, DryRun={}, CleanFlag={}) ===", meta.driver_version, is_uninstall, is_silent, is_dry_run, is_clean),
-        format!("OS: Windows Build {} ({}) | SecureBoot={} | SafeMode={}", os_build, os_disp, sb_str, win32::is_safe_mode()),
+        format!("OS: Windows Build {} ({}) | SecureBoot={} | SafeMode={}", os_build, os_disp, sb_str, session_ops.is_safe_mode()),
         format!("PackageRoot: {}", pkg_root.display()),
         format!("GPUs: {}", if sys.gpu_names.is_empty() { "none".to_string() } else { sys.gpu_names.join(" | ") }),
         format!("HWIDs: {}", if sys.hwids.is_empty() { "none".to_string() } else { sys.hwids.join(", ") }),
         format!("PrevDriver: {:?} | PrevOFD: {:?} | VC++(x64={}, x86={})", sys.current_driver_version, sys.openfranken_installed_version, sys.vc_x64_ok, sys.vc_x86_ok),
     ]);
 
-    let avail = ui::ComponentAvailability::detect(&pkg_root);
+    let avail = ui::ComponentAvailability::detect_with_ops(session_ops, &pkg_root);
     let mut opts = InstallOptions::default();
     opts.clean_install = is_clean;
     if no_nvpi { opts.install_nvpi = false; } else if is_nvpi { opts.install_nvpi = true; }
@@ -399,11 +464,10 @@ fn main() {
     opts.install_nvpi &= avail.nvpi;
     opts.install_vcpp &= avail.vcpp;
 
-    if is_dry_run {
-        let dry = sys_ops::VirtualOps::for_dry_run(&pkg_root, &meta);
+    if let Some(dry) = dry_opt {
         let mut dry_errs = Vec::new();
         let code = if is_uninstall {
-            match uninstaller::run_uninstall_with_ops(&dry, |_, msg| win32::log_line(&format!("[DRY-RUN] {msg}"))) {
+            match uninstaller::run_uninstall_with_meta_ops(&dry, &meta, |_, msg| win32::log_line(&format!("[DRY-RUN] {msg}"))) {
                 Ok(_) => 0,
                 Err(e) => {
                     win32::log_line(&format!("DRY-RUN UNINSTALL ERROR: {e}"));
@@ -439,9 +503,6 @@ fn main() {
             &[("trace_ops", ops_cnt.to_string())],
             &dry_errs,
         );
-        if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
-            installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
-        }
         std::process::exit(code);
     }
 
@@ -449,7 +510,7 @@ fn main() {
         let mut s_errs = Vec::new();
         let mut s_details: Vec<(&str, String)> = Vec::new();
         let code = if is_uninstall {
-            let (code, _reboot_req) = match uninstaller::run_uninstall(|_, msg| win32::log_line(msg)) {
+            let (code, _reboot_req) = match uninstaller::run_uninstall_with_meta(&meta, |_, msg| win32::log_line(msg)) {
                 Ok(reboot_req) => {
                     s_details.push(("reboot_required", reboot_req.to_string()));
                     s_details.push(("log_path", win32::log_file_path().display().to_string()));
@@ -504,6 +565,91 @@ fn main() {
 
     let seed = win32::tick_count() ^ (std::process::id() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
     let slides = slides::load_from_package(&pkg_root, seed);
-    let code = ui::run_gui(pkg_root, meta, sys, avail, slides, is_uninstall, opts);
+    let code = ui::run_gui(pkg_root, meta, sys, avail, slides, is_uninstall, opts, cli.report_json.as_deref());
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys_ops::VirtualOps;
+
+    fn seed_valid_pkg(ops: &VirtualOps, root: &Path) {
+        ops.seed_file(
+            &root.join("Showcase").join("package_meta.json"),
+            br#"{"driver_version":"621.40","display_inf":"nv_dispi.inf","catalog_file":"nv_disp.cat","nvcpl_required_files":["nvcplui.exe"]}"#,
+        );
+        ops.seed_file(&root.join("FrankenDriver").join("FrankenDriver.cer"), b"CER");
+        ops.seed_file(
+            &root.join("Display.Driver").join("nv_dispi.inf"),
+            b"[nv_SoftwareDeviceSettings]\r\nHKR,,RM1457588,0x00010001,1\r\n",
+        );
+        ops.seed_file(&root.join("Display.Driver").join("nv_disp.cat"), b"CAT");
+        ops.seed_file(&root.join("Display.NVCPL").join("nvcplui.exe"), b"MZ");
+    }
+
+    #[test]
+    fn validate_package_with_virtual_ops_checks_rm_bypass_and_files() {
+        let root = Path::new(r"C:\PkgSim");
+        let ops = VirtualOps::new_empty();
+        seed_valid_pkg(&ops, root);
+        assert_eq!(run_validate_package_mode_with_ops(&ops, root, None), 0);
+
+        // Removing RM1457588=1 or commenting it out must fail validation
+        ops.seed_file(
+            &root.join("Display.Driver").join("nv_dispi.inf"),
+            b"; HKR,,RM1457588,0x00010001,1\r\n",
+        );
+        assert_eq!(run_validate_package_mode_with_ops(&ops, root, None), 1);
+
+        // Custom inf_bypass_markers contract passes when matching key=1 exists
+        ops.seed_file(
+            &root.join("Showcase").join("package_meta.json"),
+            br#"{"driver_version":"621.40","display_inf":"nv_dispi.inf","catalog_file":"nv_disp.cat","nvcpl_required_files":["nvcplui.exe"],"inf_bypass_markers":["RM9999999"]}"#,
+        );
+        ops.seed_file(
+            &root.join("Display.Driver").join("nv_dispi.inf"),
+            b"[nv_SoftwareDeviceSettings]\r\nHKR,,RM9999999,0x00010001,1\r\n",
+        );
+        assert_eq!(run_validate_package_mode_with_ops(&ops, root, None), 0);
+
+        // HDAudio dir present with empty hdaudio_infs validates nvhda.inf fallback cleanly
+        ops.seed_dir(&root.join("HDAudio"));
+        assert_eq!(run_validate_package_mode_with_ops(&ops, root, None), 1);
+        ops.seed_file(&root.join("HDAudio").join("nvhda.inf"), b"[Version]\r\n");
+        assert_eq!(run_validate_package_mode_with_ops(&ops, root, None), 0);
+    }
+
+    #[test]
+    fn verify_installed_with_virtual_ops_checks_state_code22_and_version_mismatch() {
+        let root = Path::new(r"C:\PkgSim");
+        let ops = VirtualOps::new_empty();
+        seed_valid_pkg(&ops, root);
+
+        *ops.active_nv_version.borrow_mut() = Some("621.40".to_string());
+        let _ = ops.reg_ensure_key(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", RegView::Native64);
+        let _ = ops.reg_set_string(crate::sys_ops::ARP_KEY_PATH, "DisplayVersion", "621.40", RegView::Native64);
+        ops.running_services
+            .borrow_mut()
+            .insert("nvdisplay.containerlocalsystem".to_string());
+        ops.seed_file(
+            &ops.program_files_64()
+                .join("NVIDIA Corporation")
+                .join("Control Panel Client")
+                .join("nvcplui.exe"),
+            b"MZ",
+        );
+        assert_eq!(run_verify_installed_mode_with_ops(&ops, root, true, None), 0);
+
+        // Version mismatch without pending Code 14 must fail
+        *ops.active_nv_version.borrow_mut() = Some("566.36".to_string());
+        assert_eq!(run_verify_installed_mode_with_ops(&ops, root, true, None), 1);
+
+        // Code 22 all-disabled succeeds only when Display OEM INF is installed
+        *ops.active_nv_version.borrow_mut() = None;
+        *ops.devnodes.borrow_mut() = vec![(r"PCI\VEN_10DE&DEV_249D\1".to_string(), 0x0180_2400, 22)];
+        assert_eq!(run_verify_installed_mode_with_ops(&ops, root, true, None), 1);
+        ops.nv_display_oems.borrow_mut().push("oem99.inf".to_string());
+        assert_eq!(run_verify_installed_mode_with_ops(&ops, root, true, None), 0);
+    }
 }

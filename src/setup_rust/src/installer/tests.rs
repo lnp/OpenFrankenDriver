@@ -336,10 +336,10 @@ fn exit_259_with_stale_nvidia_version_rolls_back_cleanly() {
     *ops.active_nv_version.borrow_mut() = Some("566.36".to_string());
     *ops.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
         if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") && args.contains(&"/add-driver") {
-            if args.contains(&"/install") {
-                return Ok((259, String::new(), false));
-            }
             v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+            if args.contains(&"/install") {
+                return Ok((259, "Published Name: oem99.inf".to_string(), false));
+            }
             return Ok((0, "Published Name: oem99.inf".to_string(), false));
         }
         Ok((0, String::new(), false))
@@ -408,7 +408,16 @@ fn wu_block_upgrade_rollback_restores_original_arp_snapshot() {
     ops.reg_set_dword(wu_pol, "ExcludeWUDriversInQualityUpdate", 1, RegView::Native64).unwrap();
     ops.reg_set_dword(drv_search, "SearchOrderConfig", 0, RegView::Native64).unwrap();
 
-    ops.remove_file(&root.join("Display.NVCPL").join("nvcpluir.dll")).unwrap();
+    let root_for_hook = root.clone();
+    *ops.cmd_hook.borrow_mut() = Box::new(move |exe, args, v| {
+        let exe_l = exe.to_string_lossy().to_ascii_lowercase();
+        if exe_l.ends_with("pnputil.exe") && args.iter().any(|a| *a == "/add-driver") && args.iter().any(|a| *a == "/install") {
+            let _ = v.remove_file(&root_for_hook.join("Display.NVCPL").join("nvcpluir.dll"));
+            v.seed_file(Path::new(r"C:\Windows\System32\nvinfo.pb"), b"pb");
+            v.seed_file(Path::new(r"C:\Windows\System32\nvapi64.dll"), b"dll");
+        }
+        Ok((0, String::new(), false))
+    });
     let mut opts = InstallOptions::default();
     opts.install_physx = false;
     opts.install_hdaudio = false;
@@ -676,7 +685,9 @@ fn stage2_data_driven_cleanup_and_arch_agnostic_driverstore() {
     meta.dangling_root_devices = vec![r"ROOT\CUSTOM_DEV".to_string()];
 
     let ngx_sub = Path::new(r"C:\ProgramData\NVIDIA\NGX\models\custom_ngx_dir\model.bin");
+    let ngx_sl_prefix = Path::new(r"C:\ProgramData\NVIDIA\NGX\models\sl_future_625_0\model.bin");
     ops.seed_file(ngx_sub, b"BIN");
+    ops.seed_file(ngx_sl_prefix, b"SL_BIN");
 
     let mut opts = InstallOptions::default();
     opts.clean_install = true;
@@ -690,6 +701,7 @@ fn stage2_data_driven_cleanup_and_arch_agnostic_driverstore() {
     assert!(trace_joined.contains("SVC_STOP CustomNvSvc"), "{trace_joined}");
     assert!(trace_joined.contains(r#"RM_ROOT_DEVS ["ROOT\\CUSTOM_DEV"]"#), "{trace_joined}");
     assert!(!ops.path_is_file(ngx_sub), "custom NGX subdir from PackageMeta must be cleaned");
+    assert!(!ops.path_is_file(ngx_sl_prefix), "any sl_* NGX model subdir must be cleaned automatically");
 }
 
 #[test]
@@ -719,14 +731,11 @@ fn exit_259_handles_code14_and_all_code22_without_spurious_rollback() {
         .expect("pnputil 259 with devnode Code 14 must succeed and request reboot");
     assert!(rep14.reboot_required);
 
-    // 2. pnputil rc=259 + all devnodes disabled (Code 22) succeeds without failing active binding check
+    // 2. pnputil rc=259 + all devnodes disabled (Code 22) succeeds even WITHOUT System32 verify files
     let ops_22 = VirtualOps::new_empty();
     ops_22.active_nv_display.set(false);
     *ops_22.devnodes.borrow_mut() = vec![(r"PCI\VEN_10DE&DEV_249D\1".to_string(), 0, 22)];
     let (root2, meta2, sys2) = make_pkg(&ops_22);
-    for f in &meta2.display_verify_files {
-        ops_22.seed_file(&ops_22.system_directory().join(f), b"ok");
-    }
     *ops_22.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
         if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") {
             if args.contains(&"/install") {
@@ -847,6 +856,13 @@ fn stage2_oem_rollback_ignores_unrelated_inf_and_nvcpl_restore_clears_new_files(
         let exe_s = exe.to_string_lossy().to_ascii_lowercase();
         if exe_s.ends_with("pnputil.exe") && args.contains(&"/add-driver") {
             if args.contains(&"/install") {
+                v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+                v.nv_display_oems.borrow_mut().push("oem99.inf".to_string());
+                v.nv_oem_infs.borrow_mut().push("oem99.inf".to_string());
+                v.driver_store_dirs.borrow_mut().insert(
+                    r"c:\windows\inf\oem99.inf".to_string(),
+                    PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_sim"),
+                );
                 v.seed_file(Path::new(r"C:\Windows\System32\nvinfo.pb"), b"pb");
                 v.seed_file(Path::new(r"C:\Windows\System32\nvapi64.dll"), b"dll");
                 // Simulate concurrent third-party Windows Update INF appearing during /install
@@ -884,4 +900,375 @@ fn stage2_oem_rollback_ignores_unrelated_inf_and_nvcpl_restore_clears_new_files(
     );
     assert_eq!(ops.read_to_string(&nvcpl_dst.join("nvcplui.exe")).unwrap(), "old_cpl");
     assert!(!ops.path_is_file(&nvcpl_dst.join("nv_new_extra.dll")), "new failed-upgrade NVCPL file must be removed on restore");
+}
+
+#[test]
+fn clean_system_skips_stage_only_pnputil_while_upgrade_runs_two_step_and_checks_confirm() {
+    // 1. Clean system (no prior display OEMs): exactly 1 pnputil /add-driver ... /install call
+    let ops_clean = VirtualOps::new_empty();
+    let (root1, meta1, sys1) = make_pkg(&ops_clean);
+    let mut opts1 = InstallOptions::default();
+    opts1.install_physx = false;
+    opts1.install_hdaudio = false;
+    run_install_with_ops(&ops_clean, &root1, &meta1, &sys1, &opts1, |_, _| {}, |_| {})
+        .expect("clean install should succeed");
+    let clean_pnp_adds: Vec<String> = ops_clean
+        .trace
+        .borrow()
+        .iter()
+        .filter(|t| t.contains("pnputil.exe") && t.contains("/add-driver"))
+        .cloned()
+        .collect();
+    assert_eq!(clean_pnp_adds.len(), 1, "expected single /add-driver /install on clean system: {clean_pnp_adds:?}");
+    assert!(clean_pnp_adds[0].contains("/install"));
+
+    // 2. Upgrade with old OEM whose /delete-driver returns 3010 must NOT disable confirm_display_install check
+    let ops_upg = VirtualOps::new_empty();
+    ops_upg.nv_display_oems.borrow_mut().push("oem5.inf".to_string());
+    ops_upg.active_nv_display.set(false);
+    let (root2, meta2, sys2) = make_pkg(&ops_upg);
+    *ops_upg.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
+        let exel = exe.to_string_lossy().to_ascii_lowercase();
+        if exel.ends_with("pnputil.exe") {
+            if args.contains(&"/delete-driver") && args.contains(&"oem5.inf") {
+                return Ok((3010, String::new(), false));
+            }
+            if args.contains(&"/export-driver") {
+                v.seed_file(&Path::new(args[2]).join("oem5.inf"), b"[Version]\n");
+                return Ok((0, String::new(), false));
+            }
+            if args.contains(&"/add-driver") && !args.contains(&"/install") {
+                v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+                return Ok((0, "Published Name: oem99.inf".to_string(), false));
+            }
+            if args.contains(&"/install") {
+                v.seed_file(Path::new(r"C:\Windows\System32\nvinfo.pb"), b"pb");
+                v.seed_file(Path::new(r"C:\Windows\System32\nvapi64.dll"), b"dll");
+                return Ok((0, String::new(), false));
+            }
+        }
+        Ok((0, String::new(), false))
+    });
+    let err = run_install_with_ops(&ops_upg, &root2, &meta2, &sys2, &opts1, |_, _| {}, |_| {})
+        .expect_err("purge 3010 must not bypass Basic Display Adapter check when pnputil /install exited 0");
+    assert!(err.contains("Basic Display Adapter") || err.contains("базовый драйвер"), "{err}");
+}
+
+#[test]
+fn no_nvcpl_starts_container_service_and_upgrade_rollback_restores_ngx_and_pretrusted_cert() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    ops.reg_set_dword(
+        r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem",
+        "Start",
+        4,
+        RegView::Native64,
+    )
+    .unwrap();
+    // Simulate pre-existing certificate in Root/CA/TrustedPublisher (-verifystore returns 0)
+    // and existing NGXCore from previous driver
+    ops.reg_set_string(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore",
+        "FullPath",
+        r"C:\Old\DriverStore\nv_dispi",
+        RegView::Native64,
+    )
+    .unwrap();
+    ops.reg_set_dword(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore",
+        "Installed",
+        1,
+        RegView::Native64,
+    )
+    .unwrap();
+
+    // 1. --no-nvcpl re-enables and starts NVDisplay.ContainerLocalSystem and stores CertAddedMask=0
+    let mut opts = InstallOptions::default();
+    opts.install_nvcpl = false;
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect("--no-nvcpl install should succeed");
+    assert_eq!(
+        ops.reg_read_dword(
+            r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem",
+            "Start",
+            RegView::Native64,
+        ),
+        Some(2)
+    );
+    assert!(ops.trace.borrow().iter().any(|t| t == "SVC_START NVDisplay.ContainerLocalSystem"));
+    assert_eq!(ops.reg_read_dword(ARP_KEY_PATH, "CertAddedMask", RegView::Native64), Some(0));
+
+    // 2. Rollback after Step 6 restores previous NGXCore FullPath instead of deleting NGXCore
+    let ops_rb = VirtualOps::new_empty();
+    let (root2, meta2, sys2) = make_pkg(&ops_rb);
+    ops_rb
+        .reg_set_string(
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore",
+            "FullPath",
+            r"C:\Old\DriverStore\nv_dispi",
+            RegView::Native64,
+        )
+        .unwrap();
+    ops_rb
+        .reg_set_dword(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", "Installed", 1, RegView::Native64)
+        .unwrap();
+    ops_rb.remove_file(&root2.join("Display.NVCPL").join("nvcpluir.dll")).unwrap();
+    let mut opts_rb = InstallOptions::default();
+    opts_rb.install_physx = false;
+    opts_rb.install_hdaudio = false;
+    let _ = run_install_with_ops(&ops_rb, &root2, &meta2, &sys2, &opts_rb, |_, _| {}, |_| {})
+        .expect_err("Step 9 NVCPL failure should trigger rollback");
+    assert_eq!(
+        ops_rb
+            .reg_read_string(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore", "FullPath", RegView::Native64)
+            .as_deref(),
+        Some(r"C:\Old\DriverStore\nv_dispi")
+    );
+}
+
+#[test]
+fn clean_install_runs_vulkanrt_before_display_install_and_prevalidates_physx() {
+    // 1. VulkanRT uninstall runs strictly BEFORE pnputil /add-driver ... /install
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    ops.seed_file(Path::new(r"C:\Temp\nv_vulkan_uninst.exe"), b"MZ");
+    ops.reg_set_string(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\Vulkan",
+        "UninstallString",
+        r"C:\Temp\nv_vulkan_uninst.exe",
+        RegView::Native64,
+    )
+    .unwrap();
+    let mut opts = InstallOptions::default();
+    opts.clean_install = true;
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect("clean install with VulkanRT should succeed");
+    let tr = ops.trace.borrow();
+    let v_idx = tr
+        .iter()
+        .position(|t| t.contains("nv_vulkan_uninst.exe"))
+        .expect("expected VulkanRT uninstall in trace");
+    let p_idx = tr
+        .iter()
+        .position(|t| t.contains("pnputil.exe") && t.contains("/install"))
+        .expect("expected pnputil /install in trace");
+    assert!(v_idx < p_idx, "VulkanRT uninstall must run BEFORE pnputil /install (v={v_idx}, p={p_idx})");
+
+    // 2. Broken PhysX manifest must abort BEFORE --clean deletes existing components
+    let ops2 = VirtualOps::new_empty();
+    let (root2, meta2, sys2) = make_pkg(&ops2);
+    for f in &meta2.display_verify_files {
+        ops2.seed_file(&ops2.system_directory().join(f), b"ok");
+    }
+    ops2.seed_file(&root2.join("PhysX").join("physx_manifest.json"), b"{bad json");
+    let old_nvcpl = Path::new(r"C:\Program Files\NVIDIA Corporation\Control Panel Client\nvcplui.exe");
+    ops2.seed_file(old_nvcpl, b"OLD_NVCPL");
+    let mut opts2 = InstallOptions::default();
+    opts2.clean_install = true;
+    let err = run_install_with_ops(&ops2, &root2, &meta2, &sys2, &opts2, |_, _| {}, |_| {})
+        .expect_err("corrupt physx_manifest.json must fail before --clean purge");
+    assert!(!err.is_empty());
+    assert!(ops2.path_is_file(old_nvcpl), "existing NVCPL must survive pre-clean PhysX validation failure");
+}
+
+#[test]
+fn stage1_clean_ordering_purge3010_259_and_upgrade_nvpi_cert_rotation() {
+    // 1a. Broken PhysX manifest under --clean aborts BEFORE stopping services/processes or deleting VulkanRT
+    let ops1 = VirtualOps::new_empty();
+    let (root1, mut meta1, sys1) = make_pkg(&ops1);
+    meta1.clean_services = vec!["NVDisplay.ContainerLocalSystem".to_string()];
+    meta1.clean_processes = vec!["nvcontainer.exe".to_string()];
+    ops1.reg_set_string(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\Vulkan", "UninstallString", r"C:\Temp\v.exe", RegView::Native64).unwrap();
+    ops1.seed_file(&root1.join("PhysX").join("physx_manifest.json"), b"{bad");
+    let mut opts1 = InstallOptions::default();
+    opts1.clean_install = true;
+    assert!(run_install_with_ops(&ops1, &root1, &meta1, &sys1, &opts1, |_, _| {}, |_| {}).is_err());
+    let tr1 = ops1.trace.borrow();
+    assert!(!tr1.iter().any(|t| t.starts_with("SVC_STOP ")), "read-only pre-validation must abort before SVC_STOP: {tr1:?}");
+    assert!(!tr1.iter().any(|t| t.starts_with("KILL_PROC ")), "read-only pre-validation must abort before KILL_PROC: {tr1:?}");
+    assert!(ops1.reg_key_exists(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\Vulkan", RegView::Native64));
+
+    // 1b. Valid clean install stops services BEFORE killing processes, and --clean --no-nvpi cleans Profile Inspector dir
+    let ops1b = VirtualOps::new_empty();
+    let (root1b, mut meta1b, sys1b) = make_pkg(&ops1b);
+    meta1b.clean_services = vec!["NVDisplay.ContainerLocalSystem".to_string()];
+    meta1b.clean_processes = vec!["nvcontainer.exe".to_string()];
+    let old_nvpi_dir = ops1b.program_files_64().join("NVIDIA Corporation").join("Profile Inspector");
+    ops1b.seed_file(&old_nvpi_dir.join("nvidiaProfileInspector.exe"), b"OLD_NVPI");
+    let mut opts1b = InstallOptions::default();
+    opts1b.clean_install = true;
+    opts1b.install_nvpi = false;
+    opts1b.install_physx = false;
+    opts1b.install_hdaudio = false;
+    run_install_with_ops(&ops1b, &root1b, &meta1b, &sys1b, &opts1b, |_, _| {}, |_| {})
+        .expect("valid clean install should succeed");
+    let tr1b = ops1b.trace.borrow();
+    let svc_idx = tr1b.iter().position(|t| t == "SVC_STOP NVDisplay.ContainerLocalSystem").unwrap();
+    let kill_idx = tr1b.iter().position(|t| t == "KILL_PROC nvcontainer.exe").unwrap();
+    assert!(svc_idx < kill_idx, "clean services must stop before killing nvcontainer.exe: {tr1b:?}");
+    assert!(!ops1b.path_is_file(&old_nvpi_dir.join("nvidiaProfileInspector.exe")));
+
+    // 2. Purge returning 3010 followed by pnputil /install returning 259 defers active binding check until reboot
+    let ops2 = VirtualOps::new_empty();
+    ops2.nv_display_oems.borrow_mut().push("oem5.inf".to_string());
+    ops2.active_nv_display.set(true);
+    *ops2.active_nv_version.borrow_mut() = Some("620.00".to_string());
+    let (root2, meta2, sys2) = make_pkg(&ops2);
+    *ops2.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
+        let exel = exe.to_string_lossy().to_ascii_lowercase();
+        if exel.ends_with("pnputil.exe") {
+            if args.contains(&"/delete-driver") && args.contains(&"oem5.inf") {
+                return Ok((3010, String::new(), false));
+            }
+            if args.contains(&"/export-driver") {
+                v.seed_file(&Path::new(args[2]).join("oem5.inf"), b"[Version]\n");
+                return Ok((0, String::new(), false));
+            }
+            if args.contains(&"/add-driver") && !args.contains(&"/install") {
+                v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+                return Ok((0, "Published Name: oem99.inf".to_string(), false));
+            }
+            if args.contains(&"/install") {
+                return Ok((259, String::new(), false));
+            }
+        }
+        Ok((0, String::new(), false))
+    });
+    let mut opts2 = InstallOptions::default();
+    opts2.install_physx = false;
+    opts2.install_hdaudio = false;
+    let rep2 = run_install_with_ops(&ops2, &root2, &meta2, &sys2, &opts2, |_, _| {}, |_| {})
+        .expect("purge 3010 + pnputil 259 should complete with reboot_required=true");
+    assert!(rep2.reboot_required);
+
+    // 3. Upgrade rollback preserves existing NVPI files + user config
+    let ops3 = VirtualOps::new_empty();
+    let (root3, meta3, sys3) = make_pkg(&ops3);
+    let nvpi_dst = ops3.program_files_64().join("NVIDIA Corporation").join("Profile Inspector");
+    ops3.seed_file(&nvpi_dst.join("nvidiaProfileInspector.exe"), b"OLD_NVPI");
+    ops3.seed_file(&nvpi_dst.join("CustomSettingNames.xml"), b"<old/>");
+    ops3.seed_file(&root3.join("NVProfileInspector").join("nvidiaProfileInspector.exe"), b"NEW_NVPI");
+    ops3.remove_file(&root3.join("Display.NVCPL").join("nvcpluir.dll")).unwrap();
+    let mut opts3 = InstallOptions::default();
+    opts3.install_physx = false;
+    opts3.install_hdaudio = false;
+    opts3.install_nvpi = true;
+    assert!(run_install_with_ops(&ops3, &root3, &meta3, &sys3, &opts3, |_, _| {}, |_| {}).is_err());
+    assert_eq!(ops3.read_to_string(&nvpi_dst.join("nvidiaProfileInspector.exe")).unwrap(), "OLD_NVPI");
+    assert_eq!(ops3.read_to_string(&nvpi_dst.join("CustomSettingNames.xml")).unwrap(), "<old/>");
+
+    // 4. Committed upgrade with new cert thumbprint cleans previous thumbprint according to prev_cert_mask
+    let ops4 = VirtualOps::new_empty();
+    let (root4, meta4, sys4) = make_pkg(&ops4);
+    ops4.reg_set_string(ARP_KEY_PATH, "CertThumbprint", "OLDTHUMB123", RegView::Native64).unwrap();
+    ops4.reg_set_dword(ARP_KEY_PATH, "CertAddedMask", 5 /* Root | TrustedPublisher */, RegView::Native64).unwrap();
+    *ops4.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
+        let exel = exe.to_string_lossy().to_ascii_lowercase();
+        if exel.ends_with("pnputil.exe") && args.contains(&"/install") {
+            v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+            v.nv_display_oems.borrow_mut().push("oem99.inf".to_string());
+            v.seed_file(Path::new(r"C:\Windows\System32\nvinfo.pb"), b"pb");
+            v.seed_file(Path::new(r"C:\Windows\System32\nvapi64.dll"), b"dll");
+        }
+        Ok((0, String::new(), false))
+    });
+    let mut opts4 = InstallOptions::default();
+    opts4.install_physx = false;
+    opts4.install_hdaudio = false;
+    run_install_with_ops(&ops4, &root4, &meta4, &sys4, &opts4, |_, _| {}, |_| {}).unwrap();
+    let tr4 = ops4.trace.borrow();
+    assert!(tr4.iter().any(|t| t.contains("-delstore") && t.contains("Root") && t.contains("OLDTHUMB123")));
+    assert!(tr4.iter().any(|t| t.contains("-delstore") && t.contains("TrustedPublisher") && t.contains("OLDTHUMB123")));
+    assert!(!tr4.iter().any(|t| t.contains("-delstore") && t.contains("CA") && t.contains("OLDTHUMB123")));
+}
+
+#[test]
+fn stage1_259_code52_diagnostic_standalone_physx_uninstall_and_nvpi_shortcut_guard() {
+    // 1. pnputil exit 259 with devnode Problem=52 + Secure Boot surfaces Code 52 diagnostic instead of generic exit 259
+    let mut ops52 = VirtualOps::new_empty();
+    ops52.active_nv_display.set(false);
+    ops52.diag_info.2 = Some(1);
+    ops52.devnodes.borrow_mut().push((r"PCI\VEN_10DE&DEV_2684\1".to_string(), 0, 52));
+    let (root52, meta52, sys52) = make_pkg(&ops52);
+    *ops52.cmd_hook.borrow_mut() = Box::new(|exe, args, _v| {
+        if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") && args.contains(&"/install") {
+            return Ok((259, String::new(), false));
+        }
+        Ok((0, String::new(), false))
+    });
+    let err52 = run_install_with_ops(&ops52, &root52, &meta52, &sys52, &InstallOptions::default(), |_, _| {}, |_| {})
+        .expect_err("pnputil 259 + devnode Code 52 must report Code 52");
+    assert!(err52.contains("52") && err52.to_lowercase().contains("secure boot"), "{err52}");
+
+    // 2. Standalone --uninstall from package folder loads <exe_dir>\PhysX\physx_manifest.json when Program Files manifest is absent
+    let mut ops_un = VirtualOps::new_empty();
+    let pkg_root = PathBuf::from(r"C:\Temp\PkgUninst");
+    ops_un.cur_exe = pkg_root.join("setup.exe");
+    ops_un.seed_file(
+        &pkg_root.join("PhysX").join("physx_manifest.json"),
+        br#"{"version":"9.26","copy_files":[],"path_add":"${InstallLocation}\\Common","registries":[{"view":"x64","key":"HKLM\\SOFTWARE\\NVIDIA Corporation\\PhysX_Custom_Engines","value_name":"Version","type":"REG_SZ","value":"9.26"}]}"#,
+    );
+    ops_un
+        .reg_set_string(
+            r"HKLM\SOFTWARE\NVIDIA Corporation\PhysX_Custom_Engines",
+            "Version",
+            "9.26",
+            RegView::Native64,
+        )
+        .unwrap();
+    crate::uninstaller::run_uninstall_with_ops(&ops_un, |_, _| {}).unwrap();
+    assert!(!ops_un.reg_key_exists(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\PhysX_Custom_Engines",
+        RegView::Native64,
+    ));
+
+    // 3. install_nvpi_tool_with_ops skips StartMenu shortcut when nvidiaProfileInspector.exe is absent
+    let ops_nvpi = VirtualOps::new_empty();
+    let mut meta_nvpi = PackageMeta::default();
+    meta_nvpi.nvpi_files.clear();
+    post_install::install_nvpi_tool_with_ops(&ops_nvpi, &pkg_root, &meta_nvpi, &mut |_| {}).unwrap();
+    let lnk = ops_nvpi
+        .sh_folder_path(crate::win32::CSIDL_COMMON_PROGRAMS)
+        .unwrap()
+        .join("NVIDIA Corporation")
+        .join("NVIDIA Profile Inspector.lnk");
+    assert!(!ops_nvpi.path_is_file(&lnk));
+}
+
+#[test]
+fn upgrade_prevalidates_nvcpl_before_svc_stop_and_creates_nested_subdirs() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    ops.remove_file(&root.join("Display.NVCPL").join("nvcpluir.dll")).unwrap();
+
+    let opts = InstallOptions::default(); // clean_install = false (Upgrade mode)
+    let err = run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect_err("Upgrade mode must pre-validate NVCPL before SVC_STOP");
+    assert!(err.contains("nvcpluir.dll"), "{err}");
+    assert!(!ops.trace.borrow().iter().any(|t| t.starts_with("SVC_STOP ")), "{:?}", ops.trace.borrow());
+
+    // Nested subdirectory relative paths in NVCPL & NVPI create parent folders safely
+    let ops2 = VirtualOps::new_empty();
+    let (root2, mut meta2, sys2) = make_pkg(&ops2);
+    for f in &meta2.display_verify_files {
+        ops2.seed_file(&ops2.system_directory().join(f), b"verified");
+    }
+    meta2.nvcpl_files.push(r"en-US\nvcplui.exe.mui".to_string());
+    ops2.seed_file(&root2.join("Display.NVCPL").join("en-US").join("nvcplui.exe.mui"), b"MUI");
+    meta2.nvpi_files.push("nvidiaProfileInspector.exe".to_string());
+    meta2.nvpi_files.push(r"profiles\Default.nip".to_string());
+    ops2.seed_file(&root2.join("NVProfileInspector").join("nvidiaProfileInspector.exe"), b"MZ");
+    ops2.seed_file(&root2.join("NVProfileInspector").join("profiles").join("Default.nip"), b"NIP");
+
+    let mut opts2 = InstallOptions::default();
+    opts2.install_physx = false;
+    opts2.install_hdaudio = false;
+    run_install_with_ops(&ops2, &root2, &meta2, &sys2, &opts2, |_, _| {}, |_| {})
+        .expect("Upgrade install with nested NVCPL/NVPI paths should succeed");
+    assert!(ops2.path_is_file(Path::new(r"C:\Program Files\NVIDIA Corporation\Control Panel Client\en-US\nvcplui.exe.mui")));
+    assert!(ops2.path_is_file(Path::new(r"C:\Program Files\NVIDIA Corporation\Profile Inspector\profiles\Default.nip")));
 }

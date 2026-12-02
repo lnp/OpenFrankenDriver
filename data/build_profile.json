@@ -64,6 +64,9 @@
     "nvinfo.pb",
     "nvapi64.dll"
   ],
+  "inf_bypass_markers": [
+    "RM1457588"
+  ],
   "ppc_device_ids": [
     "DEV_1AD7",
     "DEV_1AD9",
@@ -84,16 +87,6 @@
       "_displaydriverras.dll",
       "nvprofileupdaterplugin.dll"
     ],
-    "known_container_plugins": [
-      "LocalSystem/NvXDCore.dll",
-      "LocalSystem/NvcDispCorePlugin.dll",
-      "LocalSystem/NvcDispWatchdog.dll",
-      "LocalSystem/_NvMsgBusBroadcast.dll",
-      "LocalSystem/wksServicePluginZ.dll",
-      "Session/_NvGSTPlugin.dll",
-      "Session/nvxdsyncplugin.dll",
-      "Session/wksServicePlugin.dll"
-    ],
     "wsl_elf_basenames": [
       "nvidia-smi",
       "nvidia-ngx-updater"
@@ -112,20 +105,6 @@
       "MSVCRT",
       "PPC",
       "Showcase"
-    ],
-    "known_stripped_top_dirs": [
-      "FrameViewSDK",
-      "NVI2",
-      "NVPCF",
-      "NvApp",
-      "NvApp.MessageBus",
-      "NvBackend",
-      "NvContainer",
-      "NvCpl",
-      "NvDLISR",
-      "NvTelemetry",
-      "NvVAD",
-      "ShadowPlay"
     ]
   },
   "known_phases": {
@@ -144,14 +123,6 @@
     ],
     "PPC": [
       "installUSBCDriver"
-    ],
-    "PhysX": [
-      "AddEnvSettings",
-      "Confirm-install",
-      "addRegistries",
-      "addRegistries64",
-      "copyFiles",
-      "uninstallOldMSI"
     ]
   },
   "cleanup": {
@@ -170,18 +141,7 @@
       "FvSvc",
       "nvsvc"
     ],
-    "ngx_model_subdirs": [
-      "sl_common_0",
-      "sl_deepdvc_0",
-      "sl_dlss_0",
-      "sl_dlss_d_0",
-      "sl_dlss_g_0",
-      "sl_nis_0",
-      "sl_nvperf_0",
-      "sl_pcl_0",
-      "sl_reflex_0",
-      "sl_sdk_0"
-    ],
+    "ngx_model_subdirs": [],
     "dangling_root_devices": [
       "ROOT\\NVMODULETRACKER",
       "ROOT\\NVVHCI"

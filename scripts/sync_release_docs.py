@@ -69,7 +69,8 @@ def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
                 m = re.search(rf"OpenFrankenDriver_v2_Beta_({VER_RX})\.exe", f.read())
                 if m:
                     ver = m.group(1)
-    ver = ver or "621.40"
+    if not ver:
+        raise RuntimeError("Unable to determine release version from --version, --exe, .release.json, or README.md")
 
     if size_bytes is None and exe_path and os.path.isfile(exe_path):
         size_bytes = os.path.getsize(exe_path)
@@ -93,8 +94,7 @@ def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
                     size_mib = int(m_sz.group(1))
                     size_mb = int(m_sz.group(2))
         if size_mib is None or size_mb is None:
-            size_mib = 809
-            size_mb = 848
+            raise RuntimeError("Unable to determine installer size from --exe, .release.json, or README.md")
 
     return {
         "version": ver,
@@ -138,59 +138,51 @@ def render_supported_devices_md(ssot):
     return "\n".join(lines)
 
 
+def _render_download_btn_svg(width, bg, stroke, bar, icon_stroke, text_fill, tag_fill, aria, left_text, right_text, right_size):
+    right_x = width - 20
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} 48" width="{width}" height="48" role="img" aria-label="{aria}">\n'
+        f'  <rect width="{width}" height="48" fill="{bg}" stroke="{stroke}"/>\n'
+        f'  <rect width="5" height="48" fill="{bar}"/>\n'
+        f'  <g transform="translate(20,12)" fill="none" stroke="{icon_stroke}" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
+        '    <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>\n'
+        "  </g>\n"
+        f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="{text_fill}">{left_text}</text>\n'
+        f'  <text x="{right_x}" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="{right_size}" fill="{tag_fill}">{right_text}</text>\n'
+        "</svg>"
+    )
+
+
+def _render_kpi_svg(aria, line1_sub, size_unit, line2_sub, mib, gpus):
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 212 136" width="212" height="136" role="img" aria-label="{aria}">'
+        '<rect width="212" height="136" fill="#111B14"/>'
+        '<rect width="5" height="136" fill="#76B900"/>'
+        '<text x="18" y="32" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#B8FF44">~77–86s</text>'
+        f'<text x="18" y="48" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#8EAD96">{line1_sub}</text>'
+        f'<text x="18" y="78" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#F0F6FC">~{mib} {size_unit}</text>'
+        f'<text x="18" y="94" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#8EAD96">{line2_sub}</text>'
+        f'<text x="18" y="122" font-family="Consolas, monospace" font-size="12.5" font-weight="700" fill="#B8FF44">{gpus} GPU • 0 TELEMETRY</text>'
+        "</svg>"
+    )
+
+
 def render_svg_assets(ssot):
     """Return mapping of relative SVG paths -> deterministic XML content."""
     ver = ssot["version"]
     mib = ssot["size_mib"]
     gpus = ssot["gpu_count"]
 
-    btn_ru = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 406 48" width="406" height="48" role="img" aria-label="Скачать {ver} v2 Beta">\n'
-        '  <rect width="406" height="48" fill="#0D1215" stroke="#243038"/>\n'
-        '  <rect width="5" height="48" fill="#445A4A"/>\n'
-        '  <g transform="translate(20,12)" fill="none" stroke="#6D8A73" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
-        '    <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>\n'
-        "  </g>\n"
-        f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="#A5B4AB">СКАЧАТЬ {ver} v2 BETA</text>\n'
-        f'  <text x="386" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="13" fill="#5E7A65">[{mib} МиБ]</text>\n'
-        "</svg>"
+    btn_ru = _render_download_btn_svg(
+        406, "#0D1215", "#243038", "#445A4A", "#6D8A73", "#A5B4AB", "#5E7A65",
+        f"Скачать {ver} v2 Beta", f"СКАЧАТЬ {ver} v2 BETA", f"[{mib} МиБ]", 13,
     )
-
-    btn_en = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 414 48" width="414" height="48" role="img" aria-label="Download {ver} v2 Beta">\n'
-        '  <rect width="414" height="48" fill="#0D1215" stroke="#243038"/>\n'
-        '  <rect width="5" height="48" fill="#445A4A"/>\n'
-        '  <g transform="translate(20,12)" fill="none" stroke="#6D8A73" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
-        '    <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>\n'
-        "  </g>\n"
-        f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="#A5B4AB">DOWNLOAD {ver} v2 BETA</text>\n'
-        f'  <text x="394" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="13" fill="#5E7A65">[{mib} MiB]</text>\n'
-        "</svg>"
+    btn_en = _render_download_btn_svg(
+        414, "#0D1215", "#243038", "#445A4A", "#6D8A73", "#A5B4AB", "#5E7A65",
+        f"Download {ver} v2 Beta", f"DOWNLOAD {ver} v2 BETA", f"[{mib} MiB]", 13,
     )
-
-    kpi_ru = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 212 136" width="212" height="136" role="img" aria-label="~77–86с, ~{mib} МиБ, {gpus} GPU">'
-        '<rect width="212" height="136" fill="#111B14"/>'
-        '<rect width="5" height="136" fill="#76B900"/>'
-        '<text x="18" y="32" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#B8FF44">~77–86s</text>'
-        '<text x="18" y="48" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#8EAD96">установка (~5–9с распаковка)</text>'
-        f'<text x="18" y="78" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#F0F6FC">~{mib} МиБ</text>'
-        '<text x="18" y="94" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#8EAD96">монолитный Rust SFX</text>'
-        f'<text x="18" y="122" font-family="Consolas, monospace" font-size="12.5" font-weight="700" fill="#B8FF44">{gpus} GPU • 0 TELEMETRY</text>'
-        "</svg>"
-    )
-
-    kpi_en = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 212 136" width="212" height="136" role="img" aria-label="~77–86s, ~{mib} MiB, {gpus} GPU">'
-        '<rect width="212" height="136" fill="#111B14"/>'
-        '<rect width="5" height="136" fill="#76B900"/>'
-        '<text x="18" y="32" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#B8FF44">~77–86s</text>'
-        '<text x="18" y="48" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#8EAD96">install (~5–9s sevenz-turbo)</text>'
-        f'<text x="18" y="78" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#F0F6FC">~{mib} MiB</text>'
-        '<text x="18" y="94" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#8EAD96">monolithic Rust SFX</text>'
-        f'<text x="18" y="122" font-family="Consolas, monospace" font-size="12.5" font-weight="700" fill="#B8FF44">{gpus} GPU • 0 TELEMETRY</text>'
-        "</svg>"
-    )
+    kpi_ru = _render_kpi_svg(f"~77–86с, ~{mib} МиБ, {gpus} GPU", "установка (~5–9с распаковка)", "МиБ", "монолитный Rust SFX", mib, gpus)
+    kpi_en = _render_kpi_svg(f"~77–86s, ~{mib} MiB, {gpus} GPU", "install (~5–9s sevenz-turbo)", "MiB", "monolithic Rust SFX", mib, gpus)
 
     return {
         os.path.join("assets", "btn_download_ru.svg"): btn_ru,
@@ -203,27 +195,13 @@ def render_svg_assets(ssot):
 def render_v1_svg_assets(driver_ver, release_ver, mib):
     """Render v1 Stable download SVG buttons for RU and EN READMEs."""
     rver = release_ver if release_ver.startswith("v") else f"v{release_ver}"
-    btn_v1_ru = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 406 48" width="406" height="48" role="img" aria-label="Скачать {driver_ver} WHQL {rver} Stable (NVI2)">\n'
-        '  <rect width="406" height="48" fill="#0E1610" stroke="#2E4C34"/>\n'
-        '  <rect width="5" height="48" fill="#76B900"/>\n'
-        '  <g transform="translate(20,12)" fill="none" stroke="#A2FF38" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
-        '    <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>\n'
-        "  </g>\n"
-        f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="#E8F5E9">СКАЧАТЬ {driver_ver} {rver}</text>\n'
-        f'  <text x="386" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#76B900">[v1 STABLE • {mib} МиБ]</text>\n'
-        "</svg>"
+    btn_v1_ru = _render_download_btn_svg(
+        406, "#0E1610", "#2E4C34", "#76B900", "#A2FF38", "#E8F5E9", "#76B900",
+        f"Скачать {driver_ver} WHQL {rver} Stable (NVI2)", f"СКАЧАТЬ {driver_ver} {rver}", f"[v1 STABLE • {mib} МиБ]", 12,
     )
-    btn_v1_en = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 414 48" width="414" height="48" role="img" aria-label="Download {driver_ver} WHQL {rver} Stable (NVI2)">\n'
-        '  <rect width="414" height="48" fill="#0E1610" stroke="#2E4C34"/>\n'
-        '  <rect width="5" height="48" fill="#76B900"/>\n'
-        '  <g transform="translate(20,12)" fill="none" stroke="#A2FF38" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
-        '    <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>\n'
-        "  </g>\n"
-        f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="#E8F5E9">DOWNLOAD {driver_ver} {rver}</text>\n'
-        f'  <text x="394" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#76B900">[v1 STABLE • {mib} MiB]</text>\n'
-        "</svg>"
+    btn_v1_en = _render_download_btn_svg(
+        414, "#0E1610", "#2E4C34", "#76B900", "#A2FF38", "#E8F5E9", "#76B900",
+        f"Download {driver_ver} WHQL {rver} Stable (NVI2)", f"DOWNLOAD {driver_ver} {rver}", f"[v1 STABLE • {mib} MiB]", 12,
     )
     return {
         os.path.join("assets", "btn_download_v1_ru.svg"): btn_v1_ru,
@@ -253,7 +231,7 @@ def _update_readme_v1_block(text, is_ru, driver_ver=None, release_ver=None, v1_u
     if v1_url:
         clean_url = v1_url.strip()
         out = re.sub(
-            r'(<a href=")https://disk\.yandex\.ru/d/[A-Za-z0-9_-]+("><img src="assets/btn_download_v1_(?:ru|en)\.svg")',
+            r'(<a href=")https?://[^"]+?("><img src="assets/btn_download_v1_(?:ru|en)\.svg")',
             rf"\g<1>{clean_url}\g<2>",
             out,
         )
@@ -352,16 +330,61 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
     if download_url:
         clean_url = download_url.strip()
         out = re.sub(
-            r'(<a href=")https://disk\.yandex\.ru/d/[A-Za-z0-9_-]+("><img src="assets/btn_download_(?:ru|en)\.svg")',
+            r'(<a href=")https?://[^"]+?("><img src="assets/btn_download_(?:ru|en)\.svg")',
             rf"\g<1>{clean_url}\g<2>",
             out,
         )
         out = re.sub(
-            r'(\[(?:Яндекс Диск|Yandex Disk) \([^\]]+\)\]\()https://disk\.yandex\.ru/d/[A-Za-z0-9_-]+(\))',
+            r'(\[(?:Яндекс Диск|Yandex Disk|Скачать|Download) \([^\]]+\)\]\()https?://[^)]+?(\))',
             rf"\g<1>{clean_url}\g<2>",
             out,
         )
     return out
+
+
+def render_release_notes_md(payload, download_url=None):
+    """Render ready-to-edit RU/EN GitHub Release notes from `.release.json` payload (UI changes near end)."""
+    ver = payload.get("version", "")
+    exe_name = payload.get("exe_name", f"OpenFrankenDriver_v2_Beta_{ver}.exe")
+    size_bytes = int(payload.get("size_bytes", 0) or 0)
+    size_mib = round(size_bytes / (1024 * 1024)) if size_bytes else "?"
+    sha256 = payload.get("sha256", "")
+    gpus = payload.get("mutant_gpu_count", 70)
+    cv = payload.get("component_versions", {})
+    dl_line_ru = f"- **Скачать (`{exe_name}`):** {download_url}\n" if download_url else ""
+    dl_line_en = f"- **Download (`{exe_name}`):** {download_url}\n" if download_url else ""
+    return (
+        f"# OpenFrankenDriver {ver} v2 Beta\n\n"
+        f"## 🇷🇺 Русский\n\n"
+        f"### Установка, совместимость, стабильность и откаты\n"
+        f"- Базовый драйвер: **NVIDIA {ver} WHQL** (`{gpus}` конфигураций видеокарт-мутантов, `RM1457588=1`).\n"
+        f"- *(Добавьте сюда ключевые фиксы установки / совместимости / откатов и Win10/Win11 VHD проверок)*\n\n"
+        f"### CLI и сборочный пайплайн\n"
+        f"- *(Добавьте сюда изменения CLI / `build.py` / `release.py` / `smoke_check`)*\n\n"
+        f"### UI и графические изменения\n"
+        f"- *(Изменения интерфейса и визуальной части — ближе к концу описания)*\n\n"
+        f"### Состав и контрольная сумма\n"
+        f"{dl_line_ru}"
+        f"- Компоненты: Display `{cv.get('display', ver)}` · PhysX `{cv.get('physx', '')}` · "
+        f"HD Audio `{cv.get('hdaudio', '')}` · VC++ `{cv.get('vcpp', '')}` · NVPI `{cv.get('nvpi', '')}`\n"
+        f"- Размер: **~{size_mib} МиБ** (`{size_bytes}` байт)\n"
+        f"- SHA-256: `{sha256}`\n\n"
+        f"---\n\n"
+        f"## 🇬🇧 English\n\n"
+        f"### Installation, Compatibility, Stability & Rollback\n"
+        f"- Base driver: **NVIDIA {ver} WHQL** (`{gpus}` mutant GPU entries, `RM1457588=1`).\n"
+        f"- *(Add key install / compatibility / rollback fixes & Win10/Win11 VHD results here)*\n\n"
+        f"### CLI & Build Pipeline\n"
+        f"- *(Add CLI / `build.py` / `release.py` / `smoke_check` changes here)*\n\n"
+        f"### UI & Graphics Changes\n"
+        f"- *(UI & visual changes go near the end)*\n\n"
+        f"### Package Details & Checksum\n"
+        f"{dl_line_en}"
+        f"- Components: Display `{cv.get('display', ver)}` · PhysX `{cv.get('physx', '')}` · "
+        f"HD Audio `{cv.get('hdaudio', '')}` · VC++ `{cv.get('vcpp', '')}` · NVPI `{cv.get('nvpi', '')}`\n"
+        f"- Size: **~{size_mib} MiB** (`{size_bytes}` bytes)\n"
+        f"- SHA-256: `{sha256}`\n"
+    )
 
 
 def _normalize_eol(new_text, orig_text):
@@ -389,8 +412,8 @@ def sync_all(
         **render_svg_assets(ssot),
     }
     has_v1_updates = any(x is not None for x in (v1_driver_ver, v1_ver, v1_mib, v1_url))
-    v1_dver, v1_rver, v1_cur_mib = _read_current_v1_info(repo_dir)
     if v1_driver_ver or v1_ver or v1_mib is not None:
+        v1_dver, v1_rver, v1_cur_mib = _read_current_v1_info(repo_dir)
         targets.update(
             render_v1_svg_assets(
                 v1_driver_ver or v1_dver,
@@ -425,7 +448,9 @@ def sync_all(
         if orig != desired_eol:
             changed.append(rel)
             if not check:
-                os.makedirs(os.path.dirname(full), exist_ok=True)
+                parent_dir = os.path.dirname(full)
+                if parent_dir:
+                    os.makedirs(parent_dir, exist_ok=True)
                 with open(full, "w", encoding="utf-8", newline="") as f:
                     f.write(desired_eol)
 

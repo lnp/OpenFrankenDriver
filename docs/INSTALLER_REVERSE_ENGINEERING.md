@@ -23,7 +23,7 @@
 
 ## 2. Матрица замены механизмов `NVI2` в `src/setup_rust`
 
-При переходе с `.nvi`-манифестов на собственный Rust-установщик был выполнен полный аудит всех фаз `DisplayDriver.nvi`, `HDAudio.nvi` и `PhysX.nvi`, а в `scripts/audit_guards.py` встроен **NVI Phase Guard**, автоматически останавливающий сборку при появлении новой неизвестной блокирующей фазы или неизвестного плагина контейнера в свежих драйверах NVIDIA.
+При переходе с `.nvi`-манифестов на собственный Rust-установщик был выполнен полный аудит всех фаз `DisplayDriver.nvi`, `HDAudio.nvi` и `PhysX.nvi`, а в `scripts/audit_guards.py` встроен **NVI Phase Guard**, останавливающий сборку при появлении новой неизвестной фазы или манифеста `.nvi` в свежих драйверах NVIDIA (и предупреждающий о новых плагинах контейнера).
 
 | Фаза / действие в официальном `.nvi` | Реализация в OpenFrankenDriver v2 (`src/setup_rust`) |
 | --- | --- |
@@ -34,7 +34,7 @@
 | `checkDriverInterruptModeIssue` | Нативная проверка и принудительное включение режима прерываний MSI в реестре устройства (`check_and_fix_msi_interrupt_mode`) |
 | `CheckDanglingDeviceRemoval` | SetupAPI-очистка зависших виртуальных корневых устройств `ROOT\NVMODULETRACKER` и `ROOT\NVVHCI` |
 | `Confirm-install` | Опрос SetupAPI devnode (`CM_Get_DevNode_Status` строго по PCI Display GPU с проверкой `CR_SUCCESS`) с обязательной диагностикой Code 43 / Code 52 (+ UEFI Secure Boot) и откатом к резервному OEM INF при сбое |
-| `HDAudio.nvi` | Прямая установка `HDAudio\nvhda.inf` через `pnputil /add-driver` (таймаут 60 с) |
+| `HDAudio.nvi` | Прямая установка `HDAudio\*.inf` (`meta.hdaudio_infs`, напр. `nvhda.inf`) через `pnputil /add-driver` (таймаут 60 с) |
 | `PhysX.nvi` + legacy MSI | Декларативная генерация `PhysX\physx_manifest.json` на этапе сборки и нативное развёртывание файлов, безопасное обновление `PATH` и ключей реестра x86/x64 с буферизованным удалением старых MSI |
 
 ---

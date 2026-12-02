@@ -9,7 +9,6 @@ pub(super) use ofd_core::win_types::*;
 pub(super) const WS_POPUP: u32 = 0x8000_0000;
 pub(super) const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 pub(super) const WS_SYSMENU: u32 = 0x0008_0000;
-pub(super) const WS_VISIBLE: u32 = 0x1000_0000;
 pub(super) const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 pub(super) const WS_BORDERLESS_SQUARE: u32 = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU;
 
@@ -78,39 +77,14 @@ pub(super) struct GdiplusStartupInput {
     pub(super) suppress_external_codecs: i32,
 }
 
+#[allow(unused_imports)]
+pub(super) use ofd_core::win_api::*;
+
 extern "system" {
-    pub(super) fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
-    pub(super) fn LoadIconW(hInstance: HINSTANCE, lpIconName: *const u16) -> HICON;
-    pub(super) fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
-    pub(super) fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
-    pub(super) fn RegisterClassExW(lpWndClass: *const WNDCLASSEXW) -> u16;
-    pub(super) fn CreateWindowExW(
-        dwExStyle: u32, lpClassName: *const u16, lpWindowName: *const u16, dwStyle: u32,
-        X: i32, Y: i32, nWidth: i32, nHeight: i32,
-        hWndParent: HWND, hMenu: *mut c_void, hInstance: HINSTANCE, lpParam: *mut c_void,
-    ) -> HWND;
-    pub(super) fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
-    pub(super) fn IsIconic(hWnd: HWND) -> i32;
-    pub(super) fn UpdateWindow(hWnd: HWND) -> i32;
-    pub(super) fn DestroyWindow(hWnd: HWND) -> i32;
-    pub(super) fn PostQuitMessage(nExitCode: i32);
-    pub(super) fn DefWindowProcW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> isize;
-    pub(super) fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
-    pub(super) fn TranslateMessage(lpMsg: *const MSG) -> i32;
-    pub(super) fn DispatchMessageW(lpMsg: *const MSG) -> isize;
-    pub(super) fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
-    pub(super) fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> i32;
-    pub(super) fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> i32;
-    pub(super) fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> i32;
+    pub(super) fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> i32;
     pub(super) fn GetCursorPos(lpPoint: *mut POINT) -> i32;
     pub(super) fn SetCapture(hWnd: HWND) -> HWND;
     pub(super) fn ReleaseCapture() -> i32;
-    pub(super) fn ShellExecuteW(
-        hwnd: HWND, lpOperation: *const u16, lpFile: *const u16,
-        lpParameters: *const u16, lpDirectory: *const u16, nShowCmd: i32,
-    ) -> *mut c_void;
-    pub(super) fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: i32) -> i32;
-    pub(super) fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: u32) -> i32;
     pub(super) fn GetForegroundWindow() -> HWND;
     pub(super) fn SetForegroundWindow(hWnd: HWND) -> i32;
     pub(super) fn BringWindowToTop(hWnd: HWND) -> i32;
@@ -119,17 +93,9 @@ extern "system" {
     pub(super) fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
     pub(super) fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: i32) -> i32;
     pub(super) fn GetCurrentThreadId() -> u32;
-    pub(super) fn GetSystemMetrics(nIndex: i32) -> i32;
     pub(super) fn GetDpiForWindow(hwnd: HWND) -> u32;
-    pub(super) fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
-    pub(super) fn KillTimer(hWnd: HWND, uIDEvent: usize) -> i32;
-    pub(super) fn PostMessageW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> i32;
-    pub(super) fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
-    pub(super) fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     pub(super) fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
 
-    pub(super) fn CreateCompatibleDC(hdc: HDC) -> HDC;
-    pub(super) fn DeleteDC(hdc: HDC) -> i32;
     pub(super) fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
     pub(super) fn CreateDIBSection(
         hdc: HDC,
@@ -140,24 +106,14 @@ extern "system" {
         offset: u32,
     ) -> HBITMAP;
     pub(super) fn GdiFlush() -> i32;
-    pub(super) fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
-    pub(super) fn DeleteObject(ho: HGDIOBJ) -> i32;
     pub(super) fn BitBlt(hdc: HDC, x: i32, y: i32, cx: i32, cy: i32, hdcSrc: HDC, x1: i32, y1: i32, rop: u32) -> i32;
     pub(super) fn CreatePen(iStyle: i32, cWidth: i32, color: u32) -> HPEN;
     pub(super) fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> i32;
     pub(super) fn LineTo(hdc: HDC, x: i32, y: i32) -> i32;
-    pub(super) fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     pub(super) fn SaveDC(hdc: HDC) -> i32;
     pub(super) fn RestoreDC(hdc: HDC, nSavedDC: i32) -> i32;
     pub(super) fn IntersectClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
-    pub(super) fn CreateFontW(
-        cHeight: i32, cWidth: i32, cEscapement: i32, cOrientation: i32, cWeight: i32,
-        bItalic: u32, bUnderline: u32, bStrikeOut: u32, iCharSet: u32, iOutPrecision: u32,
-        iClipPrecision: u32, iQuality: u32, iPitchAndFamily: u32, pszFaceName: *const u16,
-    ) -> HFONT;
     pub(super) fn DrawTextW(hdc: HDC, lpchText: *const u16, cchText: i32, lprc: *mut RECT, format: u32) -> i32;
-
-    pub(super) fn DwmSetWindowAttribute(hwnd: HWND, dwAttribute: u32, pvAttribute: *const c_void, cbAttribute: u32) -> i32;
 
     pub(super) fn GdiplusStartup(token: *mut usize, input: *const GdiplusStartupInput, output: *mut c_void) -> i32;
     pub(super) fn GdiplusShutdown(token: usize);

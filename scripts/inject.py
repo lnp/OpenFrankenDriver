@@ -66,12 +66,15 @@ def _os_build_from_section(sec_lower):
 def _build_section_map(table_lines, templates, raise_on_missing=True):
     """Resolve logical GPU templates to actual INF install sections inside one device table."""
     hwid_to_section = {}
+    hwid_to_sections = {}
     existing_hwids = set()
     for line in table_lines:
         m = inf_utils.DEV_HWID_RX.search(line)
         if m:
             hw = re.sub(r"&REV_[0-9A-F]+", "", m.group(2).strip('"').upper())
-            hwid_to_section[hw] = m.group(1).strip()
+            sec_name = m.group(1).strip()
+            hwid_to_section.setdefault(hw, sec_name)
+            hwid_to_sections.setdefault(hw, set()).add(sec_name)
             existing_hwids.add(hw)
 
     resolved = {}
@@ -87,17 +90,31 @@ def _build_section_map(table_lines, templates, raise_on_missing=True):
                 f"Unable to resolve INF section for template '{tpl_name}' (donor {tpl_spec['donor']}). "
                 "Update data/devices.json donors."
             )
-    return resolved, existing_hwids, modes, hwid_to_section
+    return resolved, existing_hwids, modes, hwid_to_sections
+
+
+def _enqueue_install_variants(base_low, all_sections, queue, visited):
+    """Queue undecorated / .NTamd64 / .NT and matching .HW / .Software INF sub-sections present in INF."""
+    for cand in (
+        base_low,
+        f"{base_low}.ntamd64",
+        f"{base_low}.nt",
+        f"{base_low}.hw",
+        f"{base_low}.ntamd64.hw",
+        f"{base_low}.software",
+        f"{base_low}.ntamd64.software",
+    ):
+        if cand in all_sections and cand not in visited and cand not in queue:
+            queue.append(cand)
 
 
 def _find_sec_rm_addregs(root_sec, all_sections):
-    """Traverse AddReg/Needs (including `.HW` / `.Software` sub-sections) and return `nv_miscBase_addreg*` / RM1457588 sections."""
+    """Traverse AddReg/Needs (including `.NTamd64`/`.HW`/`.Software` sub-sections) and return `nv_miscBase_addreg*` / RM1457588 sections."""
     visited = set()
-    queue = [root_sec.lower()]
-    if f"{root_sec.lower()}.hw" in all_sections:
-        queue.append(f"{root_sec.lower()}.hw")
-    if f"{root_sec.lower()}.software" in all_sections:
-        queue.append(f"{root_sec.lower()}.software")
+    queue = []
+    _enqueue_install_variants(root_sec.lower(), all_sections, queue, visited)
+    if not queue:
+        raise RuntimeError(f"Resolved install section [{root_sec.lower()}] does not exist in INF!")
     per_sec_rm = set()
 
     while queue:
@@ -124,8 +141,8 @@ def _find_sec_rm_addregs(root_sec, all_sections):
                 elif kl == "needs":
                     for tok in v.split(","):
                         ref = tok.strip().strip('"').lower()
-                        if ref and ref in all_sections and ref not in visited:
-                            queue.append(ref)
+                        if ref:
+                            _enqueue_install_variants(ref, all_sections, queue, visited)
             for match in re.findall(r"nv_miscBase_addreg__\d+", row, re.I):
                 per_sec_rm.add(match.lower())
     return per_sec_rm
@@ -189,15 +206,20 @@ def inject(src_inf, dst_inf=None, db_path=None, dry_run=False):
         resolved_tpls_any.update(sec_map.keys())
         tables_by_build.setdefault(build_num, []).append((sec, sec_map, modes, existing_hwids, hwid_to_sec))
 
-    for tpl_name, tpl_spec in templates.items():
-        if tpl_name not in resolved_tpls_any:
-            raise RuntimeError(
-                f"Unable to resolve INF section for template '{tpl_name}' (donor {tpl_spec['donor']}) "
-                "in any OS build table. Update data/devices.json donors."
-            )
+    missing_templates = [
+        f"{tpl_name} (donor {tpl_spec['donor']})"
+        for tpl_name, tpl_spec in templates.items()
+        if tpl_name not in resolved_tpls_any
+    ]
+    if missing_templates:
+        raise RuntimeError(
+            "Unable to resolve INF section for template(s) "
+            f"{missing_templates} in any OS build table. Update data/devices.json donors."
+        )
 
     _MODE_RANK = {"exact": 0, "fallback": 1, "prefix": 2}
     stock_collision_sections = set()
+    partial_build_skips = {}
     for build_num, build_tables in sorted(tables_by_build.items()):
         all_existing_for_build = set()
         hwid_to_sec_for_build = {}
@@ -205,20 +227,21 @@ def inject(src_inf, dst_inf=None, db_path=None, dry_run=False):
         for _, sec_map, _, ex, hw_map in build_tables:
             all_existing_for_build.update(ex)
             resolved_for_build.update(sec_map.keys())
-            for hw_k, sec_v in hw_map.items():
-                hwid_to_sec_for_build.setdefault(hw_k, sec_v)
+            for hw_k, sec_set in hw_map.items():
+                hwid_to_sec_for_build.setdefault(hw_k, set()).update(sec_set)
         missing_in_build = sorted(set(templates) - resolved_for_build)
         if missing_in_build:
+            partial_build_skips[str(build_num)] = missing_in_build
             print(
-                f"[i] OS build {build_num} partial table: skipped unmapped template(s) "
-                f"{missing_in_build} (covered by another OS build table)."
+                f"[!] WARNING: OS build {build_num} partial table skipped unmapped template(s) "
+                f"{missing_in_build} — affected GPUs will NOT install on build {build_num}."
             )
         for dev in devices:
             hw_up = re.sub(r"&REV_[0-9A-F]+", "", dev["hwid"].strip().upper())
             if hw_up in all_existing_for_build:
                 stock_collisions.add(hw_up)
                 if hw_up in hwid_to_sec_for_build:
-                    stock_collision_sections.add(hwid_to_sec_for_build[hw_up])
+                    stock_collision_sections.update(hwid_to_sec_for_build[hw_up])
                 continue
             candidates = [
                 (_MODE_RANK.get(modes.get(dev["template"], "prefix"), 3), idx_t, sec, sec_map[dev["template"]])
@@ -344,6 +367,7 @@ def inject(src_inf, dst_inf=None, db_path=None, dry_run=False):
         "strings_added": len(strings_to_add),
         "rm_sections": sorted(rm_sections),
         "donor_modes": donor_modes_summary,
+        "partial_build_skips": partial_build_skips,
         "stock_collisions": sorted(stock_collisions),
         "mutant_hwids": [d["hwid"].strip() for d in devices],
     }

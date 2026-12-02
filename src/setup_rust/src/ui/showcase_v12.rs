@@ -217,23 +217,14 @@ pub(super) unsafe fn paint_v12_showcase(hdc: HDC, st: &mut AppState, img_box: RE
     let frac = st.card_morph_t.clamp(0.0, 1.0) as f64;
     let dir_forward = st.card_morph_fwd;
 
-    let (cols, rows, ba_ptr, ba_len, bb_ptr, bb_len) = {
+    let (cols, rows, ba_len, bb_len) = {
         let sa = &st.slides[idx_a];
         let sb = &st.slides[idx_b];
-        (
-            sa.cols,
-            sa.rows,
-            sa.grid.as_ptr(),
-            sa.grid.len(),
-            sb.grid.as_ptr(),
-            sb.grid.len(),
-        )
+        (sa.cols, sa.rows, sa.grid.len(), sb.grid.len())
     };
     if cols == 0 || rows == 0 || ba_len != cols * rows * 6 || bb_len != cols * rows * 6 {
         return;
     }
-    let ba = std::slice::from_raw_parts(ba_ptr, ba_len);
-    let bb = std::slice::from_raw_parts(bb_ptr, bb_len);
 
     let now_ms = win32::tick_count();
     let t_sec = (now_ms.saturating_sub(st.anim_start_ms) as f64) * 0.001;
@@ -267,6 +258,8 @@ pub(super) unsafe fn paint_v12_showcase(hdc: HDC, st: &mut AppState, img_box: RE
     let Some((buf, dib_dc)) = st.showcase_dib.ensure_size(hdc, w, h) else {
         return;
     };
+    let ba = &st.slides[idx_a].grid;
+    let bb = &st.slides[idx_b].grid;
     buf.fill(BG_XRGB);
 
     let dot_w_sm = (cw * 0.31).round().clamp(1.0, 6.0) as i32;

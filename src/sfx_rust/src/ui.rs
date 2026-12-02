@@ -10,8 +10,8 @@ use std::time::Instant;
 use ofd_core::constants::SETUP_MUTEX;
 use ofd_core::gdi_shared::{
     clamp_dpi_for_canvas, draw_close_x_glyph, draw_frame_rect, draw_text_w as draw_text,
-    fill_rect_opaque as fill_rect, get_dpi_for_window, get_monitor_work_area, text_width,
-    KATA_5X7_16,
+    fill_rect_opaque as fill_rect, get_dpi_for_window, get_monitor_work_area,
+    get_monitor_work_area_for_rect, text_width, BackBuffer, KATA_5X7_16,
 };
 use ofd_core::i18n::tr;
 use ofd_core::win_types::*;
@@ -20,97 +20,10 @@ use super::extract::{cleanup_partial_unpack_dir, extract_archive, UiShared};
 use super::sfx_meta::SfxMeta;
 use super::{log_sfx_line, show_error_msg};
 
-extern "system" {
-    fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
-    fn LoadIconW(hInstance: HINSTANCE, lpIconName: *const u16) -> HICON;
-    fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
-    fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
-    fn RegisterClassExW(lpWndClass: *const WNDCLASSEXW) -> u16;
-    fn CreateWindowExW(
-        dwExStyle: u32,
-        lpClassName: *const u16,
-        lpWindowName: *const u16,
-        dwStyle: u32,
-        X: i32,
-        Y: i32,
-        nWidth: i32,
-        nHeight: i32,
-        hWndParent: HWND,
-        hMenu: *mut c_void,
-        hInstance: HINSTANCE,
-        lpParam: *mut c_void,
-    ) -> HWND;
-    fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
-    fn IsIconic(hWnd: HWND) -> i32;
-    fn UpdateWindow(hWnd: HWND) -> i32;
-    fn DestroyWindow(hWnd: HWND) -> i32;
-    fn PostQuitMessage(nExitCode: i32);
-    fn DefWindowProcW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> isize;
-    fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
-    fn TranslateMessage(lpMsg: *const MSG) -> i32;
-    fn DispatchMessageW(lpMsg: *const MSG) -> isize;
-    fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
-    fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> i32;
-    fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> i32;
-    fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> i32;
-    fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: i32) -> i32;
-    fn SetWindowPos(
-        hWnd: HWND,
-        hWndInsertAfter: HWND,
-        X: i32,
-        Y: i32,
-        cx: i32,
-        cy: i32,
-        uFlags: u32,
-    ) -> i32;
-    fn GetSystemMetrics(nIndex: i32) -> i32;
-    fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
-    fn KillTimer(hWnd: HWND, nIDEvent: usize) -> i32;
-    fn PostMessageW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> i32;
-    fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
-    fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
-    fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
-    fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> *mut c_void;
+pub(super) use ofd_core::win_api::*;
 
-    pub(super) fn CreateCompatibleDC(hdc: HDC) -> HDC;
-    pub(super) fn DeleteDC(hdc: HDC) -> i32;
-    fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
-    pub(super) fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
-    pub(super) fn DeleteObject(ho: HGDIOBJ) -> i32;
-    fn BitBlt(
-        hdc: HDC,
-        x: i32,
-        y: i32,
-        cx: i32,
-        cy: i32,
-        hdcSrc: HDC,
-        x1: i32,
-        y1: i32,
-        rop: u32,
-    ) -> i32;
-    pub(super) fn SetBkMode(hdc: HDC, mode: i32) -> i32;
-    fn CreateFontW(
-        cHeight: i32,
-        cWidth: i32,
-        cEscapement: i32,
-        cOrientation: i32,
-        cWeight: i32,
-        bItalic: u32,
-        bUnderline: u32,
-        bStrikeOut: u32,
-        iCharSet: u32,
-        iOutPrecision: u32,
-        iClipPrecision: u32,
-        iQuality: u32,
-        iPitchAndFamily: u32,
-        pszFaceName: *const u16,
-    ) -> HFONT;
-    fn DwmSetWindowAttribute(
-        hwnd: HWND,
-        dwAttribute: u32,
-        pvAttribute: *const c_void,
-        cbAttribute: u32,
-    ) -> i32;
+extern "system" {
+    fn AllowSetForegroundWindow(dwProcessId: u32) -> i32;
 }
 
 const WM_CREATE: u32 = 0x0001;
@@ -171,11 +84,9 @@ pub struct AppState {
     pub close_rect: RECT,
     pub started_at: Instant,
     pub shared: Arc<UiShared>,
-    pub backbuf_bmp: HBITMAP,
-    pub backbuf_w: i32,
-    pub backbuf_h: i32,
+    pub backbuf: BackBuffer,
     pub font_dpi: i32,
-    pub cached_fonts: [HFONT; 4],
+    pub cached_fonts: [HFONT; 3],
 }
 
 impl AppState {
@@ -193,14 +104,13 @@ impl AppState {
         self.font_dpi = 0;
     }
 
-    unsafe fn ensure_fonts(&mut self) -> [HFONT; 4] {
+    unsafe fn ensure_fonts(&mut self) -> [HFONT; 3] {
         if self.font_dpi != self.dpi || self.cached_fonts[0].is_null() {
             self.clear_fonts();
             self.cached_fonts = [
-                make_font(self, 10, FW_BOLD, true),
-                make_font(self, 9, FW_NORMAL, true),
-                make_font(self, 9, FW_BOLD, true),
-                make_font(self, 10, FW_BOLD, true),
+                make_font(self, 10, FW_BOLD),
+                make_font(self, 9, FW_NORMAL),
+                make_font(self, 9, FW_BOLD),
             ];
             self.font_dpi = self.dpi;
         }
@@ -208,22 +118,22 @@ impl AppState {
     }
 }
 
+pub(crate) fn is_mutex_present(name: &str) -> bool {
+    ofd_core::logging::is_mutex_present(name)
+}
+
 impl Drop for AppState {
     fn drop(&mut self) {
         unsafe {
             self.clear_fonts();
-            if !self.backbuf_bmp.is_null() {
-                DeleteObject(self.backbuf_bmp as HGDIOBJ);
-                self.backbuf_bmp = std::ptr::null_mut();
-            }
+            self.backbuf.clear();
         }
     }
 }
 
-unsafe fn make_font(st: &AppState, pt: i32, weight: i32, mono: bool) -> HFONT {
+unsafe fn make_font(st: &AppState, pt: i32, weight: i32) -> HFONT {
     let h = -((pt * st.dpi + 36) / 72);
-    let face = if mono { "Consolas" } else { "Segoe UI" };
-    let wide = to_wide(face);
+    let wide = to_wide("Consolas");
     CreateFontW(
         h,
         0,
@@ -310,7 +220,8 @@ pub unsafe fn render_sfx_03e(hdc: HDC, cw: i32, ch: i32, st: &mut AppState) {
     );
     draw_close_x_glyph(hdc, close_rc, st.s(4), st.s(2), COL_WHITE);
 
-    let [f_path, f_log, f_log_cur, f_bar] = st.ensure_fonts();
+    let [f_path, f_log, f_log_cur] = st.ensure_fonts();
+    let f_bar = f_path;
 
     let pad_x = st.s(15);
     let content_r = cw - st.s(15);
@@ -457,34 +368,11 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC, st: &mut AppState) {
     let cw = cr.w().max(1);
     let ch = cr.h().max(1);
 
-    let mem = CreateCompatibleDC(hdc_screen);
-    if mem.is_null() {
-        return;
-    }
-    if st.backbuf_bmp.is_null() || st.backbuf_w != cw || st.backbuf_h != ch {
-        if !st.backbuf_bmp.is_null() {
-            DeleteObject(st.backbuf_bmp as HGDIOBJ);
-            st.backbuf_bmp = std::ptr::null_mut();
-            st.backbuf_w = 0;
-            st.backbuf_h = 0;
-        }
-        let fresh = CreateCompatibleBitmap(hdc_screen, cw, ch);
-        if fresh.is_null() {
-            DeleteDC(mem);
-            return;
-        }
-        st.backbuf_bmp = fresh;
-        st.backbuf_w = cw;
-        st.backbuf_h = ch;
-    }
-    let old_bmp = SelectObject(mem, st.backbuf_bmp as HGDIOBJ);
-    SetBkMode(mem, TRANSPARENT);
-
-    render_sfx_03e(mem, cw, ch, st);
-
-    BitBlt(hdc_screen, 0, 0, cw, ch, mem, 0, 0, 0x00CC_0020);
-    SelectObject(mem, old_bmp);
-    DeleteDC(mem);
+    let mut backbuf = std::mem::take(&mut st.backbuf);
+    backbuf.paint_frame(hdc_screen, cw, ch, |mem| {
+        render_sfx_03e(mem, cw, ch, st);
+    });
+    st.backbuf = backbuf;
 }
 
 unsafe fn get_state<'a>(hwnd: HWND) -> Option<&'a mut AppState> {
@@ -515,8 +403,8 @@ unsafe fn recenter_and_fit_window(hwnd: HWND, state_ptr: *mut AppState, raw_hint
             st.dpi = next_dpi;
             st.last_work_w = work_rc.w();
             st.last_work_h = work_rc.h();
-            let ww = st.s(520);
-            let wh = st.s(156);
+            let ww = st.s(520).min(work_rc.w().max(320));
+            let wh = st.s(156).min(work_rc.h().max(120));
             let wx = work_rc.left + ((work_rc.w() - ww) / 2).max(0);
             let wy = work_rc.top + ((work_rc.h() - wh) / 2).max(0);
             Some((wx, wy, ww, wh))
@@ -572,24 +460,30 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DPICHANGED => {
             let new_dpi = (wparam & 0xFFFF) as i32;
-            let work_rc = get_monitor_work_area(hwnd);
-            if clamp_dpi_to_work(new_dpi, work_rc) != new_dpi {
-                recenter_and_fit_window(hwnd, state_ptr, new_dpi, true);
-            } else if new_dpi > 0 {
+            if new_dpi > 0 {
                 let suggested = &*(lparam as *const RECT);
-                {
+                let work_rc = get_monitor_work_area_for_rect(hwnd, suggested);
+                let eff_dpi = clamp_dpi_to_work(new_dpi, work_rc);
+                let (ww, wh, wx, wy) = {
                     let st = &mut *state_ptr;
-                    st.dpi = new_dpi;
+                    st.dpi = eff_dpi;
                     st.last_work_w = work_rc.w();
                     st.last_work_h = work_rc.h();
-                }
+                    let ww = st.s(520).min(work_rc.w().max(320));
+                    let wh = st.s(156).min(work_rc.h().max(120));
+                    let max_x = (work_rc.right - ww).max(work_rc.left);
+                    let max_y = (work_rc.bottom - wh).max(work_rc.top);
+                    let wx = suggested.left.clamp(work_rc.left, max_x);
+                    let wy = suggested.top.clamp(work_rc.top, max_y);
+                    (ww, wh, wx, wy)
+                };
                 SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
-                    suggested.left,
-                    suggested.top,
-                    suggested.w(),
-                    suggested.h(),
+                    wx,
+                    wy,
+                    ww,
+                    wh,
                     0x0014,
                 );
                 InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -615,13 +509,31 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam as i16) as i32;
             let y = ((lparam >> 16) as i16) as i32;
-            let st = &mut *state_ptr;
-            let hv = st.close_rect.contains(x, y);
-            if hv != st.hover_close {
-                st.hover_close = hv;
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+            let hv = {
+                let st = &mut *state_ptr;
+                let hv = st.close_rect.contains(x, y);
+                if hv != st.hover_close {
+                    st.hover_close = hv;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                hv
+            };
+            if hv {
+                ofd_core::gdi_shared::track_mouse_leave(hwnd);
             }
             0
+        }
+        0x02A3 /* WM_MOUSELEAVE */ | 0x00A0 /* WM_NCMOUSEMOVE */ => {
+            let st = &mut *state_ptr;
+            if st.hover_close {
+                st.hover_close = false;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            if msg == 0x00A0 {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            } else {
+                0
+            }
         }
         WM_LBUTTONDOWN => {
             let x = (lparam as i16) as i32;
@@ -630,10 +542,10 @@ unsafe extern "system" fn wnd_proc(
             {
                 let st = &*state_ptr;
                 if st.close_rect.contains(x, y) {
-                    st.shared.cancel.store(true, Ordering::Release);
                     if st.shared.done.load(Ordering::Acquire) {
                         destroy_now = true;
                     } else {
+                        st.shared.cancel.store(true, Ordering::Release);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 }
@@ -671,10 +583,10 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             let destroy_now = {
                 let st = &*state_ptr;
-                st.shared.cancel.store(true, Ordering::Release);
                 if st.shared.done.load(Ordering::Acquire) {
                     true
                 } else {
+                    st.shared.cancel.store(true, Ordering::Release);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     false
                 }
@@ -684,15 +596,18 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        0x0011 /* WM_QUERYENDSESSION */ => {
+            let st = &*state_ptr;
+            if !st.shared.done.load(Ordering::Acquire) {
+                st.shared.cancel.store(true, Ordering::Release);
+                return 0; // Defer OS shutdown briefly so extraction worker stops & unpack cleanup runs cleanly
+            }
+            1
+        }
         WM_DESTROY => {
             let st = &mut *state_ptr;
             st.shared.window_alive.store(false, Ordering::Release);
-            if !st.backbuf_bmp.is_null() {
-                DeleteObject(st.backbuf_bmp as HGDIOBJ);
-                st.backbuf_bmp = std::ptr::null_mut();
-                st.backbuf_w = 0;
-                st.backbuf_h = 0;
-            }
+            st.backbuf.clear();
             KillTimer(hwnd, TIMER_UI);
             PostQuitMessage(0);
             0
@@ -701,7 +616,7 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>) -> i32 {
+pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<String>, report_path: Option<&std::path::Path>) -> i32 {
     let shared = UiShared::new();
 
     let state = Box::new(AppState {
@@ -713,11 +628,9 @@ pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<Stri
         close_rect: RECT::default(),
         started_at: Instant::now(),
         shared: Arc::clone(&shared),
-        backbuf_bmp: std::ptr::null_mut(),
-        backbuf_w: 0,
-        backbuf_h: 0,
+        backbuf: BackBuffer::default(),
         font_dpi: 0,
-        cached_fonts: [std::ptr::null_mut(); 4],
+        cached_fonts: [std::ptr::null_mut(); 3],
     });
 
     let bg_handle = unsafe {
@@ -783,9 +696,7 @@ pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<Stri
         let meta_bg = meta.clone();
         let handle = std::thread::spawn(move || {
             match extract_archive(&exe_path, &meta_bg, &shared_bg) {
-                Ok(()) => {
-                    shared_bg.succeeded.store(true, Ordering::Release);
-                }
+                Ok(()) => {}
                 Err(e) => {
                     log_sfx_line(&format!("Extract failed: {e}"));
                     if let Ok(mut err_g) = shared_bg.error.lock() {
@@ -813,6 +724,15 @@ pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<Stri
 
     if shared.cancel.load(Ordering::Acquire) {
         cleanup_partial_unpack_dir(&meta.install_dir);
+        ofd_core::cli::write_json_report(
+            report_path,
+            "sfx-extract-cancelled",
+            false,
+            1,
+            &meta.version,
+            &[],
+            &[tr("Распаковка отменена пользователем.", "Extraction cancelled by user.").to_string()],
+        );
         return 1;
     }
     if let Ok(guard) = shared.error.lock() {
@@ -820,6 +740,15 @@ pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<Stri
             let err_msg = err.clone();
             drop(guard);
             cleanup_partial_unpack_dir(&meta.install_dir);
+            ofd_core::cli::write_json_report(
+                report_path,
+                "sfx-extract-error",
+                false,
+                1,
+                &meta.version,
+                &[],
+                &[err_msg.clone()],
+            );
             show_error_msg(
                 &err_msg,
                 tr("openfrankendriver — Ошибка распаковки", "openfrankendriver — Extraction Error"),
@@ -829,13 +758,18 @@ pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<Stri
     }
 
     let setup_exe = meta.install_dir.join("setup.exe");
+    let wait_for_report = report_path.is_some();
     unsafe {
         AllowSetForegroundWindow(0xFFFF_FFFF);
     }
-    match Command::new(&setup_exe)
-        .current_dir(&meta.install_dir)
-        .args(&forwarded_args)
-        .spawn()
+    let mut cmd = Command::new(&setup_exe);
+    cmd.current_dir(&meta.install_dir)
+        .env("OFD_SFX_PARENT", "1")
+        .args(&forwarded_args);
+    if wait_for_report {
+        cmd.env("OFD_SFX_OWNS_CLEANUP", "1");
+    }
+    match cmd.spawn()
     {
         Ok(mut child) => {
             unsafe {
@@ -844,11 +778,13 @@ pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<Stri
             // Hold _sfx_mutex alive up to 120s until setup.exe acquires OpenFrankenDriver_SetupMutex (or exits),
             // eliminating the single-instance race window between SFX exit and setup startup.
             let setup_mutex_w = to_wide(SETUP_MUTEX);
+            let mut acquired = false;
             for _ in 0..4800 {
                 let mutex_handle = unsafe {
                     OwnedHandle::new(OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, setup_mutex_w.as_ptr()))
                 };
                 if mutex_handle.is_some() {
+                    acquired = true;
                     break;
                 }
                 if let Ok(Some(st)) = child.try_wait() {
@@ -863,10 +799,51 @@ pub fn run_gui_unpack(exe_path: PathBuf, meta: SfxMeta, forwarded_args: Vec<Stri
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
+            if !acquired {
+                if let Ok(Some(st)) = child.try_wait() {
+                    let code = st.code().unwrap_or(1);
+                    cleanup_partial_unpack_dir(&meta.install_dir);
+                    return code;
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                cleanup_partial_unpack_dir(&meta.install_dir);
+                let msg = tr(
+                    "setup.exe не ответил в течение 120 секунд (возможна блокировка антивирусом).",
+                    "setup.exe did not initialize within 120 seconds (possible antivirus block).",
+                );
+                log_sfx_line(&format!("TIMEOUT: {msg}"));
+                ofd_core::cli::write_json_report(
+                    report_path,
+                    "sfx-launch-error",
+                    false,
+                    1,
+                    &meta.version,
+                    &[],
+                    &[msg.to_string()],
+                );
+                show_error_msg(msg, "openfrankendriver");
+                return 1;
+            }
+            if wait_for_report {
+                let code = child.wait().map(|st| st.code().unwrap_or(1)).unwrap_or(1);
+                cleanup_partial_unpack_dir(&meta.install_dir);
+                return code;
+            }
             0
         }
         Err(e) => {
             cleanup_partial_unpack_dir(&meta.install_dir);
+            let msg = format!("{}: {e}", tr("Ошибка запуска setup.exe", "Failed to launch setup.exe"));
+            ofd_core::cli::write_json_report(
+                report_path,
+                "sfx-launch-error",
+                false,
+                1,
+                &meta.version,
+                &[],
+                &[msg],
+            );
             show_error_msg(
                 &format!(
                     "{} {}:\n{e}",

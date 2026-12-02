@@ -9,6 +9,7 @@ import inf_utils
 
 
 compressed_variants = inf_utils.compressed_variants
+_WSL_ADDREG_RE = re.compile(r'^hk(?:r|l|lm|cu|u|cr)\s*,[^,]*,\s*"?usermodedrivernamewsl"?\s*,', re.IGNORECASE)
 
 
 def _discover_dangling_copy_infs(driver_dir, parsed_sections_by_inf, explicit_dangling):
@@ -56,12 +57,12 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
 
     removed_oems = 0
     keep_inf_low = (display_inf or "nv_dispi.inf").lower()
+    explicit_dangling = {x.lower() for x in prune_cfg.get("dangling_copy_infs", ["nvpcf.inf", "nvppc.inf"])}
     protected_copy_infs = set()
     if strip_oem_infs:
         primary_inf_path = os.path.join(driver_dir, display_inf or "nv_dispi.inf")
         if os.path.isfile(primary_inf_path):
             p_lines, _ = inf_utils.read_inf_lines_auto(primary_inf_path)
-            explicit_dangling = {x.lower() for x in prune_cfg.get("dangling_copy_infs", ["nvpcf.inf", "nvppc.inf"])}
             for row in inf_utils.collapse_inf_continuations(p_lines):
                 if "=" not in row:
                     continue
@@ -86,11 +87,7 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
             inf_cache[fn] = (p, lines, inf_enc)
             parsed_map[fn] = inf_utils.parse_inf_sections(lines)
 
-    dangling_copy_infs = _discover_dangling_copy_infs(
-        driver_dir,
-        parsed_map,
-        {x.lower() for x in prune_cfg.get("dangling_copy_infs", ["nvpcf.inf", "nvppc.inf"])},
-    )
+    dangling_copy_infs = _discover_dangling_copy_infs(driver_dir, parsed_map, explicit_dangling)
 
     remove_compressed = set()
     for r in remove_basenames:
@@ -100,9 +97,28 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
         inf_utils.extract_inf_catalog_file(parsed_map.get(display_inf or "nv_dispi.inf", {}))
         or next((inf_utils.extract_inf_catalog_file(secs) for fn_k, secs in parsed_map.items() if fn_k.lower() == keep_inf_low), None)
     )
+    protected_sec_inf_files = set()
     for fn, (inf_path, lines, inf_enc) in inf_cache.items():
         eol = inf_utils.detect_eol(lines)
         all_secs = parsed_map[fn]
+        if fn.lower() != keep_inf_low:
+            sec_cat = inf_utils.extract_inf_catalog_file(all_secs)
+            if sec_cat and primary_cat and sec_cat.lower() != primary_cat.lower():
+                for sec_name, rows in all_secs.items():
+                    if not sec_name.startswith("sourcedisksfiles"):
+                        continue
+                    for row in rows:
+                        if "=" not in row:
+                            continue
+                        sdf_fn = row.split("=", 1)[0].strip().strip('"').lower()
+                        if sdf_fn:
+                            protected_sec_inf_files.add(sdf_fn)
+                            protected_sec_inf_files.update(compressed_variants(sdf_fn))
+                print(
+                    f"[i] Skipped scrubbing secondary INF {fn}: declares separate catalog '{sec_cat}' "
+                    f"(keeping stock .cat signature intact)."
+                )
+                continue
         copy_sections = inf_utils.collect_copyfiles_sections(all_secs)
 
         new_lines = []
@@ -118,7 +134,8 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
             s = inf_utils.strip_inf_comment(line)
             if skip_continuation:
                 scrubbed_lines += 1
-                skip_continuation = s.endswith("\\")
+                if s:
+                    skip_continuation = s.endswith("\\")
                 idx += 1
                 continue
 
@@ -139,7 +156,7 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
             replaced_line = None
             next_idx = idx + 1
             lhs_pre = s.split("=", 1)[0].strip().strip('"').lower() if "=" in s else ""
-            if strip_wsl and lhs_pre == "usermodedrivernamewsl":
+            if strip_wsl and (lhs_pre == "usermodedrivernamewsl" or _WSL_ADDREG_RE.match(s)):
                 drop = True
             elif "=" in s:
                 lhs, rhs = s.split("=", 1)
@@ -161,7 +178,7 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
                         t_unq = t.strip().strip('"')
                         if t_unq.startswith("@"):
                             fn_tok = t_unq[1:].strip().strip('"').lower()
-                            if fn_tok in remove_basenames or (strip_wsl and _is_wsl_so_token(fn_tok)):
+                            if fn_tok in remove_basenames or fn_tok in remove_compressed or (strip_wsl and _is_wsl_so_token(fn_tok)):
                                 changed = True
                                 continue
                         kept.append(t)
@@ -198,13 +215,6 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
 
         if scrubbed_lines > 0:
             inf_utils.write_inf_lines_auto(inf_path, new_lines, inf_enc)
-            if fn.lower() != keep_inf_low:
-                sec_cat = inf_utils.extract_inf_catalog_file(all_secs)
-                if sec_cat and (not primary_cat or sec_cat.lower() != primary_cat.lower()):
-                    print(
-                        f"[!] WARNING: Scrubbed secondary INF {fn} declares separate catalog '{sec_cat}' "
-                        "(its stock .cat hash may no longer match unless stripped or re-signed)."
-                    )
 
     reclaimed = 0
     removed_files = 0
@@ -216,6 +226,9 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
                 or low in remove_compressed
                 or (strip_wsl and _is_wsl_so_token(low))
             ):
+                if low in protected_sec_inf_files:
+                    print(f"[i] Preserved {fn}: referenced by un-scrubbed secondary INF with separate catalog.")
+                    continue
                 p = os.path.join(root, fn)
                 try:
                     reclaimed += os.path.getsize(p)
@@ -235,26 +248,19 @@ def apply_beta_trim(unpack_dir, profile):
     """Remove NVI2, NVIDIA App, Telemetry, and all NVI/Ext installer remnants per build profile."""
     prune_cfg = profile.get("prune", {})
     keep_top_dirs = {x.lower() for x in prune_cfg.get("keep_top_dirs", [])}
-    known_stripped = {x.lower() for x in prune_cfg.get("known_stripped_top_dirs", [])}
     keep_top_files = {"setup.exe"}
 
     removed = 0
-    unknown_stripped_dirs = []
     for entry in sorted(os.listdir(unpack_dir)):
         full = os.path.join(unpack_dir, entry)
         if os.path.isdir(full):
             if entry.lower() not in keep_top_dirs:
-                if known_stripped and entry.lower() not in known_stripped:
-                    unknown_stripped_dirs.append(entry)
                 shutil.rmtree(full)
                 removed += 1
         else:
             if entry.lower() not in keep_top_files:
                 os.remove(full)
                 removed += 1
-
-    if unknown_stripped_dirs:
-        print(f"[!] TOP-DIR GUARD WARNING: stripped new unknown root folder(s): {unknown_stripped_dirs}")
 
     for sub in ("PhysX", "HDAudio", "MSVCRT", "PPC"):
         sub_dir = os.path.join(unpack_dir, sub)

@@ -130,8 +130,21 @@ def _pe_machine(raw):
 
 
 def _is_host_system32_dll(dll_name):
+    low = dll_name.lower()
+    if low.startswith(("nv", "cuda")):
+        return False
     sys_root = os.environ.get("SystemRoot", r"C:\Windows")
     return os.path.isfile(os.path.join(sys_root, "System32", dll_name))
+
+
+def _is_x64_core_map(files_map, req_core):
+    for req_name in req_core:
+        raw = files_map.get(req_name)
+        if raw is not None:
+            mach = _pe_machine(raw)
+            if mach is not None and mach != 0x8664:
+                return False
+    return True
 
 
 def verify_nvcpl_pe_imports(file_bytes_by_name):
@@ -243,20 +256,23 @@ def _resolve_transitive_pe_members(izf, seed_map):
     scanned = set()
     while True:
         needed = set()
+        needed_optional = set()
         for key, raw in list(resolved.items()):
             if key in scanned or not key.endswith((".exe", ".dll")):
                 continue
             scanned.add(key)
             for dll in read_pe_imports(raw):
-                if (
-                    dll not in resolved
-                    and dll not in _KNOWN_WIN_SYSTEM_DLLS
-                    and not dll.startswith(("api-ms-win-", "ext-ms-win-"))
-                ):
+                if dll in resolved or dll.startswith(("api-ms-win-", "ext-ms-win-")):
+                    continue
+                if dll in _KNOWN_WIN_SYSTEM_DLLS:
+                    if dll.startswith(("vcruntime", "msvcp", "concrt", "vcomp")):
+                        needed_optional.add(dll)
+                else:
                     needed.add(dll)
-        if not needed:
+        query = needed | needed_optional
+        if not query:
             break
-        extra = _collect_zip_members(izf, wanted_basenames=needed)
+        extra = _collect_zip_members(izf, wanted_basenames=query)
         if not extra:
             break
         resolved.update(extra)
@@ -269,24 +285,28 @@ def iter_inner_nvcpl_archives(pkg_path, wanted_basenames=None):
         yield label, _collect_zip_members(izf, wanted_basenames=wanted_basenames)
 
 
-def select_nvcpl_appx(unpack_dir, profile):
-    """Find best NVCPL .appx/.msix/.appxbundle/.msixbundle containing required Win32 NVCPL files (preferring x64)."""
+_DEFAULT_APPX_GLOBS = [
+    "Display.Driver/NVCPL/*.appx",
+    "Display.Driver/NVCPL/*.msix",
+    "Display.Driver/NVCPL/*.msixbundle",
+    "Display.Driver/NVCPL/*.appxbundle",
+]
+_DEFAULT_NVCPL_FILES = ["nvcplui.exe", "nvcpluir.dll", "nvImage.dll", "NvGpuUtilization.exe", "EULA.txt"]
+_DEFAULT_NVCPL_REQUIRED = ["nvcplui.exe", "nvcpluir.dll"]
+
+
+def _inspect_best_nvcpl_candidate(unpack_dir, profile, resolve_imports=True):
+    """Find best x64 NVCPL archive and optionally resolve transitive PE imports in a single pass."""
     nvcpl_cfg = profile.get("nvcpl", {})
+    cpl_files = list(nvcpl_cfg.get("files", _DEFAULT_NVCPL_FILES))
+    req_core = [f.lower() for f in nvcpl_cfg.get("required_files", _DEFAULT_NVCPL_REQUIRED)]
     appx_list = []
-    for g in nvcpl_cfg.get(
-        "appx_globs",
-        [
-            "Display.Driver/NVCPL/*.appx",
-            "Display.Driver/NVCPL/*.msix",
-            "Display.Driver/NVCPL/*.msixbundle",
-            "Display.Driver/NVCPL/*.appxbundle",
-        ],
-    ):
+    for g in nvcpl_cfg.get("appx_globs", _DEFAULT_APPX_GLOBS):
         appx_list.extend(sorted(glob.glob(os.path.join(unpack_dir, g.replace("/", os.sep)))))
     if not appx_list:
-        return None, set()
-    req_core = [f.lower() for f in nvcpl_cfg.get("required_files", ["nvcplui.exe", "nvcpluir.dll"])]
-    wanted = [f.lower() for f in nvcpl_cfg.get("files", req_core)]
+        return None
+
+    wanted_low = [f.lower() for f in dict.fromkeys([*cpl_files, *req_core])]
     appx_sorted = sorted(
         appx_list,
         key=lambda p: (
@@ -295,55 +315,69 @@ def select_nvcpl_appx(unpack_dir, profile):
             os.path.basename(p).lower(),
         ),
     )
-    best = appx_sorted[0]
+    best_path = appx_sorted[0]
     best_names = set()
+    best_map = {}
+    best_score = (0, -1, -1)
     for cand in appx_sorted:
         try:
-            for _label, files_map in iter_inner_nvcpl_archives(cand, wanted_basenames=wanted):
+            for _label, izf in _iter_inner_zip_files(cand):
+                files_map = _collect_zip_members(izf, wanted_basenames=wanted_low)
+                if not _is_x64_core_map(files_map, req_core):
+                    continue
                 names = set(files_map.keys())
-                if all(r in names for r in req_core):
-                    return cand, names
-                if len(names) > len(best_names):
-                    best = cand
+                has_req = 1 if all(r in names for r in req_core) else 0
+                has_all = 1 if all(w in names for w in wanted_low) else 0
+                score = (has_req, has_all, len(names))
+                if score > best_score:
+                    best_path = cand
                     best_names = names
-        except Exception:
+                    best_score = score
+                    best_map = _resolve_transitive_pe_members(izf, files_map) if resolve_imports else files_map
+                    if has_req and has_all:
+                        break
+            else:
+                continue
+            break
+        except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+            print(f"[!] Warning: skipping NVCPL candidate {cand}: {exc}")
             continue
-    return best, best_names
+
+    missing_imports = verify_nvcpl_pe_imports(best_map) if (resolve_imports and best_map) else []
+    return {
+        "appx_path": best_path,
+        "names": best_names,
+        "files_map": best_map,
+        "missing_imports": missing_imports,
+        "cpl_files": cpl_files,
+        "req_core": req_core,
+    }
+
+
+def select_nvcpl_appx(unpack_dir, profile):
+    """Find best NVCPL .appx/.msix/.appxbundle/.msixbundle containing required Win32 NVCPL files (preferring x64)."""
+    info = _inspect_best_nvcpl_candidate(unpack_dir, profile, resolve_imports=False)
+    if not info:
+        return None, set()
+    return info["appx_path"], info["names"]
+
+
+def inspect_nvcpl_package(unpack_dir, profile, resolve_imports=True):
+    """Select best x64 NVCPL archive and optionally resolve transitive PE imports once."""
+    return _inspect_best_nvcpl_candidate(unpack_dir, profile, resolve_imports=resolve_imports)
 
 
 def extract_nvcpl_files(unpack_dir, dst_dir, profile):
     """Extract Win32 Display.NVCPL binaries from .appx/.msix or bundle and verify PE imports."""
-    nvcpl_cfg = profile.get("nvcpl", {})
-    cpl_files = list(nvcpl_cfg.get("files", ["nvcplui.exe", "nvcpluir.dll", "nvImage.dll", "NvGpuUtilization.exe", "EULA.txt"]))
-    req_core = [f.lower() for f in nvcpl_cfg.get("required_files", ["nvcplui.exe", "nvcpluir.dll"])]
-    appx_path, _ = select_nvcpl_appx(unpack_dir, profile)
-    if not appx_path:
+    info = inspect_nvcpl_package(unpack_dir, profile, resolve_imports=True)
+    if not info:
         raise RuntimeError("No Control Panel .appx/.msix/.bundle found under Display.Driver/NVCPL/!")
 
-    def _is_x64_core(fmap):
-        for req_name in req_core:
-            raw = fmap.get(req_name)
-            if raw is not None:
-                mach = _pe_machine(raw)
-                if mach is not None and mach != 0x8664:
-                    return False
-        return True
-
+    appx_path = info["appx_path"]
+    files_map = info["files_map"]
+    cpl_files = info["cpl_files"]
+    req_core = info["req_core"]
     wanted_low = [f.lower() for f in cpl_files]
-    chosen_map = None
-    fallback_map = {}
-    for _, izf in _iter_inner_zip_files(appx_path):
-        files_map = _collect_zip_members(izf, wanted_basenames=wanted_low)
-        if not _is_x64_core(files_map):
-            continue
-        if all(r in files_map for r in wanted_low):
-            chosen_map = _resolve_transitive_pe_members(izf, files_map)
-            break
-        if chosen_map is None and all(r in files_map for r in req_core):
-            chosen_map = _resolve_transitive_pe_members(izf, files_map)
-        elif len(files_map) > len(fallback_map):
-            fallback_map = _resolve_transitive_pe_members(izf, files_map)
-    files_map = chosen_map if chosen_map is not None else fallback_map
 
     if os.path.isdir(dst_dir):
         shutil.rmtree(dst_dir)

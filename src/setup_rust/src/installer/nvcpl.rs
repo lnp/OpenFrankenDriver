@@ -130,6 +130,9 @@ fn deploy_nvcpl_files(
         let src = src_dir.join(f);
         let dst = dst_dir.join(f);
         if ops.path_is_file(&src) {
+            if let Some(parent) = dst.parent() {
+                let _ = ops.create_dir_all(parent);
+            }
             let bytes = ops
                 .copy_file(&src, &dst)
                 .map_err(|e| format!("{} {f}: {e}", tr("Не удалось скопировать", "Failed to copy")))?;
@@ -147,6 +150,37 @@ fn deploy_nvcpl_files(
     Ok(())
 }
 
+pub(super) fn ensure_nvdisplay_container_started<G: FnMut(&str)>(
+    ops: &dyn SystemOps,
+    has_active_gpu_driver: bool,
+    on_crt: &mut G,
+) -> bool {
+    let container_svc_key = r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem";
+    if ops.reg_read_dword(container_svc_key, "Start", RegView::Native64) == Some(4) {
+        if let Err(e) = ops.reg_set_dword(container_svc_key, "Start", 2, RegView::Native64) {
+            ops.log_line(&format!("WARNING: could not reset NVDisplay.ContainerLocalSystem Start=2: {e}"));
+        } else {
+            ops.log_line("Re-enabled NVDisplay.ContainerLocalSystem (Start=2 / Auto) before start.");
+        }
+    }
+
+    let svc_ok = if has_active_gpu_driver {
+        let mut ok = ops.start_service("NVDisplay.ContainerLocalSystem", 25_000);
+        if !ok {
+            ops.log_line("NVDisplay.ContainerLocalSystem not yet running; retrying...");
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            ok = ops.start_service("NVDisplay.ContainerLocalSystem", 15_000);
+        }
+        ok
+    } else {
+        ops.log_line("No active NVIDIA display driver (reboot pending or headless); attempting short container start.");
+        ops.start_service("NVDisplay.ContainerLocalSystem", 3_000)
+    };
+    ops.log_line(&format!("SVC.START NVDisplay.ContainerLocalSystem running={svc_ok}"));
+    on_crt(if svc_ok { "SVC.START:NVDisplayContainer[OK]" } else { "SVC.START:NVDisplayContainer[WARN]" });
+    svc_ok
+}
+
 pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
     ops: &dyn SystemOps,
     pkg_root: &Path,
@@ -160,10 +194,7 @@ pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
         .join("Control Panel Client");
     ops.log_line(&format!("Installing Win32 NVCPL: {} -> {}", src_dir.display(), dst_dir.display()));
 
-    ops.terminate_processes_by_name("nvcplui.exe");
-    ops.terminate_processes_by_name("NvGpuUtilization.exe");
-    ops.stop_service("NVDisplay.ContainerLocalSystem", 18_000);
-    ops.terminate_processes_by_name("nvcontainer.exe");
+    super::cleanup::stop_nv_cpl_and_container_services(ops);
 
     ops.create_dir_all(&dst_dir)
         .map_err(|e| format!("{} {}: {e}", tr("Не удалось создать", "Failed to create"), dst_dir.display()))?;
@@ -189,29 +220,7 @@ pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
     let appx_msg = remove_store_nvcpl_if_present(ops, &ops.system_directory(), &meta.nvcpl_store_pfn);
     on_crt(appx_msg);
 
-    let container_svc_key = r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem";
-    if ops.reg_read_dword(container_svc_key, "Start", RegView::Native64) == Some(4) {
-        if let Err(e) = ops.reg_set_dword(container_svc_key, "Start", 2, RegView::Native64) {
-            ops.log_line(&format!("WARNING: could not reset NVDisplay.ContainerLocalSystem Start=2: {e}"));
-        } else {
-            ops.log_line("Re-enabled NVDisplay.ContainerLocalSystem (Start=2 / Auto) before start.");
-        }
-    }
-
-    let svc_ok = if ops.has_active_nvidia_display_driver() {
-        let mut ok = ops.start_service("NVDisplay.ContainerLocalSystem", 25_000);
-        if !ok {
-            ops.log_line("NVDisplay.ContainerLocalSystem not yet running; retrying...");
-            std::thread::sleep(std::time::Duration::from_millis(1_500));
-            ok = ops.start_service("NVDisplay.ContainerLocalSystem", 15_000);
-        }
-        ok
-    } else {
-        ops.log_line("No active NVIDIA display driver (reboot pending or headless); attempting short container start.");
-        ops.start_service("NVDisplay.ContainerLocalSystem", 3_000)
-    };
-    ops.log_line(&format!("SVC.START NVDisplay.ContainerLocalSystem running={svc_ok}"));
-    on_crt(if svc_ok { "SVC.START:NVDisplayContainer[OK]" } else { "SVC.START:NVDisplayContainer[WARN]" });
+    let _ = ensure_nvdisplay_container_started(ops, ops.active_nvidia_display_state().0, on_crt);
 
     if ops.path_is_file(&exe_path) {
         if let Some(desktop) = ops.sh_folder_path(win32::CSIDL_COMMON_DESKTOPDIRECTORY) {
@@ -232,7 +241,6 @@ pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
                 Err(e) => ops.log_line(&format!("StartMenu shortcut failed: {e}")),
             }
         }
-        ops.sh_notify_assoc_changed();
         on_crt("NVCPL.LNK:Desktop+StartMenu");
     }
 

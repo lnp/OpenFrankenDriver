@@ -45,6 +45,23 @@ pub mod text {
         }
         line.trim()
     }
+
+    /// Extract an executable path from a Windows Uninstall/Command string (quoted or unquoted `.exe ...`).
+    pub fn parse_exe_path_from_cmd(raw: &str) -> Option<std::path::PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+            &trimmed[..idx + 4]
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        };
+        let clean = exe_part.trim();
+        (!clean.is_empty()).then(|| std::path::PathBuf::from(clean))
+    }
 }
 
 pub mod constants {
@@ -56,10 +73,6 @@ pub mod constants {
     pub const UNINSTALLER_EXE: &str = "uninstaller.exe";
     pub const OFD_MAGIC_START: &[u8] = b";!@OFD@!1";
     pub const OFD_MAGIC_END: &[u8] = b";!@OFD_END@!";
-
-    pub fn has_silent_flag(args: &[String]) -> bool {
-        crate::cli::parse_cli_args(args, false).silent
-    }
 }
 
 pub mod cli {
@@ -242,7 +255,8 @@ pub mod cli {
 
     /// Returns true if parsed CLI flags contain mutually exclusive modes or options.
     pub fn cli_has_conflict(cli: &CliArgs) -> bool {
-        (cli.validate_package && (cli.verify_installed || cli.uninstall || cli.dry_run))
+        (cli.verify && (cli.validate_package || cli.verify_installed || cli.uninstall || cli.dry_run))
+            || (cli.validate_package && (cli.verify_installed || cli.uninstall || cli.dry_run))
             || (cli.verify_installed && (cli.uninstall || cli.dry_run))
             || (cli.nvpi && cli.no_nvpi)
             || (cli.clean && cli.uninstall)
@@ -624,7 +638,7 @@ pub mod win_types {
 pub mod gdi_shared {
     use std::ffi::c_void;
 
-    use crate::win_types::{to_wide, HDC, HFONT, HGDIOBJ, HPEN, HWND, MONITORINFO, POINT, RECT};
+    use crate::win_types::{to_wide, HBITMAP, HDC, HFONT, HGDIOBJ, HPEN, HWND, MONITORINFO, POINT, RECT};
 
     pub const KATA_5X7_16: [[u8; 7]; 16] = [
         [0b11111, 0b10000, 0b10010, 0b00010, 0b00010, 0b00100, 0b01000],
@@ -647,6 +661,7 @@ pub mod gdi_shared {
 
     extern "system" {
         fn MonitorFromWindow(hwnd: HWND, dwFlags: u32) -> *mut c_void;
+        fn MonitorFromRect(lprc: *const RECT, dwFlags: u32) -> *mut c_void;
         fn GetMonitorInfoW(hMonitor: *mut c_void, lpmi: *mut MONITORINFO) -> i32;
         fn SystemParametersInfoW(uiAction: u32, uiParam: u32, pvParam: *mut c_void, fWinIni: u32) -> i32;
         fn GetSystemMetrics(nIndex: i32) -> i32;
@@ -664,6 +679,110 @@ pub mod gdi_shared {
         fn DrawTextW(hdc: HDC, lpchText: *const u16, cchText: i32, lprc: *mut RECT, format: u32) -> i32;
         fn GetTextExtentPoint32W(hdc: HDC, lpString: *const u16, c: i32, psizl: *mut POINT) -> i32;
         fn GetDpiForWindow(hwnd: HWND) -> u32;
+        fn TrackMouseEvent(lpEventTrack: *mut TrackMouseEvent) -> i32;
+        fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
+        fn CreateCompatibleDC(hdc: HDC) -> HDC;
+        fn DeleteDC(hdc: HDC) -> i32;
+        fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+        fn BitBlt(
+            hdc: HDC, x: i32, y: i32, cx: i32, cy: i32,
+            hdcSrc: HDC, x1: i32, y1: i32, rop: u32,
+        ) -> i32;
+        fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+    }
+
+    pub fn show_error_box(title: &str, msg: &str) {
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                to_wide(msg).as_ptr(),
+                to_wide(title).as_ptr(),
+                0x0000_0010, /* MB_OK | MB_ICONERROR */
+            );
+        }
+    }
+
+    /// Reusable offscreen GDI bitmap backbuffer shared by setup and SFX windows.
+    pub struct BackBuffer {
+        bmp: HBITMAP,
+        w: i32,
+        h: i32,
+    }
+
+    impl Default for BackBuffer {
+        fn default() -> Self {
+            Self {
+                bmp: std::ptr::null_mut(),
+                w: 0,
+                h: 0,
+            }
+        }
+    }
+
+    impl BackBuffer {
+        pub unsafe fn clear(&mut self) {
+            if !self.bmp.is_null() {
+                DeleteObject(self.bmp as HGDIOBJ);
+                self.bmp = std::ptr::null_mut();
+            }
+            self.w = 0;
+            self.h = 0;
+        }
+
+        pub unsafe fn paint_frame<F>(&mut self, hdc_screen: HDC, cw: i32, ch: i32, draw: F) -> bool
+        where
+            F: FnOnce(HDC),
+        {
+            let mem = CreateCompatibleDC(hdc_screen);
+            if mem.is_null() {
+                return false;
+            }
+            if self.bmp.is_null() || self.w != cw || self.h != ch {
+                self.clear();
+                let fresh = CreateCompatibleBitmap(hdc_screen, cw, ch);
+                if fresh.is_null() {
+                    DeleteDC(mem);
+                    return false;
+                }
+                self.bmp = fresh;
+                self.w = cw;
+                self.h = ch;
+            }
+            let old_bmp = SelectObject(mem, self.bmp as HGDIOBJ);
+            SetBkMode(mem, 1 /* TRANSPARENT */);
+            draw(mem);
+            BitBlt(hdc_screen, 0, 0, cw, ch, mem, 0, 0, 0x00CC_0020 /* SRCCOPY */);
+            SelectObject(mem, old_bmp);
+            DeleteDC(mem);
+            true
+        }
+    }
+
+    impl Drop for BackBuffer {
+        fn drop(&mut self) {
+            unsafe {
+                self.clear();
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct TrackMouseEvent {
+        cb_size: u32,
+        dw_flags: u32,
+        hwnd_track: HWND,
+        dw_hover_time: u32,
+    }
+
+    /// Arm `WM_MOUSELEAVE` tracking on `hwnd` so hover highlights clear when moving to caption or outside the window.
+    pub unsafe fn track_mouse_leave(hwnd: HWND) {
+        let mut tme = TrackMouseEvent {
+            cb_size: std::mem::size_of::<TrackMouseEvent>() as u32,
+            dw_flags: 0x0000_0002, // TME_LEAVE
+            hwnd_track: hwnd,
+            dw_hover_time: 0xFFFF_FFFF, // HOVER_DEFAULT
+        };
+        TrackMouseEvent(&mut tme);
     }
 
     pub unsafe fn fill_rect_opaque(hdc: HDC, rc: RECT, color: u32) {
@@ -741,6 +860,20 @@ pub mod gdi_shared {
         }
     }
 
+    pub unsafe fn get_monitor_work_area_for_rect(hwnd: HWND, rc: *const RECT) -> RECT {
+        if !rc.is_null() {
+            let hmon = MonitorFromRect(rc, 2 /* MONITOR_DEFAULTTONEAREST */);
+            if !hmon.is_null() {
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(hmon, &mut mi) != 0 && mi.rcWork.w() > 0 && mi.rcWork.h() > 0 {
+                    return mi.rcWork;
+                }
+            }
+        }
+        get_monitor_work_area(hwnd)
+    }
+
     pub fn clamp_dpi_for_canvas(raw_dpi: i32, work_rc: RECT, base_w: i32, base_h: i32, min_dpi: i32) -> i32 {
         let raw = if raw_dpi > 0 { raw_dpi } else { 96 };
         let max_w = (work_rc.w().max(320) * 94 * 96) / (100 * base_w);
@@ -763,6 +896,7 @@ pub mod logging {
     use crate::retry::retry_io;
     use crate::win_types::{from_wide, to_wide, HANDLE, HWND};
 
+    const MAX_LIVE_LOG_BYTES: usize = 512 * 1024;
     const CSIDL_COMMON_APPDATA: i32 = 0x0023;
     const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
     static LOG_LOCK: Mutex<()> = Mutex::new(());
@@ -772,6 +906,7 @@ pub mod logging {
     extern "system" {
         fn SHGetFolderPathW(hwnd: HWND, csidl: i32, hToken: HANDLE, dwFlags: u32, pszPath: *mut u16) -> i32;
         fn CreateMutexW(lpMutexAttributes: *const std::ffi::c_void, bInitialOwner: i32, lpName: *const u16) -> HANDLE;
+        fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> HANDLE;
         fn GetLastError() -> u32;
     }
 
@@ -830,6 +965,17 @@ pub mod logging {
             let mut live = LIVE_LOG.lock().unwrap_or_else(|e| e.into_inner());
             live.push_str(&formatted);
             live.push_str("\r\n");
+            if live.len() > MAX_LIVE_LOG_BYTES {
+                let mut cut = live.len() / 2;
+                while cut < live.len() && !live.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                if let Some(rel) = live[cut..].find('\n') {
+                    live.drain(..cut + rel + 1);
+                } else {
+                    live.drain(..cut);
+                }
+            }
         }
         let path = log_file_path();
         if let Ok(meta) = fs::metadata(&path) {
@@ -875,6 +1021,13 @@ pub mod logging {
                 return Err(());
             }
             Ok(owned)
+        }
+    }
+
+    pub fn is_mutex_present(name: &str) -> bool {
+        let w = to_wide(name);
+        unsafe {
+            crate::win_types::OwnedHandle::new(OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, w.as_ptr())).is_some()
         }
     }
 
@@ -930,31 +1083,48 @@ pub mod fs_win {
 
     extern "system" {
         fn SetFileAttributesW(lpFileName: *const u16, dwFileAttributes: u32) -> i32;
+        fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> i32;
+    }
+
+    pub fn is_reparse_point(path: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn is_real_dir(path: &Path) -> bool {
+        fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_dir() && !is_reparse_point(path))
+            .unwrap_or(false)
     }
 
     pub fn clear_readonly_if_exists(path: &Path) {
+        if is_reparse_point(path) {
+            return;
+        }
         if path.exists() {
             const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
             let w = to_wide(&path.to_string_lossy());
             unsafe {
                 let _ = SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_NORMAL);
             }
-            if let Ok(meta) = fs::metadata(path) {
-                let mut perms = meta.permissions();
-                if perms.readonly() {
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(path, perms);
-                }
-            }
         }
     }
 
     pub fn clear_readonly_tree(dir: &Path) {
+        if !is_real_dir(dir) {
+            return;
+        }
         if let Ok(entries) = fs::read_dir(dir) {
             for ent in entries.flatten() {
                 let p = ent.path();
+                if is_reparse_point(&p) {
+                    continue;
+                }
                 clear_readonly_if_exists(&p);
-                if p.is_dir() {
+                if is_real_dir(&p) {
                     clear_readonly_tree(&p);
                 }
             }
@@ -962,6 +1132,9 @@ pub mod fs_win {
     }
 
     pub fn remove_dir_tree_clearing_readonly(dir: &Path, skip: Option<&Path>) -> bool {
+        if !is_real_dir(dir) {
+            return false;
+        }
         let Ok(entries) = fs::read_dir(dir) else {
             return false;
         };
@@ -971,8 +1144,14 @@ pub mod fs_win {
             if skip == Some(p.as_path()) {
                 continue;
             }
+            if is_reparse_point(&p) {
+                if retry_io(|| fs::remove_dir(&p)).is_err() && retry_io(|| fs::remove_file(&p)).is_err() {
+                    all_ok = false;
+                }
+                continue;
+            }
             clear_readonly_if_exists(&p);
-            if p.is_dir() {
+            if is_real_dir(&p) {
                 if !remove_dir_tree_clearing_readonly(&p, None) || retry_io(|| fs::remove_dir(&p)).is_err() {
                     all_ok = false;
                 }
@@ -1016,11 +1195,185 @@ pub mod fs_win {
             }
         }
     }
+
+    pub fn mark_delete_on_reboot(path: &Path) {
+        const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x0000_0004;
+        let w = to_wide(&path.to_string_lossy());
+        unsafe {
+            let _ = MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+
+    /// Remove unlocked entries bottom-up and register remaining locked files/dirs with `MOVEFILE_DELAY_UNTIL_REBOOT`.
+    /// When `keep_marker` is `Some(marker)`, `marker` stays on disk and is queued for reboot deletion alongside the folder
+    /// if any sibling entry remains locked, preserving SFX ownership across pre-reboot re-runs.
+    pub fn schedule_dir_delete_on_reboot(dir: &Path, remove_empty_parent: bool, keep_marker: Option<&Path>) {
+        fn walk_bottom_up(cur: &Path, keep_marker: Option<&Path>) {
+            if is_real_dir(cur) {
+                if let Ok(entries) = fs::read_dir(cur) {
+                    for ent in entries.flatten() {
+                        let p = ent.path();
+                        if is_reparse_point(&p) {
+                            if fs::remove_dir(&p).is_err() && fs::remove_file(&p).is_err() {
+                                mark_delete_on_reboot(&p);
+                            }
+                            continue;
+                        }
+                        clear_readonly_if_exists(&p);
+                        if keep_marker == Some(p.as_path()) {
+                            mark_delete_on_reboot(&p);
+                            continue;
+                        }
+                        if is_real_dir(&p) {
+                            walk_bottom_up(&p, None);
+                        } else if fs::remove_file(&p).is_err() {
+                            mark_delete_on_reboot(&p);
+                        }
+                    }
+                }
+            }
+            if fs::remove_dir(cur).is_err() {
+                mark_delete_on_reboot(cur);
+            }
+        }
+
+        if is_real_dir(dir) {
+            walk_bottom_up(dir, keep_marker);
+        }
+
+        if remove_empty_parent {
+            if let Some(parent) = dir.parent() {
+                if dir_only_contains_child(parent, dir) {
+                    if fs::remove_dir(parent).is_err() {
+                        mark_delete_on_reboot(parent);
+                    }
+                    if let Some(gp) = nvidia_root_grandparent(parent) {
+                        if dir_only_contains_child(gp, parent) && fs::remove_dir(gp).is_err() {
+                            mark_delete_on_reboot(gp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shared Win32 window, GDI, DWM, and registry FFI helpers used by both `setup_rust` and `sfx_rust`.
+pub mod win_api {
+    use std::ffi::c_void;
+
+    use crate::win_types::{from_wide, to_wide, HANDLE, HCURSOR, HDC, HFONT, HGDIOBJ, HICON, HINSTANCE, HWND, MSG, PAINTSTRUCT, POINT, RECT, WNDCLASSEXW};
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn LoadIconW(hInstance: HINSTANCE, lpIconName: *const u16) -> HICON;
+        pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
+        pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
+        pub fn RegisterClassExW(lpWndClass: *const WNDCLASSEXW) -> u16;
+        pub fn CreateWindowExW(
+            dwExStyle: u32, lpClassName: *const u16, lpWindowName: *const u16, dwStyle: u32,
+            X: i32, Y: i32, nWidth: i32, nHeight: i32,
+            hWndParent: HWND, hMenu: *mut c_void, hInstance: HINSTANCE, lpParam: *mut c_void,
+        ) -> HWND;
+        pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
+        pub fn IsIconic(hWnd: HWND) -> i32;
+        pub fn UpdateWindow(hWnd: HWND) -> i32;
+        pub fn DestroyWindow(hWnd: HWND) -> i32;
+        pub fn PostQuitMessage(nExitCode: i32);
+        pub fn DefWindowProcW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> isize;
+        pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
+        pub fn TranslateMessage(lpMsg: *const MSG) -> i32;
+        pub fn DispatchMessageW(lpMsg: *const MSG) -> isize;
+        pub fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
+        pub fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> i32;
+        pub fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> i32;
+        pub fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> i32;
+        pub fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: i32) -> i32;
+        pub fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: u32) -> i32;
+        pub fn GetSystemMetrics(nIndex: i32) -> i32;
+        pub fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
+        pub fn KillTimer(hWnd: HWND, nIDEvent: usize) -> i32;
+        pub fn PostMessageW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> i32;
+        pub fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
+        pub fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
+        pub fn DeleteDC(hdc: HDC) -> i32;
+        pub fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
+        pub fn DeleteObject(ho: HGDIOBJ) -> i32;
+        pub fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+        pub fn CreateFontW(
+            cHeight: i32, cWidth: i32, cEscapement: i32, cOrientation: i32, cWeight: i32,
+            bItalic: u32, bUnderline: u32, bStrikeOut: u32, iCharSet: u32, iOutPrecision: u32,
+            iClipPrecision: u32, iQuality: u32, iPitchAndFamily: u32, pszFaceName: *const u16,
+        ) -> HFONT;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
+        pub fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> HANDLE;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        pub fn DwmSetWindowAttribute(hwnd: HWND, dwAttribute: u32, pvAttribute: *const c_void, cbAttribute: u32) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hKey: *mut c_void, lpSubKey: *const u16, ulOptions: u32,
+            samDesired: u32, phkResult: *mut *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hKey: *mut c_void, lpValueName: *const u16, lpReserved: *mut u32,
+            lpType: *mut u32, lpData: *mut u8, lpcbData: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hKey: *mut c_void) -> i32;
+    }
+
+    /// Read a non-empty REG_SZ / REG_EXPAND_SZ value from HKLM (64-bit native registry view).
+    pub fn reg_read_hklm_string_64(subkey_path: &str, value_name: &str) -> Option<String> {
+        const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
+        const KEY_READ_WOW64_64KEY: u32 = 0x0002_0019 | 0x0000_0100;
+        const REG_SZ: u32 = 1;
+        const REG_EXPAND_SZ: u32 = 2;
+
+        let subkey = subkey_path.strip_prefix(r"HKLM\").unwrap_or(subkey_path);
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, to_wide(subkey).as_ptr(), 0, KEY_READ_WOW64_64KEY, &mut hkey) };
+        if rc != 0 || hkey.is_null() {
+            return None;
+        }
+        let mut typ = 0u32;
+        let mut bytes = 0u32;
+        let val_w = to_wide(value_name);
+        let q_rc = unsafe { RegQueryValueExW(hkey, val_w.as_ptr(), std::ptr::null_mut(), &mut typ, std::ptr::null_mut(), &mut bytes) };
+        if q_rc != 0 || !matches!(typ, REG_SZ | REG_EXPAND_SZ) || bytes < 2 {
+            unsafe { RegCloseKey(hkey) };
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2 + 1];
+        let mut cap = (buf.len() * 2) as u32;
+        let q_rc2 = unsafe {
+            RegQueryValueExW(hkey, val_w.as_ptr(), std::ptr::null_mut(), &mut typ, buf.as_mut_ptr() as *mut u8, &mut cap)
+        };
+        unsafe { RegCloseKey(hkey) };
+        if q_rc2 != 0 {
+            return None;
+        }
+        let s = from_wide(&buf).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::constants::has_silent_flag;
+    use super::cli::parse_cli_args;
     use super::gdi_shared::clamp_dpi_for_canvas;
     use super::retry::retry_io;
     use super::win_types::{OwnedHandle, HANDLE, RECT};
@@ -1029,11 +1382,11 @@ mod tests {
 
     #[test]
     fn silent_flag_matches_all_supported_variants() {
-        assert!(has_silent_flag(&["-silent".to_string()]));
-        assert!(has_silent_flag(&["/S".to_string()]));
-        assert!(has_silent_flag(&["--silent".to_string()]));
-        assert!(has_silent_flag(&["/q".to_string()]));
-        assert!(!has_silent_flag(&["--uninstall".to_string()]));
+        assert!(parse_cli_args(&["-silent".to_string()], false).silent);
+        assert!(parse_cli_args(&["/S".to_string()], false).silent);
+        assert!(parse_cli_args(&["--silent".to_string()], false).silent);
+        assert!(parse_cli_args(&["/q".to_string()], false).silent);
+        assert!(!parse_cli_args(&["--uninstall".to_string()], false).silent);
     }
 
     #[test]
@@ -1141,5 +1494,14 @@ mod tests {
         let no_bom_utf16 = [b'[', 0, b'V', 0, b'e', 0, b'r', 0, b']', 0];
         assert_eq!(crate::text::decode_utf16le_or_utf8(&no_bom_utf16), "[Ver]");
         assert_eq!(crate::text::strip_inf_comment(r#"VAL = "Foo;Bar" ; trailing comment"#), r#"VAL = "Foo;Bar""#);
+        assert_eq!(
+            crate::text::parse_exe_path_from_cmd(r#""D:\NVIDIA\uninst.exe" --silent"#),
+            Some(std::path::PathBuf::from(r"D:\NVIDIA\uninst.exe"))
+        );
+        assert_eq!(
+            crate::text::parse_exe_path_from_cmd(r"C:\Program Files\VulkanRT\UninstallVulkanRT.exe /S"),
+            Some(std::path::PathBuf::from(r"C:\Program Files\VulkanRT\UninstallVulkanRT.exe"))
+        );
+        assert_eq!(crate::text::parse_exe_path_from_cmd("   "), None);
     }
 }

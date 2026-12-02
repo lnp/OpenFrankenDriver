@@ -1,6 +1,5 @@
 //! Child process execution (Job Object timeouts), Windows service control, and directory self-cleanup.
 
-use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,10 +46,9 @@ fn decode_console_bytes(bytes: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
     }
-    // Console apps redirected to a file (pnputil, certutil) on Russian Windows write ANSI (CP1251 = 0xC0..0xFF),
-    // whereas pure console-mode apps write OEM (CP866 = 0x80..0xAF / 0xE0..0xEF). Detect CP1251 vs CP866 cleanly:
-    // 0x80..=0xAF are Cyrillic А-Я, а-п in CP866 (rare in CP1251), while 0xC0..=0xDF and 0xF0..=0xFF are CP1251 А-Я / р-я.
-    let c_acp = bytes.iter().filter(|&&b| (0xC0..=0xDF).contains(&b) || (0xF0..=0xFF).contains(&b)).count();
+    // Console apps redirected to a file (pnputil, certutil) on Russian Windows write ANSI (CP1251) or OEM (CP866).
+    // 0x80..=0xAF are Cyrillic А-Я, а-п in CP866 (rare in CP1251); 0xC0..=0xDF and 0xF2..=0xFF are CP1251 А-Я / с-я (avoiding 0xF0/0xF1 = Ё/ё in CP866).
+    let c_acp = bytes.iter().filter(|&&b| (0xC0..=0xDF).contains(&b) || (0xF2..=0xFF).contains(&b)).count();
     let c_oem = bytes.iter().filter(|&&b| (0x80..=0xAF).contains(&b)).count();
     let cp = if c_acp >= c_oem { 0 /* CP_ACP */ } else { 1 /* CP_OEMCP */ };
     let needed = unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0) };
@@ -172,47 +170,12 @@ where
         return Err(format!("{} {} (err={err})", crate::i18n::tr("Не удалось запустить", "Failed to launch"), exe.display()));
     }
 
-    // Bind bounded commands to a Job Object while suspended so even fast-spawning child trees are captured.
+    // Bind bounded commands to a Job Object while suspended so timeout kills child trees via TerminateJobObject,
+    // WITHOUT KILL_ON_JOB_CLOSE so benign detached helpers (e.g. NSIS Au_.exe) survive normal parent exit.
     let h_job: HANDLE = if timeout_ms > 0 {
-        #[repr(C)]
-        struct JobBasicLimit {
-            per_proc: i64,
-            per_job: i64,
-            limit_flags: u32,
-            min_ws: usize,
-            max_ws: usize,
-            active_limit: u32,
-            affinity: usize,
-            prio: u32,
-            sched: u32,
-        }
-        #[repr(C)]
-        struct IoCounters {
-            _vals: [u64; 6],
-        }
-        #[repr(C)]
-        struct JobExtLimit {
-            basic: JobBasicLimit,
-            io: IoCounters,
-            proc_mem: usize,
-            job_mem: usize,
-            peak_proc_mem: usize,
-            peak_job_mem: usize,
-        }
-        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
-        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if !job.is_null() {
-                let mut info: JobExtLimit = std::mem::zeroed();
-                info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let _ = SetInformationJobObject(
-                    job,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                    &info as *const _ as *const c_void,
-                    std::mem::size_of::<JobExtLimit>() as u32,
-                );
                 let _ = AssignProcessToJobObject(job, pi.h_process);
             }
             ResumeThread(pi.h_thread);
@@ -454,10 +417,16 @@ pub fn schedule_dir_self_cleanup(dir: &Path, remove_empty_parent: bool) {
     let _ = std::env::set_current_dir(&sys32);
 
     ofd_core::fs_win::clear_readonly_tree(dir);
+    let marker = dir.join(ofd_core::constants::SFX_UNPACK_MARKER);
     if let Ok(entries) = fs::read_dir(dir) {
         for ent in entries.flatten() {
             let p = ent.path();
-            if p.is_dir() {
+            if p == marker {
+                continue;
+            }
+            if ofd_core::fs_win::is_reparse_point(&p) {
+                let _ = fs::remove_dir(&p).or_else(|_| fs::remove_file(&p));
+            } else if ofd_core::fs_win::is_real_dir(&p) {
                 let _ = fs::remove_dir_all(&p);
             } else {
                 let _ = fs::remove_file(&p);
@@ -495,47 +464,7 @@ pub fn schedule_dir_self_cleanup(dir: &Path, remove_empty_parent: bool) {
 pub fn schedule_dir_delete_on_reboot(dir: &Path, remove_empty_parent: bool) {
     let sys32 = system_directory();
     let _ = std::env::set_current_dir(&sys32);
-
-    fn mark_delete_on_reboot(p: &Path) {
-        let w = to_wide(&p.to_string_lossy());
-        unsafe {
-            let _ = MoveFileExW(w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
-        }
-    }
-
-    fn walk_bottom_up(cur: &Path) {
-        if let Ok(entries) = fs::read_dir(cur) {
-            for ent in entries.flatten() {
-                let p = ent.path();
-                ofd_core::fs_win::clear_readonly_if_exists(&p);
-                if p.is_dir() {
-                    walk_bottom_up(&p);
-                } else if fs::remove_file(&p).is_err() {
-                    mark_delete_on_reboot(&p);
-                }
-            }
-        }
-        if fs::remove_dir(cur).is_err() {
-            mark_delete_on_reboot(cur);
-        }
-    }
-
-    if dir.is_dir() {
-        walk_bottom_up(dir);
-    }
-
-    if remove_empty_parent {
-        if let Some(parent) = dir.parent() {
-            if ofd_core::fs_win::dir_only_contains_child(parent, dir) {
-                if fs::remove_dir(parent).is_err() {
-                    mark_delete_on_reboot(parent);
-                }
-                if let Some(gp) = ofd_core::fs_win::nvidia_root_grandparent(parent) {
-                    if ofd_core::fs_win::dir_only_contains_child(gp, parent) && fs::remove_dir(gp).is_err() {
-                        mark_delete_on_reboot(gp);
-                    }
-                }
-            }
-        }
-    }
+    let marker = dir.join(ofd_core::constants::SFX_UNPACK_MARKER);
+    let keep = marker.is_file().then_some(marker.as_path());
+    ofd_core::fs_win::schedule_dir_delete_on_reboot(dir, remove_empty_parent, keep);
 }

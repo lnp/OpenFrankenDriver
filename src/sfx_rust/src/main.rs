@@ -9,13 +9,12 @@ mod sfx_meta;
 mod tests;
 mod ui;
 
-use std::ffi::c_void;
 use std::process::Command;
 
-use ofd_core::cli::{cli_has_conflict, parse_cli_args, resolve_forwarded_cli_paths, write_console, write_json_report, CliArgs};
+use ofd_core::cli::{cli_has_conflict, parse_cli_args, write_console, write_json_report, CliArgs};
 use ofd_core::constants::{APP_DIR_NAME, ARP_KEY_PATH, SETUP_MUTEX, SFX_MUTEX, UNINSTALLER_EXE};
 use ofd_core::i18n::{init_from_lang, tr};
-use ofd_core::win_types::{to_wide, HWND, OwnedHandle};
+use ofd_core::win_types::OwnedHandle;
 
 use extract::{cleanup_partial_unpack_dir, extract_archive, verify_archive_headers, UiShared};
 use sfx_meta::inspect_sfx_exe;
@@ -64,81 +63,11 @@ pub(crate) fn validate_sfx_cli_guard(cli: &CliArgs) -> Result<(), &'static str> 
     Ok(())
 }
 
-#[link(name = "advapi32")]
-extern "system" {
-    fn RegOpenKeyExW(
-        hKey: *mut c_void,
-        lpSubKey: *const u16,
-        ulOptions: u32,
-        samDesired: u32,
-        phkResult: *mut *mut c_void,
-    ) -> i32;
-    fn RegQueryValueExW(
-        hKey: *mut c_void,
-        lpValueName: *const u16,
-        lpReserved: *mut u32,
-        lpType: *mut u32,
-        lpData: *mut u8,
-        lpcbData: *mut u32,
-    ) -> i32;
-    fn RegCloseKey(hKey: *mut c_void) -> i32;
-}
-
 fn read_arp_reg_string(value_name: &str) -> Option<String> {
-    const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
-    const KEY_READ_WOW64_64KEY: u32 = 0x0002_0019 | 0x0000_0100;
-    const REG_SZ: u32 = 1;
-    const REG_EXPAND_SZ: u32 = 2;
-
-    let subkey = ARP_KEY_PATH.strip_prefix(r"HKLM\").unwrap_or(ARP_KEY_PATH);
-    let mut hkey: *mut c_void = std::ptr::null_mut();
-    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, to_wide(subkey).as_ptr(), 0, KEY_READ_WOW64_64KEY, &mut hkey) };
-    if rc != 0 || hkey.is_null() {
-        return None;
-    }
-    let mut typ = 0u32;
-    let mut bytes = 0u32;
-    let val_w = to_wide(value_name);
-    let q_rc = unsafe { RegQueryValueExW(hkey, val_w.as_ptr(), std::ptr::null_mut(), &mut typ, std::ptr::null_mut(), &mut bytes) };
-    if q_rc != 0 || !matches!(typ, REG_SZ | REG_EXPAND_SZ) || bytes < 2 {
-        unsafe { RegCloseKey(hkey) };
-        return None;
-    }
-    let mut buf = vec![0u16; (bytes as usize + 1) / 2 + 1];
-    let mut cap = (buf.len() * 2) as u32;
-    let q_rc2 = unsafe {
-        RegQueryValueExW(
-            hkey,
-            val_w.as_ptr(),
-            std::ptr::null_mut(),
-            &mut typ,
-            buf.as_mut_ptr() as *mut u8,
-            &mut cap,
-        )
-    };
-    unsafe { RegCloseKey(hkey) };
-    if q_rc2 != 0 {
-        return None;
-    }
-    let s = ofd_core::win_types::from_wide(&buf).trim().to_string();
-    (!s.is_empty()).then_some(s)
+    ofd_core::win_api::reg_read_hklm_string_64(ARP_KEY_PATH, value_name)
 }
 
-pub(crate) fn parse_exe_path_from_cmd(raw: &str) -> Option<std::path::PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
-        rest.split('"').next().unwrap_or("")
-    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
-        &trimmed[..idx + 4]
-    } else {
-        trimmed.split_whitespace().next().unwrap_or("")
-    };
-    let clean = exe_part.trim();
-    (!clean.is_empty()).then(|| std::path::PathBuf::from(clean))
-}
+pub(crate) use ofd_core::text::parse_exe_path_from_cmd;
 
 fn resolve_installed_uninstaller_path() -> Option<std::path::PathBuf> {
     if let Some(loc) = read_arp_reg_string("InstallLocation") {
@@ -158,27 +87,12 @@ fn resolve_installed_uninstaller_path() -> Option<std::path::PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-extern "system" {
-    fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> *mut c_void;
-    fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
-}
-
-const MB_OK: u32 = 0x0000_0000;
-const MB_ICONERROR: u32 = 0x0000_0010;
-
 pub(crate) fn log_sfx_line(msg: &str) {
     ofd_core::logging::log_line(&format!("[SFX] {msg}"));
 }
 
 pub(crate) fn show_error_msg(msg: &str, title: &str) {
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            to_wide(msg).as_ptr(),
-            to_wide(title).as_ptr(),
-            MB_OK | MB_ICONERROR,
-        );
-    }
+    ofd_core::gdi_shared::show_error_box(title, msg);
 }
 
 fn acquire_sfx_single_instance() -> Result<OwnedHandle, String> {
@@ -186,17 +100,22 @@ fn acquire_sfx_single_instance() -> Result<OwnedHandle, String> {
         "Установщик или распаковщик OpenFrankenDriver уже запущен.",
         "OpenFrankenDriver extractor or setup is already running.",
     );
-    let existing = unsafe {
-        OwnedHandle::new(OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, to_wide(SETUP_MUTEX).as_ptr()))
-    };
-    if existing.is_some() {
+    if ui::is_mutex_present(SETUP_MUTEX) {
         return Err(err_msg.to_string());
     }
-    ofd_core::logging::acquire_single_instance_mutex(SFX_MUTEX).map_err(|()| err_msg.to_string())
+    let guard = ofd_core::logging::acquire_single_instance_mutex(SFX_MUTEX).map_err(|()| err_msg.to_string())?;
+    // Re-check SETUP_MUTEX after acquiring SFX_MUTEX to close the handoff race window with exiting parent SFX.
+    if ui::is_mutex_present(SETUP_MUTEX) {
+        return Err(err_msg.to_string());
+    }
+    Ok(guard)
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let args = std::env::current_dir()
+        .map(|cwd| ofd_core::cli::resolve_forwarded_cli_paths(&raw_args, &cwd))
+        .unwrap_or(raw_args);
     let cli = parse_cli_args(&args, true);
     init_from_lang(cli.lang_is_ru);
 
@@ -230,6 +149,16 @@ fn main() {
             .unwrap_or_else(|| "unbundled".to_string());
         write_console(&format!("open_franken_sfx {} (payload={})", env!("CARGO_PKG_VERSION"), payload_ver));
         std::process::exit(0);
+    }
+
+    if let Err(msg) = validate_sfx_cli_guard(&cli) {
+        log_sfx_line(&format!("CLI GUARD: {msg}"));
+        write_sfx_json_report(cli.report_json.as_deref(), "sfx-cli-error", false, 2, "", Some(msg));
+        write_console(&format!("{msg}\r\n\r\n{}", sfx_usage_text()));
+        if !is_silent {
+            show_error_msg(msg, "openfrankendriver");
+        }
+        std::process::exit(2);
     }
 
     if cli.verify {
@@ -266,19 +195,7 @@ fn main() {
         }
     }
 
-    if let Err(msg) = validate_sfx_cli_guard(&cli) {
-        log_sfx_line(&format!("CLI GUARD: {msg}"));
-        write_sfx_json_report(cli.report_json.as_deref(), "sfx-cli-error", false, 2, "", Some(msg));
-        write_console(&format!("{msg}\r\n\r\n{}", sfx_usage_text()));
-        if !is_silent {
-            show_error_msg(msg, "openfrankendriver");
-        }
-        std::process::exit(2);
-    }
-
-    let forwarded_args = std::env::current_dir()
-        .map(|cwd| resolve_forwarded_cli_paths(&args, &cwd))
-        .unwrap_or_else(|_| args.clone());
+    let forwarded_args = args;
 
     if cli.verify_installed {
         let Some(uninst) = resolve_installed_uninstaller_path() else {
@@ -294,7 +211,7 @@ fn main() {
             }
             std::process::exit(1);
         };
-        let code = match Command::new(&uninst).args(&forwarded_args).status() {
+        let code = match Command::new(&uninst).env("OFD_SFX_PARENT", "1").args(&forwarded_args).status() {
             Ok(st) => st.code().unwrap_or(1),
             Err(e) => {
                 let msg = format!("VERIFY ERROR: failed to launch {}: {e}", uninst.display());
@@ -336,7 +253,7 @@ fn main() {
             }
             std::process::exit(1);
         };
-        let code = match Command::new(&uninst).args(&forwarded_args).status() {
+        let code = match Command::new(&uninst).env("OFD_SFX_PARENT", "1").args(&forwarded_args).status() {
             Ok(st) => st.code().unwrap_or(1),
             Err(e) => {
                 let msg = format!("UNINSTALL ERROR: failed to launch {}: {e}", uninst.display());
@@ -357,6 +274,7 @@ fn main() {
         Err(msg) => {
             log_sfx_line(&msg);
             write_sfx_json_report(cli.report_json.as_deref(), "sfx-mutex-busy", false, 1, "", Some(&msg));
+            write_console(&msg);
             if !is_silent {
                 show_error_msg(&msg, "openfrankendriver");
             }
@@ -370,6 +288,7 @@ fn main() {
             let msg = format!("current_exe failed: {e}");
             log_sfx_line(&msg);
             write_sfx_json_report(cli.report_json.as_deref(), "sfx-error", false, 1, "", Some(&msg));
+            write_console(&msg);
             if !is_silent {
                 show_error_msg(&msg, "openfrankendriver");
             }
@@ -382,6 +301,7 @@ fn main() {
         Err(e) => {
             log_sfx_line(&format!("inspect_sfx_exe failed: {e}"));
             write_sfx_json_report(cli.report_json.as_deref(), "sfx-inspect-error", false, 1, "", Some(&e));
+            write_console(&e);
             if !is_silent {
                 show_error_msg(&e, "openfrankendriver");
             }
@@ -400,6 +320,7 @@ fn main() {
         let setup_exe = meta.install_dir.join("setup.exe");
         let code = match Command::new(&setup_exe)
             .current_dir(&meta.install_dir)
+            .env("OFD_SFX_PARENT", "1")
             .env("OFD_SFX_OWNS_CLEANUP", "1")
             .args(&forwarded_args)
             .status()
@@ -416,6 +337,6 @@ fn main() {
         std::process::exit(code);
     }
 
-    let code = run_gui_unpack(exe_path, meta, forwarded_args);
+    let code = run_gui_unpack(exe_path, meta, forwarded_args, cli.report_json.as_deref());
     std::process::exit(code);
 }

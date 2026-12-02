@@ -26,7 +26,6 @@ pub(super) const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
 pub(super) const DELETE: u32 = 0x0001_0000;
 pub(super) const KEY_READ: u32 = 0x20019;
 pub(super) const KEY_WRITE: u32 = 0x20006;
-pub(super) const KEY_ALL_ACCESS: u32 = 0x000F_003F;
 pub(super) const KEY_WOW64_64KEY: u32 = 0x0100;
 pub(super) const KEY_WOW64_32KEY: u32 = 0x0200;
 
@@ -58,6 +57,7 @@ pub(super) const DIF_REMOVE: u32 = 0x0000_0005;
 pub(super) const DIF_PROPERTYCHANGE: u32 = 0x0000_0012;
 pub(super) const DICS_PROPCHANGE: u32 = 0x0000_0003;
 pub(super) const DICS_FLAG_GLOBAL: u32 = 0x0000_0001;
+pub(super) const DI_REMOVEDEVICE_GLOBAL: u32 = 0x0000_0001;
 pub(super) const CR_NO_SUCH_DEVNODE: u32 = 0x0000_000D;
 
 pub(super) const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
@@ -79,7 +79,7 @@ pub(super) const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
 pub(super) const SHCNE_UPDATEITEM: i32 = 0x0000_2000;
 pub(super) const SHCNF_PATHW: u32 = 0x0005;
 pub(super) const SHCNF_IDLIST: u32 = 0x0000;
-pub(super) const SHCNF_FLUSH: u32 = 0x1000;
+pub(super) const SHCNF_FLUSHNOWAIT: u32 = 0x2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegView {
@@ -123,6 +123,13 @@ pub(super) struct SP_CLASSINSTALL_HEADER {
 pub(super) struct SP_PROPCHANGE_PARAMS {
     pub class_install_header: SP_CLASSINSTALL_HEADER,
     pub state_change: u32,
+    pub scope: u32,
+    pub hw_profile: u32,
+}
+
+#[repr(C)]
+pub(super) struct SP_REMOVEDEVICE_PARAMS {
+    pub class_install_header: SP_CLASSINSTALL_HEADER,
     pub scope: u32,
     pub hw_profile: u32,
 }
@@ -287,9 +294,6 @@ extern "system" {
     pub(super) fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> HANDLE;
     pub(super) fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> i32;
     pub(super) fn CreateJobObjectW(lpJobAttributes: *const c_void, lpName: *const u16) -> HANDLE;
-    pub(super) fn SetInformationJobObject(
-        hJob: HANDLE, JobObjectInformationClass: i32, lpJobObjectInformation: *const c_void, cbJobObjectInformationLength: u32,
-    ) -> i32;
     pub(super) fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> i32;
     pub(super) fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) -> i32;
     pub(super) fn CloseHandle(hObject: HANDLE) -> i32;

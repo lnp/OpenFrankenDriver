@@ -246,7 +246,7 @@ pub fn uninstall_with_ops(ops: &dyn SystemOps, pkg_root: Option<&Path>) {
     let mut parsed_manifest: Option<PhysxManifest> = None;
     let candidate_manifests = [
         pkg_root.map(|r| r.join("PhysX").join("physx_manifest.json")),
-        Some(ops.program_files_64().join("OpenFrankenDriver").join("physx_manifest.json")),
+        Some(ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME).join("physx_manifest.json")),
     ];
     for mp in candidate_manifests.into_iter().flatten() {
         if let Ok(txt) = ops.read_to_string(&mp) {
@@ -273,6 +273,13 @@ pub fn uninstall_with_ops(ops: &dyn SystemOps, pkg_root: Option<&Path>) {
     }
     if path_changed {
         ops.broadcast_env_change();
+    }
+
+    if let Some(ref m) = parsed_manifest {
+        let codes: Vec<&str> = m.upgrade_codes.iter().map(String::as_str).collect();
+        if !codes.is_empty() {
+            let _ = ops.uninstall_msi_by_upgrade_codes(&codes);
+        }
     }
 
     let mut reg_roots: Vec<(String, RegView)> = Vec::new();
@@ -450,10 +457,11 @@ mod tests {
         let pkg = Path::new(r"C:\pkg");
         ops.seed_file(
             &pkg.join("PhysX").join("physx_manifest.json"),
-            br#"{"version":"9.26","copy_files":[],"registries":[{"view":"x64","key":"HKLM\\SOFTWARE\\NVIDIA Corporation\\PhysXEngineX\\Sub","value_name":"Ver","type":"REG_SZ","value":"9"},{"view":"x64","key":"HKLM\\SOFTWARE\\NVIDIA Corporation\\Display","value_name":"Keep","type":"REG_SZ","value":"1"}],"path_add":"${InstallLocation}\\Engine64"}"#,
+            br#"{"version":"9.26","upgrade_codes":["{7E7E6C55-733E-4642-B683-F881016454EC}"],"copy_files":[],"registries":[{"view":"x64","key":"HKLM\\SOFTWARE\\NVIDIA Corporation\\PhysXEngineX\\Sub","value_name":"Ver","type":"REG_SZ","value":"9"},{"view":"x64","key":"HKLM\\SOFTWARE\\NVIDIA Corporation\\Display","value_name":"Keep","type":"REG_SZ","value":"1"}],"path_add":"${InstallLocation}\\Engine64"}"#,
         );
         uninstall_with_ops(&ops, Some(pkg));
         let trace = ops.trace.borrow().join("\n");
+        assert!(trace.contains(r#"UNINSTALL_MSI ["{7E7E6C55-733E-4642-B683-F881016454EC}"]"#), "{trace}");
         assert!(trace.contains(r"REG_DEL_TREE[64] HKLM\SOFTWARE\NVIDIA Corporation\PhysXEngineX"), "{trace}");
         assert!(!trace.contains(r"HKLM\SOFTWARE\NVIDIA Corporation\Display"), "{trace}");
     }

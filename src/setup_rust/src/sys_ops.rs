@@ -12,6 +12,23 @@ use crate::win32::{self, RegView};
 
 pub use ofd_core::constants::ARP_KEY_PATH;
 
+/// Handle for a background child command (`Done` in `VirtualOps` / tests, `Live` thread on `LiveWin32Ops`).
+pub enum BgCmd {
+    Done(Result<(i32, String, bool), String>),
+    Live(std::thread::JoinHandle<Result<(i32, String, bool), String>>),
+}
+
+impl BgCmd {
+    pub fn wait(self) -> Result<(i32, String, bool), String> {
+        match self {
+            BgCmd::Done(res) => res,
+            BgCmd::Live(handle) => handle
+                .join()
+                .map_err(|_| "background command thread panicked".to_string())?,
+        }
+    }
+}
+
 pub trait SystemOps {
     fn reg_key_exists(&self, full_path: &str, view: RegView) -> bool;
     fn reg_value_exists(&self, full_path: &str, value_name: &str, view: RegView) -> bool;
@@ -40,13 +57,17 @@ pub trait SystemOps {
     fn run_hidden_timeout(&self, exe: &Path, args: &[&str], timeout_ms: u32) -> Result<(i32, String, bool), String> {
         self.run_hidden_timeout_with_ticks(exe, args, timeout_ms, &mut |_| {})
     }
+    fn spawn_hidden_timeout(&self, exe: &Path, args: &[&str], timeout_ms: u32) -> BgCmd {
+        BgCmd::Done(self.run_hidden_timeout(exe, args, timeout_ms))
+    }
     fn terminate_processes_by_name(&self, exe_name: &str);
     fn stop_service(&self, service_name: &str, timeout_ms: u64);
     fn start_service(&self, service_name: &str, timeout_ms: u64) -> bool;
+    fn is_service_running(&self, service_name: &str) -> bool;
 
     fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)>;
-    fn has_active_nvidia_display_driver(&self) -> bool;
-    fn active_nvidia_display_version(&self) -> Option<String>;
+    fn enum_pci_nvidia_devices(&self, present_only: bool) -> Vec<win32::EnumDevice>;
+    fn active_nvidia_display_state(&self) -> (bool, Option<String>);
     fn check_and_fix_msi_interrupt_mode(&self) -> bool;
     fn remove_phantom_nvidia_devices(&self) -> usize;
     fn remove_dangling_root_devices(&self, prefixes: &[&str]) -> usize;
@@ -61,6 +82,7 @@ pub trait SystemOps {
         mutant_hwids: &[String],
         primary_inf: &str,
         catalog_file: &str,
+        bypass_markers: &[String],
     ) -> PathBuf;
     fn snapshot_oem_infs(&self, windows_inf_dir: &Path) -> BTreeSet<String>;
     fn find_nvidia_oem_infs(&self, windows_inf_dir: &Path, markers: &[String]) -> Vec<String>;
@@ -80,6 +102,7 @@ pub trait SystemOps {
     fn path_is_dir(&self, p: &Path) -> bool;
     fn create_dir_all(&self, p: &Path) -> Result<(), String>;
     fn copy_file(&self, src: &Path, dst: &Path) -> Result<u64, String>;
+    fn read_bytes(&self, p: &Path) -> Result<Vec<u8>, String>;
     fn read_to_string(&self, p: &Path) -> Result<String, String>;
     fn remove_file(&self, p: &Path) -> Result<(), String>;
     fn remove_dir(&self, p: &Path) -> Result<(), String>;
@@ -157,6 +180,14 @@ impl SystemOps for LiveWin32Ops {
     ) -> Result<(i32, String, bool), String> {
         win32::run_hidden_timeout_with_ticks(exe, args, timeout_ms, on_tick)
     }
+    fn spawn_hidden_timeout(&self, exe: &Path, args: &[&str], timeout_ms: u32) -> BgCmd {
+        let exe_owned = exe.to_path_buf();
+        let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        BgCmd::Live(std::thread::spawn(move || {
+            let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+            win32::run_hidden_timeout_with_ticks(&exe_owned, &arg_refs, timeout_ms, &mut |_| {})
+        }))
+    }
     fn terminate_processes_by_name(&self, exe_name: &str) {
         win32::terminate_processes_by_name(exe_name);
     }
@@ -166,15 +197,15 @@ impl SystemOps for LiveWin32Ops {
     fn start_service(&self, service_name: &str, timeout_ms: u64) -> bool {
         win32::start_service(service_name, timeout_ms)
     }
+    fn is_service_running(&self, service_name: &str) -> bool {
+        win32::is_service_running(service_name)
+    }
 
     fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)> {
         win32::check_nvidia_gpu_devnode_status()
     }
-    fn has_active_nvidia_display_driver(&self) -> bool {
-        win32::has_active_nvidia_display_driver()
-    }
-    fn active_nvidia_display_version(&self) -> Option<String> {
-        win32::active_nvidia_display_version()
+    fn active_nvidia_display_state(&self) -> (bool, Option<String>) {
+        win32::active_nvidia_display_state()
     }
     fn check_and_fix_msi_interrupt_mode(&self) -> bool {
         win32::check_and_fix_msi_interrupt_mode()
@@ -195,6 +226,9 @@ impl SystemOps for LiveWin32Ops {
         win32::verify_package_cer_and_thumbprint(cer, catalog)
     }
 
+    fn enum_pci_nvidia_devices(&self, present_only: bool) -> Vec<win32::EnumDevice> {
+        win32::enum_pci_nvidia_devices(present_only)
+    }
     fn select_display_inf(
         &self,
         display_dir: &Path,
@@ -202,8 +236,9 @@ impl SystemOps for LiveWin32Ops {
         mutant_hwids: &[String],
         primary_inf: &str,
         catalog_file: &str,
+        bypass_markers: &[String],
     ) -> PathBuf {
-        gpu::select_display_inf_with_contracts(display_dir, hwids, mutant_hwids, primary_inf, catalog_file)
+        gpu::select_display_inf_with_ops(self, display_dir, hwids, mutant_hwids, primary_inf, catalog_file, bypass_markers)
     }
     fn snapshot_oem_infs(&self, windows_inf_dir: &Path) -> BTreeSet<String> {
         gpu::snapshot_oem_infs(windows_inf_dir)
@@ -262,6 +297,9 @@ impl SystemOps for LiveWin32Ops {
         }
         ofd_core::retry::retry_io(|| fs::copy(src, dst))
             .map_err(|e| format!("{} -> {}: {e}", src.display(), dst.display()))
+    }
+    fn read_bytes(&self, p: &Path) -> Result<Vec<u8>, String> {
+        fs::read(p).map_err(|e| format!("{}: {e}", p.display()))
     }
     fn read_to_string(&self, p: &Path) -> Result<String, String> {
         fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
@@ -353,6 +391,7 @@ pub struct VirtualOps {
     pub dirs: RefCell<BTreeSet<String>>,
     pub removed_read_through: RefCell<BTreeSet<String>>,
     pub devnodes: RefCell<Vec<(String, u32, u32)>>,
+    pub pci_devices: RefCell<Vec<win32::EnumDevice>>,
     pub active_nv_display: Cell<bool>,
     pub active_nv_version: RefCell<Option<String>>,
     pub oem_infs: RefCell<BTreeSet<String>>,
@@ -360,6 +399,7 @@ pub struct VirtualOps {
     pub nv_display_oems: RefCell<Vec<String>>,
     pub driver_store_dirs: RefCell<BTreeMap<String, PathBuf>>,
     pub msi_interrupt_reboot: Cell<bool>,
+    pub running_services: RefCell<BTreeSet<String>>,
     pub trace: RefCell<Vec<String>>,
     pub cmd_hook: RefCell<Box<dyn FnMut(&Path, &[&str], &VirtualOps) -> Result<(i32, String, bool), String>>>,
     pub cur_exe: PathBuf,
@@ -399,6 +439,7 @@ impl VirtualOps {
             dirs: RefCell::new(dirs),
             removed_read_through: RefCell::new(BTreeSet::new()),
             devnodes: RefCell::new(vec![(r"PCI\VEN_10DE&DEV_249D\1".to_string(), 0x0180_200A, 0)]),
+            pci_devices: RefCell::new(Vec::new()),
             active_nv_display: Cell::new(true),
             active_nv_version: RefCell::new(None),
             oem_infs: RefCell::new(BTreeSet::new()),
@@ -406,17 +447,25 @@ impl VirtualOps {
             nv_display_oems: RefCell::new(Vec::new()),
             driver_store_dirs: RefCell::new(BTreeMap::new()),
             msi_interrupt_reboot: Cell::new(false),
+            running_services: RefCell::new(BTreeSet::new()),
             trace: RefCell::new(Vec::new()),
             cmd_hook: RefCell::new(Box::new(|exe, args, v| {
                 let exe_l = exe.to_string_lossy().to_ascii_lowercase();
                 if exe_l.ends_with("pnputil.exe") && args.iter().any(|a| *a == "/add-driver") {
-                    if args.iter().any(|a| *a == "/install") {
+                    let is_install = args.iter().any(|a| *a == "/install");
+                    let is_display_inf = args.iter().any(|a| a.to_ascii_lowercase().contains("nv_disp"));
+                    if is_install {
                         v.seed_file(Path::new(r"C:\Windows\System32\nvinfo.pb"), b"pb");
                         v.seed_file(Path::new(r"C:\Windows\System32\nvapi64.dll"), b"dll");
-                    } else {
+                    }
+                    if !is_install || (is_display_inf && !v.oem_infs.borrow().contains("oem99.inf")) {
                         v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
-                        v.nv_display_oems.borrow_mut().push("oem99.inf".to_string());
-                        v.nv_oem_infs.borrow_mut().push("oem99.inf".to_string());
+                        if !v.nv_display_oems.borrow().iter().any(|o| o.eq_ignore_ascii_case("oem99.inf")) {
+                            v.nv_display_oems.borrow_mut().push("oem99.inf".to_string());
+                        }
+                        if !v.nv_oem_infs.borrow().iter().any(|o| o.eq_ignore_ascii_case("oem99.inf")) {
+                            v.nv_oem_infs.borrow_mut().push("oem99.inf".to_string());
+                        }
                         v.driver_store_dirs.borrow_mut().insert(
                             r"c:\windows\inf\oem99.inf".to_string(),
                             PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_sim"),
@@ -638,21 +687,26 @@ impl SystemOps for VirtualOps {
         self.trace.borrow_mut().push(format!("KILL_PROC {exe_name}"));
     }
     fn stop_service(&self, service_name: &str, _timeout_ms: u64) {
+        self.running_services.borrow_mut().remove(&service_name.to_ascii_lowercase());
         self.trace.borrow_mut().push(format!("SVC_STOP {service_name}"));
     }
     fn start_service(&self, service_name: &str, _timeout_ms: u64) -> bool {
+        self.running_services.borrow_mut().insert(service_name.to_ascii_lowercase());
         self.trace.borrow_mut().push(format!("SVC_START {service_name}"));
         true
+    }
+    fn is_service_running(&self, service_name: &str) -> bool {
+        self.running_services.borrow().contains(&service_name.to_ascii_lowercase())
     }
 
     fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)> {
         self.devnodes.borrow().clone()
     }
-    fn has_active_nvidia_display_driver(&self) -> bool {
-        self.active_nv_display.get()
+    fn enum_pci_nvidia_devices(&self, _present_only: bool) -> Vec<win32::EnumDevice> {
+        self.pci_devices.borrow().clone()
     }
-    fn active_nvidia_display_version(&self) -> Option<String> {
-        self.active_nv_version.borrow().clone()
+    fn active_nvidia_display_state(&self) -> (bool, Option<String>) {
+        (self.active_nv_display.get(), self.active_nv_version.borrow().clone())
     }
     fn check_and_fix_msi_interrupt_mode(&self) -> bool {
         self.trace.borrow_mut().push("MSI_CHECK_FIX".to_string());
@@ -688,13 +742,10 @@ impl SystemOps for VirtualOps {
         mutant_hwids: &[String],
         primary_inf: &str,
         catalog_file: &str,
+        bypass_markers: &[String],
     ) -> PathBuf {
         let fallback_name = if primary_inf.trim().is_empty() { "nv_dispi.inf" } else { primary_inf.trim() };
-        if self.is_under_read_through(display_dir) {
-            gpu::select_display_inf_with_contracts(display_dir, hwids, mutant_hwids, fallback_name, catalog_file)
-        } else {
-            display_dir.join(fallback_name)
-        }
+        gpu::select_display_inf_with_ops(self, display_dir, hwids, mutant_hwids, fallback_name, catalog_file, bypass_markers)
     }
     fn snapshot_oem_infs(&self, _windows_inf_dir: &Path) -> BTreeSet<String> {
         self.oem_infs.borrow().clone()
@@ -786,14 +837,18 @@ impl SystemOps for VirtualOps {
         self.seed_file(dst, &data);
         Ok(len)
     }
-    fn read_to_string(&self, p: &Path) -> Result<String, String> {
+    fn read_bytes(&self, p: &Path) -> Result<Vec<u8>, String> {
         if let Some(b) = self.files.borrow().get(&norm_path(p)) {
-            return String::from_utf8(b.clone()).map_err(|e| e.to_string());
+            return Ok(b.clone());
         }
         if self.path_is_file(p) && self.is_under_read_through(p) {
-            return fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+            return fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
         }
         Err(format!("Virtual file missing: {}", p.display()))
+    }
+    fn read_to_string(&self, p: &Path) -> Result<String, String> {
+        self.read_bytes(p)
+            .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()))
     }
     fn remove_file(&self, p: &Path) -> Result<(), String> {
         self.trace.borrow_mut().push(format!("RM_FILE {}", p.display()));

@@ -45,6 +45,7 @@ pub fn run_gui(
     slides: Vec<SlideItem>,
     start_uninstall: bool,
     initial_opts: InstallOptions,
+    report_path: Option<&std::path::Path>,
 ) -> i32 {
     unsafe {
         let mut gp_token: usize = 0;
@@ -72,13 +73,6 @@ pub fn run_gui(
         } else {
             Screen::Components
         };
-
-        let mut initial_opts = initial_opts;
-        initial_opts.install_nvcpl &= avail.nvcpl;
-        initial_opts.install_hdaudio &= avail.hdaudio;
-        initial_opts.install_physx &= avail.physx;
-        initial_opts.install_nvpi &= avail.nvpi;
-        initial_opts.install_vcpp &= avail.vcpp;
 
         let init_word_idx = if start_uninstall { 3 } else { 0 };
         let init_ms = win32::tick_count();
@@ -110,11 +104,8 @@ pub fn run_gui(
             last_jelly_ms: init_ms,
             last_paint_ms: init_ms,
             showcase_dib: showcase_v12::ShowcaseDibCache::default(),
-            backbuf_bmp: std::ptr::null_mut(),
-            backbuf_w: 0,
-            backbuf_h: 0,
+            backbuf: ofd_core::gdi_shared::BackBuffer::default(),
             fonts: FontCache::default(),
-            dots_track_rc: RECT::default(),
             dots_first_cx: 0.0,
             dots_step_x: 0.0,
             dots_dragging: false,
@@ -225,20 +216,44 @@ pub fn run_gui(
         let state_back = Box::from_raw(ptr);
         let reboot = state_back.should_reboot_on_exit;
         let uninstall_ok = state_back.uninstall_succeeded;
-        let had_error = state_back.error_text.is_some();
+        let install_report = state_back.install_report.clone();
+        let error_text = state_back.error_text.clone();
+        let driver_ver = state_back.meta.driver_version.clone();
+        let finished_ok = uninstall_ok || install_report.is_some();
+        let had_error = error_text.is_some();
+        let cancelled = !finished_ok && !had_error;
         drop(state_back);
         GdiplusShutdown(gp_token);
 
         if uninstall_ok {
             uninstaller::schedule_self_cleanup_if_installed(reboot);
         }
-        if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
+        if reboot || std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
             installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, reboot);
+        }
+        let code = if had_error || cancelled { 1 } else { 0 };
+        if let Some(rp) = report_path {
+            let mode = if cancelled {
+                if start_uninstall { "gui-uninstall-cancelled" } else { "gui-install-cancelled" }
+            } else if start_uninstall {
+                "gui-uninstall"
+            } else {
+                "gui-install"
+            };
+            let errs: Vec<String> = error_text.into_iter().collect();
+            let mut details: Vec<(&str, String)> = Vec::new();
+            details.push(("reboot_requested", reboot.to_string()));
+            details.push(("log_path", win32::log_file_path().display().to_string()));
+            if let Some(ref rep) = install_report {
+                details.push(("reboot_required", rep.reboot_required.to_string()));
+                details.push(("installed_components", rep.installed_components.join("; ")));
+            }
+            ofd_core::cli::write_json_report(Some(rp), mode, finished_ok && !had_error, code, &driver_ver, &details, &errs);
         }
         if reboot {
             win32::reboot_system_now();
         }
-        if had_error { 1 } else { msg.wParam as i32 }
+        code
     }
 }
 
@@ -301,6 +316,22 @@ fn rescale_cat_for_dpi(st: &mut AppState, prev_dpi: i32, next_dpi: i32) {
         s.tx *= ratio;
         s.ty *= ratio;
     }
+    if let Some(ref mut caught) = st.cat.caught {
+        caught.vx *= ratio;
+        caught.vy *= ratio;
+        for nx in &mut caught.nodes_x {
+            *nx *= ratio;
+        }
+        for ny in &mut caught.nodes_y {
+            *ny *= ratio;
+        }
+    }
+    for h in &mut st.cat.hearts {
+        h.x *= ratio;
+        h.y *= ratio;
+        h.vx *= ratio;
+        h.vy *= ratio;
+    }
 }
 
 unsafe fn recenter_and_fit_window(hwnd: HWND, state_ptr: *mut AppState, raw_dpi_hint: i32, force_center: bool) {
@@ -308,32 +339,51 @@ unsafe fn recenter_and_fit_window(hwnd: HWND, state_ptr: *mut AppState, raw_dpi_
     let raw_dpi = if raw_dpi_hint > 0 {
         raw_dpi_hint
     } else {
-        GetDpiForWindow(hwnd) as i32
+        ofd_core::gdi_shared::get_dpi_for_window(hwnd)
     };
     let next_dpi = clamp_dpi_to_work(raw_dpi, work_rc);
+    let mut cur_wr = RECT::default();
+    let has_wr = !force_center && GetWindowRect(hwnd, &mut cur_wr) != 0;
     let pos_update = {
         let st = &mut *state_ptr;
-        let work_changed = work_rc.w() != st.last_work_w || work_rc.h() != st.last_work_h;
-        if force_center || work_changed || next_dpi != st.dpi {
-            let prev_dpi = st.dpi;
-            st.dpi = next_dpi;
-            rescale_cat_for_dpi(st, prev_dpi, next_dpi);
-            st.last_work_w = work_rc.w();
-            st.last_work_h = work_rc.h();
-            let ww = st.s(900);
-            let wh = st.s(580);
-            if !st.cat.rain_init {
-                let dg = DeskGeometry::for_sidebar(st.s(284), wh.max(st.s(420)), st.dpi, st.s(22), st.s(10));
-                st.cat.x = dg.sleep_x;
-                st.cat.y = dg.sleep_y;
-                st.cat.hop_from_x = dg.sleep_x;
-                st.cat.hop_from_y = dg.sleep_y;
-            }
-            let wx = work_rc.left + ((work_rc.w() - ww) / 2).max(0);
-            let wy = work_rc.top + ((work_rc.h() - wh) / 2).max(0);
-            Some((wx, wy, ww, wh))
-        } else {
+        // Skip temporary MSBDA display-bounce resizes mid-install so dragged window & DPI never jump erratically.
+        if !force_center && matches!(st.screen, Screen::Installing | Screen::Uninstalling) && raw_dpi_hint == 0 {
             None
+        } else {
+            let work_changed = work_rc.w() != st.last_work_w || work_rc.h() != st.last_work_h;
+            if force_center || work_changed || next_dpi != st.dpi {
+                let prev_dpi = st.dpi;
+                st.dpi = next_dpi;
+                rescale_cat_for_dpi(st, prev_dpi, next_dpi);
+                st.last_work_w = work_rc.w();
+                st.last_work_h = work_rc.h();
+                let ww = st.s(900).min(work_rc.w().max(320));
+                let wh = st.s(580).min(work_rc.h().max(240));
+                if !st.cat.rain_init {
+                    let dg = DeskGeometry::for_sidebar(st.s(284), wh.max(st.s(420)), st.dpi, st.s(22), st.s(10));
+                    st.cat.x = dg.sleep_x;
+                    st.cat.y = dg.sleep_y;
+                    st.cat.hop_from_x = dg.sleep_x;
+                    st.cat.hop_from_y = dg.sleep_y;
+                }
+                let (wx, wy) = if !force_center && has_wr {
+                    let max_x = (work_rc.right - ww).max(work_rc.left);
+                    let max_y = (work_rc.bottom - wh).max(work_rc.top);
+                    (cur_wr.left.clamp(work_rc.left, max_x), cur_wr.top.clamp(work_rc.top, max_y))
+                } else {
+                    (
+                        work_rc.left + ((work_rc.w() - ww) / 2).max(0),
+                        work_rc.top + ((work_rc.h() - wh) / 2).max(0),
+                    )
+                };
+                if !force_center && has_wr && wx == cur_wr.left && wy == cur_wr.top && ww == cur_wr.w() && wh == cur_wr.h() {
+                    None
+                } else {
+                    Some((wx, wy, ww, wh))
+                }
+            } else {
+                None
+            }
         }
     };
     if let Some((wx, wy, ww, wh)) = pos_update {
@@ -397,21 +447,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
         }
         WM_DPICHANGED => {
             let new_dpi = (wparam & 0xFFFF) as i32;
-            let work_rc = get_monitor_work_area(hwnd);
-            let clamped = clamp_dpi_to_work(new_dpi, work_rc);
-            if clamped != new_dpi {
-                recenter_and_fit_window(hwnd, state_ptr, new_dpi, true);
-            } else if new_dpi > 0 {
+            if new_dpi > 0 {
+                let suggested = &*(lparam as *const RECT);
+                let work_rc = ofd_core::gdi_shared::get_monitor_work_area_for_rect(hwnd, suggested);
+                let eff_dpi = clamp_dpi_to_work(new_dpi, work_rc);
                 let (wx, wy, ww, wh) = {
                     let st = &mut *state_ptr;
                     let prev_dpi = st.dpi;
-                    st.dpi = new_dpi;
-                    rescale_cat_for_dpi(st, prev_dpi, new_dpi);
+                    st.dpi = eff_dpi;
+                    rescale_cat_for_dpi(st, prev_dpi, eff_dpi);
                     st.last_work_w = work_rc.w();
                     st.last_work_h = work_rc.h();
-                    let ww = st.s(900);
-                    let wh = st.s(580);
-                    let suggested = &*(lparam as *const RECT);
+                    let ww = st.s(900).min(work_rc.w().max(320));
+                    let wh = st.s(580).min(work_rc.h().max(240));
                     let max_x = (work_rc.right - ww).max(work_rc.left);
                     let max_y = (work_rc.bottom - wh).max(work_rc.top);
                     let wx = suggested.left.clamp(work_rc.left, max_x);
@@ -499,18 +547,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                         st.dots_hover_idx = hover_dot;
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
-                    (false, false)
+                    (!matches!(hit, HitId::None), false)
                 }
             };
-            if handled && need_update {
+            if need_update {
                 UpdateWindow(hwnd);
+            } else if handled {
+                ofd_core::gdi_shared::track_mouse_leave(hwnd);
             }
             0
+        }
+        0x02A3 /* WM_MOUSELEAVE */ | 0x00A0 /* WM_NCMOUSEMOVE */ => {
+            let st = &mut *state_ptr;
+            if !st.dots_dragging && !st.swipe_active && (!matches!(st.hover, HitId::None) || st.dots_hover_idx.is_some()) {
+                st.hover = HitId::None;
+                st.dots_hover_idx = None;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            if msg == 0x00A0 {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            } else {
+                0
+            }
         }
         WM_LBUTTONDOWN => {
             let x = (lparam as i16) as i32;
             let y = ((lparam >> 16) as i16) as i32;
-            enum ClickAct { None, Capture, Destroy }
+            enum ClickAct { None, Capture, Minimize, Destroy }
             let act = {
                 let st = &mut *state_ptr;
                 let hit = hit_test(&st.hits, x, y);
@@ -535,10 +598,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     let cx = st.cat.x;
                     let cy = st.cat.y + st.cat.jump_y - (st.s(18) as f64);
                     if ((x as f64) - cx).hypot((y as f64) - cy) <= (st.s(46) as f64) {
-                        poke_cat(hwnd, st);
+                        poke_cat(st);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                     ClickAct::None
+                } else if hit == HitId::BtnWinMin {
+                    ClickAct::Minimize
                 } else if handle_click(hwnd, st, hit) {
                     ClickAct::Destroy
                 } else {
@@ -547,6 +612,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
             };
             match act {
                 ClickAct::Capture => { SetCapture(hwnd); }
+                ClickAct::Minimize => { ShowWindow(hwnd, SW_MINIMIZE); }
                 ClickAct::Destroy => { DestroyWindow(hwnd); }
                 ClickAct::None => {}
             }
@@ -623,14 +689,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     match st.screen {
                         Screen::Components => { should_destroy = handle_click(hwnd, st, HitId::BtnInstall); }
                         Screen::UninstallConfirm => { should_destroy = handle_click(hwnd, st, HitId::BtnUninstallConfirm); }
-                        Screen::Done => { should_destroy = handle_click(hwnd, st, HitId::BtnDonePrimary); }
-                        Screen::UninstallDone => {
-                            let hit = if st.uninstall_reboot && st.error_text.is_none() {
-                                HitId::BtnDonePrimary
-                            } else {
+                        Screen::Done => {
+                            let needs_reboot = st.install_report.as_ref().map(|r| r.reboot_required).unwrap_or(false);
+                            let hit = if st.error_text.is_some() || needs_reboot {
                                 HitId::BtnDoneClose
+                            } else {
+                                HitId::BtnDonePrimary
                             };
                             should_destroy = handle_click(hwnd, st, hit);
+                        }
+                        Screen::UninstallDone => {
+                            should_destroy = handle_click(hwnd, st, HitId::BtnDoneClose);
                         }
                         Screen::Installing | Screen::Uninstalling => {}
                     }
@@ -699,12 +768,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
             let st = &mut *state_ptr;
             st.window_alive.store(false, Ordering::Release);
             st.fonts.clear();
-            if !st.backbuf_bmp.is_null() {
-                DeleteObject(st.backbuf_bmp as HGDIOBJ);
-                st.backbuf_bmp = std::ptr::null_mut();
-                st.backbuf_w = 0;
-                st.backbuf_h = 0;
-            }
+            st.backbuf.clear();
             KillTimer(hwnd, TIMER_SLIDE);
             KillTimer(hwnd, TIMER_POLL);
             KillTimer(hwnd, TIMER_CRT);
@@ -740,16 +804,19 @@ unsafe fn handle_click(hwnd: HWND, st: &mut AppState, hit: HitId) -> bool {
             let live_txt = win32::get_live_log_text();
             if win32::set_clipboard_unicode(hwnd, &live_txt) {
                 st.copied_until_ms = win32::tick_count().saturating_add(2000);
+            } else {
+                win32::show_error_box(
+                    "openfrankendriver",
+                    tr("Не удалось скопировать лог в буфер обмена.", "Failed to copy log to clipboard."),
+                );
             }
         }
         HitId::BtnGitHub => {
-            let op = to_wide("open");
-            let url = to_wide("https://github.com/lnp/OpenFrankenDriver");
-            ShellExecuteW(hwnd, op.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOW);
+            win32::open_url_external("https://github.com/lnp/OpenFrankenDriver");
             return false;
         }
         HitId::BtnWinMin => {
-            ShowWindow(hwnd, SW_MINIMIZE);
+            // Handled outside `&mut AppState` in WM_LBUTTONDOWN to avoid re-entrant aliasing on ShowWindow.
             return false;
         }
         HitId::BtnWinClose => {
@@ -779,7 +846,7 @@ unsafe fn handle_click(hwnd: HWND, st: &mut AppState, hit: HitId) -> bool {
             }
         }
         HitId::ChkVcpp => {
-            if st.avail.vcpp {
+            if st.avail.vcpp && !(st.sys.vc_x64_ok && st.sys.vc_x86_ok) {
                 st.opts.install_vcpp = !st.opts.install_vcpp;
             }
         }
@@ -790,14 +857,8 @@ unsafe fn handle_click(hwnd: HWND, st: &mut AppState, hit: HitId) -> bool {
         }
         HitId::ChkClean => st.opts.clean_install = !st.opts.clean_install,
         HitId::ChkBlockWu => st.opts.block_wu = !st.opts.block_wu,
-        HitId::BtnCancel => {
+        HitId::BtnCancel | HitId::BtnUninstallBack => {
             return true;
-        }
-        HitId::BtnUninstallBack => {
-            if st.started_in_uninstall {
-                return true;
-            }
-            st.screen = Screen::Components;
         }
         HitId::BtnInstall => {
             start_install_worker(hwnd, st);
@@ -937,6 +998,7 @@ unsafe fn start_uninstall_worker(hwnd: HWND, st: &mut AppState) {
     }
 
     let hwnd_val = hwnd as usize;
+    let meta = st.meta.clone();
     let worker = Arc::clone(&st.worker);
     let alive = Arc::clone(&st.window_alive);
 
@@ -944,13 +1006,29 @@ unsafe fn start_uninstall_worker(hwnd: HWND, st: &mut AppState) {
         let w_cb = Arc::clone(&worker);
         let alive_cb = Arc::clone(&alive);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            uninstaller::run_uninstall(move |pct, text| {
-                let elapsed_s = win32::tick_count().saturating_sub(start_ms) / 1000;
+            let last_tok = std::cell::Cell::new("");
+            uninstaller::run_uninstall_with_meta(&meta, move |pct, text| {
+                let tok = if pct <= 15 {
+                    "UNINST:STOP_SVC"
+                } else if pct <= 30 {
+                    "UNINST:NVCPL"
+                } else if pct <= 50 {
+                    "UNINST:PHYSX"
+                } else if pct <= 75 {
+                    "UNINST:PNPUTIL"
+                } else if pct < 100 {
+                    "UNINST:CLEANUP"
+                } else {
+                    "UNINST:DONE"
+                };
                 {
                     let mut g = w_cb.lock().unwrap_or_else(|e| e.into_inner());
                     g.percent = pct;
                     g.status = text.to_string();
-                    g.crt_lines.push(format!("{:02}:{:02} {}", elapsed_s / 60, elapsed_s % 60, text));
+                    if last_tok.get() != tok {
+                        last_tok.set(tok);
+                        g.crt_lines.push(tok.to_string());
+                    }
                 }
                 if alive_cb.load(Ordering::Acquire) {
                     PostMessageW(hwnd_val as HWND, WM_APP_WORKER, 0, 0);
@@ -1041,7 +1119,7 @@ unsafe fn poll_worker(hwnd: HWND, state_ptr: *mut AppState) {
 
 fn format_elapsed(st: &AppState) -> String {
     let Some(start) = st.install_start_ms else {
-        return "00:00".to_string();
+        return "CRT LOG".to_string();
     };
     let end = st.install_end_ms.unwrap_or_else(win32::tick_count);
     let secs = end.saturating_sub(start) / 1000;
@@ -1054,43 +1132,22 @@ unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC, st: &mut AppState) {
     let cw = cr.w().max(1);
     let ch = cr.h().max(1);
 
-    let mem = CreateCompatibleDC(hdc_screen);
-    if mem.is_null() {
-        return;
+    let mut backbuf = std::mem::take(&mut st.backbuf);
+    let painted = backbuf.paint_frame(hdc_screen, cw, ch, |mem| {
+        st.hits.clear();
+        fill_rect(mem, cr, COL_BG);
+
+        let sb_w = st.s(284);
+        let sb_h = ch.max(st.s(420));
+        paint_header(mem, st, sb_w, cw);
+        paint_sidebar(mem, st, sb_w, sb_h);
+        paint_content(mem, st, sb_w, cw, ch);
+        draw_square_border(mem, cr, COL_OUTER_BORDER);
+    });
+    st.backbuf = backbuf;
+    if painted {
+        st.last_paint_ms = win32::tick_count();
     }
-    if st.backbuf_bmp.is_null() || st.backbuf_w != cw || st.backbuf_h != ch {
-        if !st.backbuf_bmp.is_null() {
-            DeleteObject(st.backbuf_bmp as HGDIOBJ);
-            st.backbuf_bmp = std::ptr::null_mut();
-            st.backbuf_w = 0;
-            st.backbuf_h = 0;
-        }
-        let fresh = CreateCompatibleBitmap(hdc_screen, cw, ch);
-        if fresh.is_null() {
-            DeleteDC(mem);
-            return;
-        }
-        st.backbuf_bmp = fresh;
-        st.backbuf_w = cw;
-        st.backbuf_h = ch;
-    }
-    let old_bmp = SelectObject(mem, st.backbuf_bmp as HGDIOBJ);
-    SetBkMode(mem, TRANSPARENT);
-
-    st.hits.clear();
-    fill_rect(mem, cr, COL_BG);
-
-    let sb_w = st.s(284);
-    let sb_h = ch.max(st.s(420));
-    paint_header(mem, st, sb_w, cw);
-    paint_sidebar(mem, st, sb_w, sb_h);
-    paint_content(mem, st, sb_w, cw, ch);
-    draw_square_border(mem, cr, COL_OUTER_BORDER);
-
-    BitBlt(hdc_screen, 0, 0, cw, ch, mem, 0, 0, 0x00CC_0020 /* SRCCOPY */);
-    st.last_paint_ms = win32::tick_count();
-    SelectObject(mem, old_bmp);
-    DeleteDC(mem);
 }
 
 unsafe fn paint_header(hdc: HDC, st: &mut AppState, sb_w: i32, cw: i32) {
@@ -1128,19 +1185,13 @@ unsafe fn paint_header(hdc: HDC, st: &mut AppState, sb_w: i32, cw: i32) {
         COL_RED
     };
     fill_rect(hdc, close_rc, close_bg);
-    {
-        let pen = CreatePen(PS_SOLID, st.s(2).max(1), if lock_close { COL_MUTED } else { COL_TEXT });
-        let op = SelectObject(hdc, pen as HGDIOBJ);
-        let mx = (close_rc.left + close_rc.right) / 2;
-        let my = (close_rc.top + close_rc.bottom) / 2;
-        let d = st.s(5);
-        MoveToEx(hdc, mx - d, my - d, std::ptr::null_mut());
-        LineTo(hdc, mx + d + 1, my + d + 1);
-        MoveToEx(hdc, mx + d, my - d, std::ptr::null_mut());
-        LineTo(hdc, mx - d - 1, my + d + 1);
-        SelectObject(hdc, op);
-        DeleteObject(pen as HGDIOBJ);
-    }
+    ofd_core::gdi_shared::draw_close_x_glyph(
+        hdc,
+        close_rc,
+        st.s(5),
+        st.s(2).max(1),
+        if lock_close { COL_MUTED } else { COL_TEXT },
+    );
     st.hits.push(HitRect {
         id: if lock_close { HitId::DisabledClose } else { HitId::BtnWinClose },
         rect: close_rc,

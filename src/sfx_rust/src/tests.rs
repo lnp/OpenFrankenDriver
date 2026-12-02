@@ -142,9 +142,7 @@ fn safe_join_blocks_reserved_names_and_ads_and_rejects_truncated_7z() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-#[ignore]
-fn render_sfx_03e_screenshot() {
+fn render_sfx_frame_to_vec(cw: i32, ch: i32) -> Vec<u8> {
     extern "system" {
         fn GetDC(hwnd: HWND) -> HDC;
         fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
@@ -159,8 +157,6 @@ fn render_sfx_03e_screenshot() {
         fn GdiFlush() -> i32;
     }
 
-    let cw = 520i32;
-    let ch = 156i32;
     let mut rec = VecDeque::new();
     rec.push_back(r"Display.Driver\nv_dispi.inf".to_string());
     rec.push_back(r"Display.Driver\nvwgf2umx.dll".to_string());
@@ -172,23 +168,20 @@ fn render_sfx_03e_screenshot() {
         total_bytes: AtomicU64::new(645 * 1024 * 1024),
         cancel: AtomicBool::new(false),
         done: AtomicBool::new(false),
-        succeeded: AtomicBool::new(false),
         window_alive: AtomicBool::new(true),
     });
     let mut st = AppState {
         install_dir_str: r"C:\NVIDIA\OpenFrankenDriver\621.40".to_string(),
         dpi: 96,
         font_dpi: 0,
-        cached_fonts: [std::ptr::null_mut(); 4],
+        cached_fonts: [std::ptr::null_mut(); 3],
         last_work_w: 0,
         last_work_h: 0,
         hover_close: false,
         close_rect: RECT::default(),
         started_at: Instant::now(),
         shared,
-        backbuf_bmp: std::ptr::null_mut(),
-        backbuf_w: 0,
-        backbuf_h: 0,
+        backbuf: Default::default(),
     };
 
     unsafe {
@@ -220,35 +213,53 @@ fn render_sfx_03e_screenshot() {
         GdiFlush();
 
         let px_bytes = (cw * ch * 4) as usize;
-        let file_size = 54 + px_bytes;
-        let mut buf = Vec::with_capacity(file_size);
-        buf.extend_from_slice(b"BM");
-        buf.extend_from_slice(&(file_size as u32).to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&54u32.to_le_bytes());
-        buf.extend_from_slice(&40u32.to_le_bytes());
-        buf.extend_from_slice(&cw.to_le_bytes());
-        buf.extend_from_slice(&(-ch).to_le_bytes());
-        buf.extend_from_slice(&1u16.to_le_bytes());
-        buf.extend_from_slice(&32u16.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&(px_bytes as u32).to_le_bytes());
-        buf.extend_from_slice(&0i32.to_le_bytes());
-        buf.extend_from_slice(&0i32.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(std::slice::from_raw_parts(bits_ptr as *const u8, px_bytes));
-        let out_dir = std::env::var_os("OFD_SCREENSHOT_OUT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("ofd_screenshots"));
-        let _ = fs::create_dir_all(&out_dir);
-        fs::write(out_dir.join("sfx_03e.bmp"), &buf).unwrap();
+        let out = std::slice::from_raw_parts(bits_ptr as *const u8, px_bytes).to_vec();
 
         SelectObject(mem, old_bmp);
         DeleteObject(dib as HGDIOBJ);
         DeleteDC(mem);
         ReleaseDC(std::ptr::null_mut(), scr_dc);
+        out
     }
+}
+
+#[test]
+fn sfx_ui_renders_progress_frame_to_memory_dc() {
+    let px = render_sfx_frame_to_vec(520, 156);
+    assert_eq!(px.len(), 520 * 156 * 4);
+    assert!(px.iter().any(|&b| b != 0), "rendered SFX frame must contain non-zero pixels");
+}
+
+#[test]
+#[ignore]
+fn render_sfx_03e_screenshot() {
+    let cw = 520i32;
+    let ch = 156i32;
+    let raw = render_sfx_frame_to_vec(cw, ch);
+    let px_bytes = raw.len();
+    let file_size = 54 + px_bytes;
+    let mut buf = Vec::with_capacity(file_size);
+    buf.extend_from_slice(b"BM");
+    buf.extend_from_slice(&(file_size as u32).to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&54u32.to_le_bytes());
+    buf.extend_from_slice(&40u32.to_le_bytes());
+    buf.extend_from_slice(&cw.to_le_bytes());
+    buf.extend_from_slice(&(-ch).to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&32u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&(px_bytes as u32).to_le_bytes());
+    buf.extend_from_slice(&0i32.to_le_bytes());
+    buf.extend_from_slice(&0i32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&raw);
+    let out_dir = std::env::var_os("OFD_SCREENSHOT_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("ofd_screenshots"));
+    let _ = fs::create_dir_all(&out_dir);
+    fs::write(out_dir.join("sfx_03e.bmp"), &buf).unwrap();
 }
 
 #[test]
@@ -430,6 +441,8 @@ fn sfx_cli_guard_rejects_setup_only_dev_flags_and_allows_runtime_flags() {
     for conflicting_args in [
         vec!["--clean".to_string(), "--uninstall".to_string()],
         vec!["--verify-installed".to_string(), "--uninstall".to_string()],
+        vec!["--verify".to_string(), "--uninstall".to_string()],
+        vec!["--verify".to_string(), "--dry-run".to_string()],
         vec!["--nvpi".to_string(), "--no-nvpi".to_string()],
     ] {
         let cli = ofd_core::cli::parse_cli_args(&conflicting_args, true);

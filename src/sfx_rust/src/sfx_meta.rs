@@ -179,7 +179,11 @@ pub fn inspect_sfx_exe(exe_path: &Path) -> Result<SfxMeta, String> {
             } else if let Some(d) = line.strip_prefix("install_dir=") {
                 let expanded = expand_system_drive(d.trim());
                 if !expanded.is_empty() {
-                    explicit_dir = Some(PathBuf::from(expanded));
+                    let p = PathBuf::from(&expanded);
+                    let has_parent = p.components().any(|c| matches!(c, std::path::Component::ParentDir));
+                    if p.is_absolute() && !has_parent {
+                        explicit_dir = Some(p);
+                    }
                 }
             }
         }

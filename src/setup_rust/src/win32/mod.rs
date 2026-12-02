@@ -21,8 +21,8 @@ pub use ofd_core::win_types::to_wide;
 use ffi::*;
 
 pub use devnode::{
-    active_nvidia_display_version, check_and_fix_msi_interrupt_mode,
-    check_nvidia_gpu_devnode_status, enum_pci_nvidia_devices, has_active_nvidia_display_driver,
+    active_nvidia_display_state, check_and_fix_msi_interrupt_mode,
+    check_nvidia_gpu_devnode_status, enum_pci_nvidia_devices, EnumDevice,
     read_windows_diag_info, remove_dangling_root_devices, remove_phantom_nvidia_devices,
     resolve_driver_store_location, uninstall_msi_by_upgrade_codes,
 };
@@ -42,15 +42,17 @@ pub use registry::{
     reg_set_expand_string, reg_set_multi_sz, reg_set_string, reg_value_exists,
 };
 
-pub fn show_error_box(title: &str, msg: &str) {
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            to_wide(msg).as_ptr(),
-            to_wide(title).as_ptr(),
-            0x0000_0010, /* MB_OK | MB_ICONERROR */
-        );
+pub use ofd_core::gdi_shared::show_error_box;
+
+/// Open an external URL without inheriting admin rights directly into a browser child when possible
+/// (Explorer delegates URL launch at desktop user integrity level).
+pub fn open_url_external(url: &str) {
+    let explorer = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()))
+        .join("explorer.exe");
+    if explorer.is_file() && std::process::Command::new(&explorer).arg(url).spawn().is_ok() {
+        return;
     }
+    let _ = std::process::Command::new("cmd").args(["/c", "start", "", url]).spawn();
 }
 
 /// Copy UTF-8 string to Windows Clipboard as CF_UNICODETEXT (CRLF normalized).
@@ -65,7 +67,15 @@ pub fn set_clipboard_unicode(hwnd: HWND, text: &str) -> bool {
     const CF_UNICODETEXT: u32 = 13;
 
     unsafe {
-        if OpenClipboard(hwnd) == 0 && OpenClipboard(std::ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(hwnd) != 0 || OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !opened {
             return false;
         }
         EmptyClipboard();
@@ -120,11 +130,11 @@ pub fn program_files_x86() -> PathBuf {
 
 pub fn sh_notify_path(path: &Path) {
     let w = to_wide(&path.to_string_lossy());
-    unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, w.as_ptr() as *const c_void, std::ptr::null()) };
+    unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, w.as_ptr() as *const c_void, std::ptr::null()) };
 }
 
 pub fn sh_notify_assoc_changed() {
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, std::ptr::null(), std::ptr::null()) };
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, std::ptr::null(), std::ptr::null()) };
 }
 
 pub fn broadcast_env_change() {
@@ -328,7 +338,10 @@ pub fn verify_package_cer_and_thumbprint(cer_path: &Path, catalog_path: &Path) -
             }
         }
     }
-    if catalog_path.is_file() {
+    if !catalog_path.as_os_str().is_empty() {
+        if !catalog_path.is_file() {
+            return Err(format!("Catalog file is missing: {}", catalog_path.display()));
+        }
         let cat_certs = collect_pkcs7_cert_sha1s(catalog_path).ok_or_else(|| {
             format!(
                 "Catalog signature is missing or invalid: {}",

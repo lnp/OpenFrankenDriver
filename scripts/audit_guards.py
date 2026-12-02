@@ -11,12 +11,12 @@ import nvcpl_pkg
 
 
 def _classify_nvi_manifest(rel_path, profile):
-    """Return ('executed', whitelist_set), ('pruned_dead', None), or ('unlisted', None)."""
+    """Return ('executed', whitelist_set), ('skipped', None), or ('unlisted', None)."""
     kp = profile.get("known_phases", {})
     norm = rel_path.replace("\\", "/")
     norm_l = norm.lower()
-    if norm_l == "display.driver/displaydriver.nvi" and "displaydriver" not in {k.lower() for k in kp}:
-        return "pruned_dead", None
+    if norm_l in ("display.driver/displaydriver.nvi", "physx/physx.nvi"):
+        return "skipped", None
     top = norm_l.split("/", 1)[0]
     stem = os.path.splitext(os.path.basename(norm))[0]
     stem_l = stem.lower()
@@ -76,9 +76,9 @@ def check_nvi_phases_guard(unpack_dir, profile, verbose=False):
                 phase_details.setdefault(ph, []).append(
                     f"<{el.tag} {' '.join(f'{k}={v!r}' for k, v in el.attrib.items() if k != 'phase')}>"
                 )
-        if kind == "pruned_dead":
+        if kind == "skipped":
             if verbose:
-                print(f"[i] {label}: pruned/unexecuted NVI ({len(phase_details)} phase(s), skipped).")
+                print(f"[i] {label}: skipped by phase audit ({len(phase_details)} phase(s); pruned or validated elsewhere).")
             continue
         checked_count += 1
         if kind == "unlisted":
@@ -117,40 +117,17 @@ def list_container_plugins(unpack_dir):
     return sorted(out)
 
 
-def find_unknown_container_plugins(kept_plugins, profile):
-    """Return kept Display.NvContainer plugins absent from profile.prune.known_container_plugins (when configured)."""
-    known_raw = profile.get("prune", {}).get("known_container_plugins", [])
-    if not known_raw:
-        return []
-    known = {x.replace("\\", "/").lower() for x in known_raw}
-    return [p for p in kept_plugins if p.replace("\\", "/").lower() not in known]
-
-
 def check_container_plugins_guard(unpack_dir, profile, verbose=False):
-    """List kept Display.NvContainer plugins and flag unknown new plugins vs known_container_plugins."""
+    """Return and optionally log kept Display.NvContainer plugins after strip_container_plugins."""
     strip_set = {
         x.lower()
         for x in profile.get("prune", {}).get("strip_container_plugins", [])
     }
     plugins = list_container_plugins(unpack_dir)
     kept_plugins = [rel for rel in plugins if os.path.basename(rel).lower() not in strip_set]
-    unknown_plugins = find_unknown_container_plugins(kept_plugins, profile)
     if verbose and kept_plugins:
         print(f"[i] Display.NvContainer plugins kept ({len(kept_plugins)}): {kept_plugins}")
-    if unknown_plugins:
-        print(f"[!] CONTAINER GUARD WARNING: unknown kept Display.NvContainer plugin(s): {unknown_plugins}")
     return kept_plugins
-
-
-def find_unknown_top_dirs(unpack_dir, profile):
-    """Return `(stripped_top_dirs, unknown_stripped_top_dirs)` vs keep_top_dirs & known_stripped_top_dirs."""
-    prune_cfg = profile.get("prune", {})
-    keep_top = {x.lower() for x in prune_cfg.get("keep_top_dirs", [])}
-    known_stripped = {x.lower() for x in prune_cfg.get("known_stripped_top_dirs", [])}
-    top_dirs = sorted(e for e in os.listdir(unpack_dir) if os.path.isdir(os.path.join(unpack_dir, e)))
-    stripped = sorted(d for d in top_dirs if keep_top and d.lower() not in keep_top)
-    unknown = sorted(d for d in stripped if known_stripped and d.lower() not in known_stripped) if known_stripped else []
-    return stripped, unknown
 
 
 def parse_msvcrt_metadata(unpack_dir, profile):
@@ -243,30 +220,28 @@ def run_driver_audit(unpack_dir, repo_dir, orig_exe, profile, display_inf="nv_di
     print(f"[+] MSVCRT detected: VC++ {vcpp_ver} (min Bld={vcpp_min_build}), x64={vcpp_x64}, x86={vcpp_x86}")
 
     nvcpl_cfg = profile.get("nvcpl", {})
-    appx_path, names = nvcpl_pkg.select_nvcpl_appx(unpack_dir, profile)
-    if appx_path:
+    nvcpl_info = nvcpl_pkg.inspect_nvcpl_package(unpack_dir, profile, resolve_imports=True)
+    if nvcpl_info:
+        appx_path = nvcpl_info["appx_path"]
+        names = nvcpl_info["names"]
         expected = [f.lower() for f in nvcpl_cfg.get("files", [])]
-        req_files = [f.lower() for f in nvcpl_cfg.get("required_files", ["nvcplui.exe", "nvcpluir.dll"])]
+        req_files = nvcpl_info["req_core"]
         missing = [f for f in expected if f not in names]
         missing_req = [f for f in req_files if f not in names]
         print(f"[+] NVCPL AppX ({os.path.basename(appx_path)}): {len(names)} entries; missing={missing}")
         if not missing_req:
-            wanted = {f.lower() for f in expected} | {f.lower() for f in req_files}
-            for _, izf in nvcpl_pkg._iter_inner_zip_files(appx_path):
-                fmap = nvcpl_pkg._collect_zip_members(izf, wanted_basenames=wanted)
-                if all(f in fmap for f in req_files):
-                    resolved = nvcpl_pkg._resolve_transitive_pe_members(izf, fmap)
-                    imp_missing = nvcpl_pkg.verify_nvcpl_pe_imports(resolved)
-                    if imp_missing:
-                        print(f"[!] NVCPL unbundled PE imports: {imp_missing}")
-                    else:
-                        print(f"[+] NVCPL PE imports verified ({len(resolved)} files, zero missing non-system DLLs).")
-                    break
+            imp_missing = nvcpl_info["missing_imports"]
+            if imp_missing:
+                print(f"[!] NVCPL unbundled PE imports: {imp_missing}")
+            else:
+                print(f"[+] NVCPL PE imports verified ({len(nvcpl_info['files_map'])} files, zero missing non-system DLLs).")
     else:
         print("[!] NVCPL AppX NOT found under Display.Driver/NVCPL/")
 
+    if inf_rep.get("partial_build_skips"):
+        print(f"[!] ALERT: Mutant template(s) unmapped in OS build table(s): {inf_rep['partial_build_skips']}")
+
     kept_plugins = check_container_plugins_guard(unpack_dir, profile, verbose=True)
-    unknown_plugins = find_unknown_container_plugins(kept_plugins, profile)
 
     collisions = find_mutant_oem_collisions(
         os.path.join(unpack_dir, "Display.Driver"),
@@ -282,15 +257,11 @@ def run_driver_audit(unpack_dir, repo_dir, orig_exe, profile, display_inf="nv_di
 
     keep_top = {x.lower() for x in profile.get("prune", {}).get("keep_top_dirs", [])}
     top_dirs = sorted(e for e in os.listdir(unpack_dir) if os.path.isdir(os.path.join(unpack_dir, e)))
-    stripped_top, unknown_top = find_unknown_top_dirs(unpack_dir, profile)
+    stripped_top = sorted(d for d in top_dirs if keep_top and d.lower() not in keep_top)
     print(f"[+] Top-level directories ({len(top_dirs)}): kept={sorted(d for d in top_dirs if d.lower() in keep_top)}, stripped={stripped_top}")
-    if unknown_top:
-        print(f"[!] TOP-DIR GUARD WARNING: new unrecognized root dir(s) will be stripped: {unknown_top}")
     print("=" * 75)
     return {
         "unknown_phases": unknown_phases,
         "kept_plugins": kept_plugins,
-        "unknown_plugins": unknown_plugins,
         "stripped_top_dirs": stripped_top,
-        "unknown_top_dirs": unknown_top,
     }

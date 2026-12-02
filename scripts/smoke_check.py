@@ -10,6 +10,7 @@ import tempfile
 import audit_guards
 import inf_utils
 import rust_build
+import signing
 
 
 def verify_signed_with_cer_fallback(cmd, artifact_label, target_file, cer_path):
@@ -25,18 +26,10 @@ def verify_signed_with_cer_fallback(cmd, artifact_label, target_file, cer_path):
     )
     if not (is_untrusted_root and cer_path and os.path.isfile(cer_path)):
         raise RuntimeError(f"Beta smoke check failed: {artifact_label}!\n{detail}")
-    t_q = target_file.replace("'", "''")
-    c_q = cer_path.replace("'", "''")
-    ps = (
-        f"$cer = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{c_q}'); "
-        f"$sig = Get-AuthenticodeSignature -FilePath '{t_q}'; "
-        "if (-not $sig.SignerCertificate) { throw 'No Authenticode signer certificate' }; "
-        "if ($sig.Status -eq 'HashMismatch' -or $sig.Status -eq 'NotSigned') { throw \"Invalid signature status: $($sig.Status)\" }; "
-        "if ($sig.SignerCertificate.Thumbprint -ne $cer.Thumbprint) { throw \"Signer thumbprint mismatch: $($sig.SignerCertificate.Thumbprint) != $($cer.Thumbprint)\" }"
-    )
-    fb = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
-    if fb.returncode != 0:
-        raise RuntimeError(f"Beta smoke check failed: {artifact_label}!\n{detail}\n{(fb.stderr or fb.stdout).strip()}")
+    try:
+        signing.verify_authenticode_thumbprint(target_file, cer_path)
+    except RuntimeError as exc:
+        raise RuntimeError(f"Beta smoke check failed: {artifact_label}!\n{detail}\n{exc}") from exc
 
 
 def _find_source_or_compressed(full_path):
@@ -57,11 +50,14 @@ def _find_source_or_compressed(full_path):
     return False
 
 
-def _verify_inf_source_files_exist(base_dir, inf_path):
+def _verify_inf_source_files_exist(base_dir, inf_path, preloaded=None):
     """Verify every SourceDisksFiles, CopyFiles, and CopyINF target inside an INF resolves cleanly."""
-    lines, _ = inf_utils.read_inf_lines_auto(inf_path)
+    if preloaded is not None:
+        lines, sections = preloaded
+    else:
+        lines, _ = inf_utils.read_inf_lines_auto(inf_path)
+        sections = inf_utils.parse_inf_sections(lines)
     inf_label = os.path.basename(inf_path)
-    sections = inf_utils.parse_inf_sections(lines)
 
     sdf_names = set()
     copy_sections = set()
@@ -163,6 +159,7 @@ def _verify_inf_source_files_exist(base_dir, inf_path):
             dangling_directives.append(f"AddService -> [{ssec}] (missing section)")
     if dangling_directives:
         raise RuntimeError(f"Smoke check failed: {inf_label} dangling directive refs: {dangling_directives[:10]}")
+    return sections
 
 
 def run_infverif_check(driver_dir, infverif_exe):
@@ -180,54 +177,38 @@ def run_infverif_check(driver_dir, infverif_exe):
     return len(infs)
 
 
-def run_beta_smoke_check(
-    unpack_dir,
-    signtool,
-    profile,
-    infverif=None,
-    display_inf="nv_dispi.inf",
-    catalog_file="nv_disp.cat",
-):
-    """Validate Beta payload: INFs, signed catalog, signed setup.exe, PhysX JSON, package_meta, and bloat removal."""
-    print("\n[6/8] Running pre-pack Beta Smoke Check...")
+def ensure_admin_for_headless():
+    """Raise PermissionError immediately when Windows headless CLI checks lack Administrator privileges."""
+    if os.name == "nt":
+        try:
+            admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            admin = True
+        if not admin:
+            raise PermissionError(
+                "Administrator privileges required for headless CLI smoke checks "
+                "(setup.exe and sfx_stub.exe embed requireAdministrator). "
+                "Run from an elevated terminal or pass --no-headless-smoke."
+            )
 
-    inf_path = os.path.join(unpack_dir, "Display.Driver", display_inf)
-    cdf_name = f"{os.path.splitext(catalog_file)[0]}.cdf"
-    cdf_path = os.path.join(unpack_dir, "Display.Driver", cdf_name)
-    if os.path.exists(cdf_path):
-        raise RuntimeError(f"Beta smoke check failed: temporary Display.Driver/{cdf_name} was not removed!")
 
+def _check_primary_inf_patched(inf_path, display_inf="nv_dispi.inf"):
     inf_lines_main, _ = inf_utils.read_inf_lines_auto(inf_path)
-    inf_text = "".join(inf_lines_main)
+    inf_secs_main = inf_utils.parse_inf_sections(inf_lines_main)
     has_active_rm = any(
-        re.search(r"^\s*hk[rl]\s*,[^,]*,\s*rm1457588\s*,[^,]*,\s*(?:0x0*1|1)\b", inf_utils.strip_inf_comment(ln), re.I)
-        for ln in inf_lines_main
+        re.search(r"^\s*hk[rl]\s*,[^,]*,\s*rm1457588\s*,[^,]*,\s*(?:0x0*1|1)\b", ln, re.I)
+        for rows in inf_secs_main.values()
+        for ln in rows
     )
-    if not has_active_rm or "OpenFrankenDriver" not in inf_text:
+    has_ofd_str = any("openfrankendriver" in ln.lower() for ln in inf_secs_main.get("strings", []))
+    if not has_active_rm or not (has_ofd_str or any("OpenFrankenDriver" in ln for ln in inf_lines_main)):
         raise RuntimeError(f"Beta smoke check failed: active RM1457588=1 / OpenFrankenDriver entries missing from {display_inf}!")
+    return inf_lines_main, inf_secs_main
 
-    drv_dir = os.path.join(unpack_dir, "Display.Driver")
-    checked_infs = 0
-    bad_cats = []
-    inf_catalog_pairs = []
-    for fn in sorted(os.listdir(drv_dir)):
-        if not fn.lower().endswith(".inf"):
-            continue
-        p = os.path.join(drv_dir, fn)
-        _verify_inf_source_files_exist(drv_dir, p)
-        checked_infs += 1
-        inf_lines, _ = inf_utils.read_inf_lines_auto(p)
-        inf_secs = inf_utils.parse_inf_sections(inf_lines)
-        selected_cat = inf_utils.extract_inf_catalog_file(inf_secs)
-        if selected_cat:
-            cat_full = os.path.join(drv_dir, selected_cat)
-            if not os.path.isfile(cat_full):
-                bad_cats.append((fn, selected_cat))
-            else:
-                inf_catalog_pairs.append((fn, p, cat_full))
-    if bad_cats:
-        raise RuntimeError(f"Beta smoke check failed: INF references missing CatalogFile: {bad_cats[:5]}")
 
+def _verify_non_display_infs(unpack_dir):
+    """Run static INF directive checks on kept component directories outside Display.Driver."""
+    checked = 0
     for entry in sorted(os.listdir(unpack_dir)):
         if entry.lower() == "display.driver":
             continue
@@ -238,13 +219,101 @@ def run_beta_smoke_check(
             for fn in sorted(files):
                 if fn.lower().endswith(".inf"):
                     _verify_inf_source_files_exist(root, os.path.join(root, fn))
-                    checked_infs += 1
+                    checked += 1
+    return checked
 
+
+def validate_package_infs(unpack_dir, profile, infverif=None, display_inf="nv_dispi.inf"):
+    """Fast-fail static INF directive check and optional WDK infverif.exe (run before catalog/signing)."""
+    inf_path = os.path.join(unpack_dir, "Display.Driver", display_inf)
+    inf_lines_main, inf_secs_main = _check_primary_inf_patched(inf_path, display_inf=display_inf)
+    drv_dir = os.path.join(unpack_dir, "Display.Driver")
+    checked_infs = 0
+    inf_cat_entries = []
+    for fn in sorted(os.listdir(drv_dir)):
+        if not fn.lower().endswith(".inf"):
+            continue
+        p = os.path.join(drv_dir, fn)
+        preloaded = (inf_lines_main, inf_secs_main) if fn.lower() == display_inf.lower() else None
+        inf_secs = _verify_inf_source_files_exist(drv_dir, p, preloaded=preloaded)
+        checked_infs += 1
+        selected_cat = inf_utils.extract_inf_catalog_file(inf_secs)
+        if selected_cat:
+            inf_cat_entries.append((fn, p, selected_cat))
+    checked_infs += _verify_non_display_infs(unpack_dir)
     print(f"[+] Smoke check verified SourceDisksFiles/CopyFiles/CopyINF/AddReg/Services/RegisterDlls across {checked_infs} INFs")
     if infverif and os.path.isfile(infverif):
         run_infverif_check(drv_dir, infverif)
     else:
         print("[!] WARNING: WDK infverif.exe not found; skipped WDK INF validation (static directive checks passed).")
+    return {"checked_infs": checked_infs, "inf_cat_entries": inf_cat_entries}
+
+
+def run_beta_smoke_check(
+    unpack_dir,
+    signtool,
+    profile,
+    infverif=None,
+    display_inf="nv_dispi.inf",
+    catalog_file="nv_disp.cat",
+    skip_inf_static=False,
+    prevalidated_inf_report=None,
+):
+    """Validate Beta payload: INFs, signed catalog, signed setup.exe, PhysX JSON, package_meta, and bloat removal."""
+    print("\n[6/8] Running pre-pack Beta Smoke Check...")
+
+    inf_path = os.path.join(unpack_dir, "Display.Driver", display_inf)
+    cdf_name = f"{os.path.splitext(catalog_file)[0]}.cdf"
+    cdf_path = os.path.join(unpack_dir, "Display.Driver", cdf_name)
+    if os.path.exists(cdf_path):
+        raise RuntimeError(f"Beta smoke check failed: temporary Display.Driver/{cdf_name} was not removed!")
+
+    drv_dir = os.path.join(unpack_dir, "Display.Driver")
+    checked_infs = 0
+    bad_cats = []
+    inf_catalog_pairs = []
+    if skip_inf_static and isinstance(prevalidated_inf_report, dict):
+        checked_infs = int(prevalidated_inf_report.get("checked_infs", 0))
+        for fn, p, selected_cat in prevalidated_inf_report.get("inf_cat_entries", []):
+            cat_full = os.path.join(drv_dir, selected_cat)
+            if not os.path.isfile(cat_full):
+                bad_cats.append((fn, selected_cat))
+            else:
+                inf_catalog_pairs.append((fn, p, cat_full))
+    else:
+        inf_lines_main, inf_secs_main = _check_primary_inf_patched(inf_path, display_inf=display_inf)
+        for fn in sorted(os.listdir(drv_dir)):
+            if not fn.lower().endswith(".inf"):
+                continue
+            p = os.path.join(drv_dir, fn)
+            preloaded = (inf_lines_main, inf_secs_main) if fn.lower() == display_inf.lower() else None
+            if skip_inf_static:
+                if preloaded is not None:
+                    inf_secs = inf_secs_main
+                else:
+                    lines, _ = inf_utils.read_inf_lines_auto(p)
+                    inf_secs = inf_utils.parse_inf_sections(lines)
+            else:
+                inf_secs = _verify_inf_source_files_exist(drv_dir, p, preloaded=preloaded)
+            checked_infs += 1
+            selected_cat = inf_utils.extract_inf_catalog_file(inf_secs)
+            if selected_cat:
+                cat_full = os.path.join(drv_dir, selected_cat)
+                if not os.path.isfile(cat_full):
+                    bad_cats.append((fn, selected_cat))
+                else:
+                    inf_catalog_pairs.append((fn, p, cat_full))
+    if bad_cats:
+        raise RuntimeError(f"Beta smoke check failed: INF references missing CatalogFile: {bad_cats[:5]}")
+
+    if not skip_inf_static:
+        checked_infs += _verify_non_display_infs(unpack_dir)
+
+        print(f"[+] Smoke check verified SourceDisksFiles/CopyFiles/CopyINF/AddReg/Services/RegisterDlls across {checked_infs} INFs")
+        if infverif and os.path.isfile(infverif):
+            run_infverif_check(drv_dir, infverif)
+        else:
+            print("[!] WARNING: WDK infverif.exe not found; skipped WDK INF validation (static directive checks passed).")
 
     cat_path = os.path.join(unpack_dir, "Display.Driver", catalog_file)
     cer_path = os.path.join(unpack_dir, "FrankenDriver", "FrankenDriver.cer")
@@ -269,6 +338,10 @@ def run_beta_smoke_check(
                 raise RuntimeError(
                     f"Beta smoke check failed: {inf_name} hash rejected by {os.path.basename(pair_cat)}!\n{detail_inf}"
                 )
+            print(
+                f"[!] WARNING: Skipping {inf_name} <-> {os.path.basename(pair_cat)} binding check "
+                "(local signing cert is not trusted on build host: 0x800b0109)."
+            )
 
     setup_path = os.path.join(unpack_dir, "setup.exe")
     verify_signed_with_cer_fallback([signtool, "verify", "/pa", setup_path], "setup.exe signature invalid", setup_path, cer_path)
@@ -387,6 +460,7 @@ def _verify_real_built_package_headless(built_sfx_exe, seven_zip=None):
             "Display.Driver\\*.cat",
             "HDAudio\\*",
             "PPC\\*",
+            "MSVCRT\\*",
             "PhysX\\physx_manifest.json",
             "Display.NVCPL\\*",
             "NVProfileInspector\\*",
@@ -414,9 +488,13 @@ def _verify_real_built_package_headless(built_sfx_exe, seven_zip=None):
                 for tgt in pm_data.get("confirm_files", [])
                 if tgt.replace("/", "\\").lower() in src_by_tgt
             ]
-            if physx_confirm_srcs:
+            missing_confirm = [
+                p for p in physx_confirm_srcs
+                if not os.path.isfile(os.path.join(real_td, p))
+            ]
+            if missing_confirm:
                 res_px = subprocess.run(
-                    [sz, "x", built_sfx_exe, f"-o{real_td}", "-y", *physx_confirm_srcs],
+                    [sz, "x", built_sfx_exe, f"-o{real_td}", "-y", *missing_confirm],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -458,6 +536,17 @@ def _verify_real_built_package_headless(built_sfx_exe, seven_zip=None):
             dp = json.load(rf)
         if not dp.get("ok"):
             raise RuntimeError(f"Real package --dry-run JSON failed: {dp}")
+        dry_clean_rep = os.path.join(real_td, "real_dry_clean.json")
+        _run_checked_cli(
+            real_setup,
+            ["--dry-run", "--clean", "--silent", "--lang=en", "--log-file", log_path, "--report-json", dry_clean_rep],
+            expected_rc=0,
+            label="real package --dry-run --clean",
+        )
+        with open(dry_clean_rep, "r", encoding="utf-8") as rf:
+            dcp = json.load(rf)
+        if not dcp.get("ok"):
+            raise RuntimeError(f"Real package --dry-run --clean JSON failed: {dcp}")
         _run_checked_cli(
             real_setup,
             ["--uninstall", "--dry-run", "--silent", "--lang=en", "--log-file", log_path],
@@ -467,54 +556,47 @@ def _verify_real_built_package_headless(built_sfx_exe, seven_zip=None):
         print(f"[+] Real built package --validate-package & --dry-run passed (version={expected_ver}, ops={dp.get('details', {}).get('trace_ops', '?')})")
 
 
-def run_local_headless(setup_exe=None, sfx_stub_exe=None, built_sfx_exe=None, seven_zip=None):
+def run_local_headless(setup_exe=None, sfx_stub_exe=None, built_sfx_exe=None, seven_zip=None, cache_dir=None, prebuilt_engine_dir=None, skip_static_cli=False):
     """Execute headless CLI verification against compiled setup.exe, sfx_stub.exe, and optional built SFX (requires Admin elevation)."""
-    if os.name == "nt":
-        try:
-            admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
-        except Exception:
-            admin = True
-        if not admin:
-            raise PermissionError(
-                "Administrator privileges required for headless CLI smoke checks "
-                "(setup.exe and sfx_stub.exe embed requireAdministrator). "
-                "Run from an elevated terminal or pass --no-headless-smoke."
-            )
+    ensure_admin_for_headless()
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     release_dir = os.path.join(repo_root, "src", "target", "release")
-    cache_engine_dir = os.path.join(repo_root, "build_cache", "engine", rust_build.compute_engine_source_hash(repo_root))
+    resolved_cache = inf_utils.resolve_cache_dir(repo_root, cache_dir)
 
-    def _pick_bin(explicit, name):
+    def _pick_bin(explicit, name, package):
         if explicit:
             return os.path.abspath(explicit)
+        if prebuilt_engine_dir and os.path.isfile(os.path.join(prebuilt_engine_dir, name)):
+            return os.path.join(os.path.abspath(prebuilt_engine_dir), name)
+        cache_engine_dir = os.path.join(resolved_cache, "engine", rust_build.compute_engine_source_hash(repo_root, package=package))
         if os.path.isfile(os.path.join(cache_engine_dir, name)):
             return os.path.join(cache_engine_dir, name)
         return os.path.join(release_dir, name)
 
-    setup_bin = _pick_bin(setup_exe, "setup.exe")
-    sfx_bin = _pick_bin(sfx_stub_exe, "sfx_stub.exe")
+    setup_bin = _pick_bin(setup_exe, "setup.exe", "open_franken_setup")
+    sfx_bin = _pick_bin(sfx_stub_exe, "sfx_stub.exe", "open_franken_sfx")
 
-    if not os.path.isfile(setup_bin):
-        raise FileNotFoundError(f"setup.exe not found for headless smoke: {setup_bin}")
-    if not os.path.isfile(sfx_bin):
-        raise FileNotFoundError(f"sfx_stub.exe not found for headless smoke: {sfx_bin}")
+    if not skip_static_cli:
+        if not os.path.isfile(setup_bin):
+            raise FileNotFoundError(f"setup.exe not found for headless smoke: {setup_bin}")
+        if not os.path.isfile(sfx_bin):
+            raise FileNotFoundError(f"sfx_stub.exe not found for headless smoke: {sfx_bin}")
+        help_out = _run_checked_cli(setup_bin, ["--help"], expected_rc=0, label="setup --help")
+        if "OpenFrankenDriver Setup Engine" not in help_out:
+            raise RuntimeError(f"Unexpected setup --help output: {help_out!r}")
+        ver_out = _run_checked_cli(setup_bin, ["--version"], expected_rc=0, label="setup --version")
+        if "open_franken_setup" not in ver_out:
+            raise RuntimeError(f"Unexpected setup --version output: {ver_out!r}")
+        _run_checked_cli(setup_bin, ["--bogus-invalid-flag"], expected_rc=2, label="setup unknown flag")
+        _run_checked_cli(setup_bin, ["--validate-package", "--verify-installed"], expected_rc=2, label="setup conflicting modes")
 
-    help_out = _run_checked_cli(setup_bin, ["--help"], expected_rc=0, label="setup --help")
-    if "OpenFrankenDriver Setup Engine" not in help_out:
-        raise RuntimeError(f"Unexpected setup --help output: {help_out!r}")
-    ver_out = _run_checked_cli(setup_bin, ["--version"], expected_rc=0, label="setup --version")
-    if "open_franken_setup" not in ver_out:
-        raise RuntimeError(f"Unexpected setup --version output: {ver_out!r}")
-    _run_checked_cli(setup_bin, ["--bogus-invalid-flag"], expected_rc=2, label="setup unknown flag")
-    _run_checked_cli(setup_bin, ["--validate-package", "--verify-installed"], expected_rc=2, label="setup conflicting modes")
-
-    sfx_help = _run_checked_cli(sfx_bin, ["--help"], expected_rc=0, label="sfx_stub --help")
-    if "OpenFrankenDriver Monolithic SFX Launcher" not in sfx_help:
-        raise RuntimeError(f"Unexpected sfx_stub --help output: {sfx_help!r}")
-    sfx_ver = _run_checked_cli(sfx_bin, ["--version"], expected_rc=0, label="sfx_stub --version")
-    if "open_franken_sfx" not in sfx_ver:
-        raise RuntimeError(f"Unexpected sfx_stub --version output: {sfx_ver!r}")
-    _run_checked_cli(sfx_bin, ["--bogus-invalid-flag"], expected_rc=2, label="sfx_stub unknown flag")
+        sfx_help = _run_checked_cli(sfx_bin, ["--help"], expected_rc=0, label="sfx_stub --help")
+        if "OpenFrankenDriver Monolithic SFX Launcher" not in sfx_help:
+            raise RuntimeError(f"Unexpected sfx_stub --help output: {sfx_help!r}")
+        sfx_ver = _run_checked_cli(sfx_bin, ["--version"], expected_rc=0, label="sfx_stub --version")
+        if "open_franken_sfx" not in sfx_ver:
+            raise RuntimeError(f"Unexpected sfx_stub --version output: {sfx_ver!r}")
+        _run_checked_cli(sfx_bin, ["--bogus-invalid-flag"], expected_rc=2, label="sfx_stub unknown flag")
 
     if built_sfx_exe:
         info = rust_build.verify_sfx_overlay_structure(built_sfx_exe)

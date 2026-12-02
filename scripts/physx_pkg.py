@@ -48,6 +48,10 @@ def parse_physx_nvi(nvi_path, profile=None):
     def _iter_phase_elements(parent_el):
         for child in parent_el:
             if child.tag == "if":
+                flt = (child.attrib.get("filter") or "").strip().lower()
+                if flt == "arm64":
+                    print(f"[i] PhysX.nvi skipping arm64 <if filter={child.attrib.get('filter')!r}> block.")
+                    continue
                 if child.attrib:
                     attrs = " ".join(f"{k}={v!r}" for k, v in sorted(child.attrib.items()))
                     print(f"[i] PhysX.nvi flattening conditional <if {attrs}> block.")
@@ -65,6 +69,8 @@ def parse_physx_nvi(nvi_path, profile=None):
         }
         ignored_phases = {"confirm-install", "uninstalloldmsi"}
         for st in _iter_phase_elements(phases):
+            if (st.attrib.get("when") or "").strip().lower() == "uninstall":
+                continue
             phase_name = st.attrib.get("phase", "")
             if st.tag in ("custom", "confirm"):
                 if phase_name.strip().lower() not in ignored_phases:

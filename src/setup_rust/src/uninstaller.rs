@@ -1,18 +1,40 @@
 //! Complete driver & OpenFrankenDriver removal (Win32 NVCPL, PhysX, INF, caches, ARP, self-cleanup).
 
+use crate::gpu::PackageMeta;
 use crate::i18n::tr;
 use crate::physx_manifest;
 use crate::sys_ops::{ARP_KEY_PATH, LiveWin32Ops, SystemOps};
 use crate::win32::{self, RegView};
 
-pub fn run_uninstall<F>(on_progress: F) -> Result<bool, String>
+pub fn run_uninstall_with_meta<F>(pkg_meta: &PackageMeta, on_progress: F) -> Result<bool, String>
 where
     F: FnMut(u32, &str),
 {
-    run_uninstall_with_ops(&LiveWin32Ops, on_progress)
+    run_uninstall_with_meta_ops(&LiveWin32Ops, pkg_meta, on_progress)
 }
 
-pub fn run_uninstall_with_ops<F>(ops: &dyn SystemOps, mut on_progress: F) -> Result<bool, String>
+#[cfg(test)]
+pub fn run_uninstall_with_ops<F>(ops: &dyn SystemOps, on_progress: F) -> Result<bool, String>
+where
+    F: FnMut(u32, &str),
+{
+    let pkg_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);
+    let mut candidates = vec![pkg_dir.join("package_meta.json")];
+    if let Some(p) = ops
+        .current_exe_path()
+        .and_then(|p| p.parent().map(|d| d.join("Showcase").join("package_meta.json")))
+    {
+        candidates.push(p);
+    }
+    let pkg_meta = crate::package_meta::load_package_meta_candidates_with_ops(ops, &candidates);
+    run_uninstall_with_meta_ops(ops, &pkg_meta, on_progress)
+}
+
+pub fn run_uninstall_with_meta_ops<F>(
+    ops: &dyn SystemOps,
+    pkg_meta: &PackageMeta,
+    mut on_progress: F,
+) -> Result<bool, String>
 where
     F: FnMut(u32, &str),
 {
@@ -21,34 +43,11 @@ where
     let windows_inf_dir = ops.windows_inf_dir();
 
     ops.log_line("=== Starting OpenFrankenDriver Uninstall ===");
-    let pkg_dir = ops.program_files_64().join("OpenFrankenDriver");
-    let pkg_meta_path = pkg_dir.join("package_meta.json");
-    let exe_pkg_meta = ops
-        .current_exe_path()
-        .and_then(|p| p.parent().map(|d| d.join("Showcase").join("package_meta.json")));
-    let chosen_meta_path = if ops.path_is_file(&pkg_meta_path) {
-        Some(pkg_meta_path)
-    } else {
-        exe_pkg_meta.filter(|p| ops.path_is_file(p))
-    };
-    let pkg_meta = if let Some(ref mp) = chosen_meta_path {
-        match ops
-            .read_to_string(mp)
-            .and_then(|txt| crate::gpu::parse_package_meta_json_str(&txt, &mp.display().to_string()))
-        {
-            Ok(m) => m,
-            Err(e) => {
-                ops.log_line(&format!("WARNING: {e}; using compiled PackageMeta defaults."));
-                crate::gpu::PackageMeta::default()
-            }
-        }
-    } else {
-        crate::gpu::PackageMeta::default()
-    };
+    let pkg_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);
 
     // 1. Stop processes & container service
     on_progress(15, tr("[1/5] Остановка служб и Панели управления NVIDIA...", "[1/5] Stopping services and NVIDIA Control Panel..."));
-    crate::installer::cleanup::stop_nv_cpl_and_container_services(ops);
+    crate::installer::cleanup::stop_services_and_processes_from_meta(ops, pkg_meta);
 
     // 2. Remove Win32 Control Panel Client + shortcuts + registry
     on_progress(30, tr("[2/5] Удаление классической Панели управления NVIDIA...", "[2/5] Removing classic NVIDIA Control Panel..."));
@@ -56,7 +55,13 @@ where
 
     // 3. Remove PhysX (files, x86/x64 registry, PATH)
     on_progress(50, tr("[3/5] Удаление NVIDIA PhysX...", "[3/5] Removing NVIDIA PhysX..."));
-    physx_manifest::uninstall_with_ops(ops, None);
+    let installed_physx_manifest = pkg_dir.join("physx_manifest.json");
+    let fallback_pkg_root = if ops.path_is_file(&installed_physx_manifest) {
+        None
+    } else {
+        ops.current_exe_path().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    };
+    physx_manifest::uninstall_with_ops(ops, fallback_pkg_root.as_deref());
 
     // 4. Uninstall all NVIDIA Display, HDAudio & PPC OEM drivers via pnputil (with 120s timeout guard)
     on_progress(75, tr("[4/5] Удаление драйверов из DriverStore (pnputil)...", "[4/5] Removing drivers from DriverStore (pnputil)..."));
@@ -90,6 +95,12 @@ where
         }
     }
     let _ = ops.remove_phantom_nvidia_devices();
+    let root_devs: Vec<&str> = if pkg_meta.dangling_root_devices.is_empty() {
+        vec![r"ROOT\NVMODULETRACKER", r"ROOT\NVVHCI"]
+    } else {
+        pkg_meta.dangling_root_devices.iter().map(|s| s.as_str()).collect()
+    };
+    let _ = ops.remove_dangling_root_devices(&root_devs);
 
     if !failed_oems.is_empty() {
         let msg = format!(
@@ -106,7 +117,7 @@ where
     for plugin_key in &pkg_meta.disable_load_services {
         ops.reg_delete_value(plugin_key, "DisableLoad", RegView::Native64);
     }
-    crate::installer::cleanup::cleanup_nvidia_driver_registry(ops, false);
+    crate::installer::cleanup::cleanup_nvidia_driver_registry(ops);
     crate::installer::cleanup::cleanup_nvidia_uninstall_leftovers(ops);
 
     // Restore Windows Update driver policy ONLY if OpenFrankenDriver applied it
@@ -116,11 +127,20 @@ where
     if let Some(thumb) = ops.reg_read_string(ARP_KEY_PATH, "CertThumbprint", RegView::Native64) {
         let thumb = thumb.trim();
         if !thumb.is_empty() {
+            let mask = ops
+                .reg_read_dword(ARP_KEY_PATH, "CertAddedMask", RegView::Native64)
+                .unwrap_or(0b111);
             let certutil = sys32.join("certutil.exe");
-            for store in ["Root", "CA", "TrustedPublisher"] {
-                let _ = ops.run_hidden_timeout(&certutil, &["-delstore", store, thumb], 15_000);
+            for (idx, store) in ["Root", "CA", "TrustedPublisher"].iter().enumerate() {
+                if (mask & (1u32 << idx)) != 0 {
+                    let _ = ops.run_hidden_timeout(&certutil, &["-delstore", store, thumb], 15_000);
+                }
             }
-            ops.log_line(&format!("Removed OpenFrankenDriver certificate {thumb} from Root/CA/TrustedPublisher."));
+            if mask != 0 {
+                ops.log_line(&format!("Removed OpenFrankenDriver certificate {thumb} (mask=0x{mask:X})."));
+            } else {
+                ops.log_line(&format!("Preserved pre-existing certificate {thumb} in system stores (CertAddedMask=0)."));
+            }
         }
     }
     ops.reg_delete_tree(ARP_KEY_PATH, RegView::Native64);
@@ -339,5 +359,34 @@ mod tests {
         // CUDA must remain intact
         assert!(ops.path_is_file(cuda_sample));
         assert!(ops.reg_key_exists(r"HKLM\SOFTWARE\NVIDIA Corporation\GPU Computing Toolkit\CUDA\v12.8", RegView::Native64));
+    }
+
+    #[test]
+    fn uninstall_preserves_pretrusted_cert_when_mask_is_zero() {
+        let ops = VirtualOps::new_empty();
+        ops.reg_set_string(ARP_KEY_PATH, "CertThumbprint", "AABBCCDD", RegView::Native64)
+            .unwrap();
+        ops.reg_set_dword(ARP_KEY_PATH, "CertAddedMask", 0, RegView::Native64)
+            .unwrap();
+        run_uninstall_with_ops(&ops, |_, _| {}).expect("uninstall should succeed");
+        assert!(
+            !ops.trace.borrow().iter().any(|t| t.contains("-delstore")),
+            "pre-existing cert (CertAddedMask=0) must NOT be deleted on uninstall"
+        );
+    }
+
+    #[test]
+    fn uninstall_honors_meta_clean_services_processes_and_dangling_root_devices() {
+        let ops = VirtualOps::new_empty();
+        let mut meta = PackageMeta::default();
+        meta.clean_services = vec!["CustomNvTelemetrySvc".to_string()];
+        meta.clean_processes = vec!["CustomNvOverlay.exe".to_string()];
+        meta.dangling_root_devices = vec![r"ROOT\NVFUTURE_DEV".to_string()];
+
+        run_uninstall_with_meta_ops(&ops, &meta, |_, _| {}).expect("uninstall with meta should succeed");
+        let trace = ops.trace.borrow().join("\n");
+        assert!(trace.contains("SVC_STOP CustomNvTelemetrySvc"), "{trace}");
+        assert!(trace.contains("KILL_PROC CustomNvOverlay.exe"), "{trace}");
+        assert!(trace.contains(r#"RM_ROOT_DEVS ["ROOT\\NVFUTURE_DEV"]"#), "{trace}");
     }
 }
