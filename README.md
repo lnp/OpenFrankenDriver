@@ -19,6 +19,8 @@
 <br>
 
 <a href="https://disk.yandex.ru/d/hukdz2y3uE8GzQ"><img src="assets/btn_download_ru.svg" alt="Скачать OpenFrankenDriver 621.40 v2 Beta (Яндекс Диск, ~809 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty.svg" alt="Поддержать проект на Boosty" height="48"></a>
+<br>
+<a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_ru.svg" alt="Скачать OpenFrankenDriver 621.47 WHQL (v1.1.1) — Яндекс.Диск" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) на GitHub" height="48"></a>
 
 <br><br>
 
