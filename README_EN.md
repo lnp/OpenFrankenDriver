@@ -48,7 +48,7 @@
 <a id="openfrankendriver-v2--engineering-blueprint"></a>
 
 <p align="center">
-  <img src="assets/hero_benefits_en.svg?v=beta6" alt="OpenFrankenDriver v2 Beta — 6 Key Advantages" width="100%">
+  <img src="assets/hero_benefits_v2_en.svg" alt="OpenFrankenDriver v2 Beta — 6 Key Advantages" width="100%">
 </p>
 
 ### Why We Replaced NVIDIA's Official Installer (`NVI2`)
