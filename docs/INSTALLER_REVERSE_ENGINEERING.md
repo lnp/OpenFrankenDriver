@@ -30,7 +30,7 @@
 | `<file>` и `<addReg>` в `DisplayDriver.nvi` | Выполняются нативно Windows PnP / `pnputil /add-driver <selected_inf> /install` (с резервным `/export-driver` откатом) |
 | `CheckIfNvCplUIPresent` / удаление Win32 NVCPL через `nvxdapix` | Фиксация `EnableNvcplUIOnDCH=1` в `NVTweak` и completed-триггеров `nvlddmkm\Parameters\Global\Startup\RemoveControlPanelClient* = 1`, удаление конфликтующего Store AppX и деплой `Display.NVCPL` строго в финале |
 | `_nvtopps` в `NVDisplayContainer` | Преконфигурация `DisableLoad=1` в ветке `_nvtopps` до запуска службы контейнера |
-| `NGXUpdater` (`nvngx_update.exe -forced_update`) | Прямой запуск процесса для выбранного DriverStore INF с таймаутом 4 с (без зависания без интернета) |
+| `NGXUpdater` (`nvngx_update.exe -forced_update`) | Прямой запуск процесса для выбранного DriverStore INF с таймаутом 1 с (без зависания без интернета) |
 | `checkDriverInterruptModeIssue` | Нативная проверка и принудительное включение режима прерываний MSI в реестре устройства (`check_and_fix_msi_interrupt_mode`) |
 | `CheckDanglingDeviceRemoval` | SetupAPI-очистка зависших виртуальных корневых устройств `ROOT\NVMODULETRACKER` и `ROOT\NVVHCI` |
 | `Confirm-install` | Опрос SetupAPI devnode (`CM_Get_DevNode_Status` строго по PCI Display GPU с проверкой `CR_SUCCESS`) с обязательной диагностикой Code 43 / Code 52 (+ UEFI Secure Boot) и откатом к резервному OEM INF при сбое |

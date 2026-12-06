@@ -19,6 +19,7 @@ OpenFrankenDriver подписан локальным сертификатом �
 2. По умолчанию в установщике включена опция **«Запретить перезапись через Windows Update»** (`ExcludeWUDriversInQualityUpdate=1`, `SearchOrderConfig=0`) — перед включением сохраняются исходные значения политик Windows Update; при обновлении на более новую версию OpenFrankenDriver установка продолжает работать штатно. Если при повторной установке снять эту галочку (или передать `--allow-wu-drivers` / `--no-wu-block`), а также при удалении через `uninstaller.exe`, исходная политика Windows Update автоматически восстанавливается.
 3. Если Error 43 уже появилась: перезагрузитесь в **Безопасный режим Windows**, удалите видеодрайвер через **DDU**, затем запустите OpenFrankenDriver v2 с отметкой **«Чистая установка»** (или ключ `--clean`). При запросе перезагрузки в финале установки перезагрузите ПК — запускать инсталлятор повторно после перезагрузки не нужно.
 4. Если вашей карты ещё нет в базе, откройте [Issue](https://github.com/lnp/OpenFrankenDriver/issues), приложите точный Hardware ID из Диспетчера устройств и скриншот GPU-Z — полный список текущих конфигураций находится в [SUPPORTED_DEVICES.md](SUPPORTED_DEVICES.md).
+5. **Если вы настраиваете карту на Linux / Ubuntu (включая 26.10+):** отдельный драйвер не требуется — см. раздел [Работа на Linux](../README.md#linux) (`modprobe` с `RM1457588=1;` + обновление `initramfs` до перезагрузки).
 
 ---
 
@@ -44,7 +45,7 @@ OpenFrankenDriver подписан локальным сертификатом �
 
 ## 5. Где смотреть логи установки
 
-Установщик `setup.exe` пишет подробный лог всех операций с точными кодами возврата `pnputil`, `certutil`, реестра и SetupAPI:
+Установщик `setup.exe` пишет подробный лог всех операций с точными кодами возврата `pnputil`, нативного `crypt32` (`CertOpenStore`), реестра и SetupAPI:
 
 - Основной путь: **`%ProgramData%\OpenFrankenDriver\setup.log`** (обычно `C:\ProgramData\OpenFrankenDriver\setup.log`)
 - Резервный путь (если нет доступа к `%ProgramData%`): **`%TEMP%\OpenFrankenDriver_setup.log`**

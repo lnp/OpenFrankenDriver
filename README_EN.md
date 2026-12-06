@@ -15,10 +15,11 @@
 [![NVIDIA Driver Version](https://img.shields.io/badge/NVIDIA-621.47%20WHQL-76B900?logo=nvidia)](https://www.nvidia.com)
 [![Anti-Cheat Ready](https://img.shields.io/badge/Anti--Cheat-EAC%20%7C%20BattlEye%20%7C%20Vanguard%20%7C%20VAC-success)](docs/ARCHITECTURE.md)
 [![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6?logo=windows)](docs/SUPPORTED_DEVICES.md)
+[![Linux](https://img.shields.io/badge/Linux-Ubuntu%2026.10%2B%20%7C%20RM1457588-E95420?logo=ubuntu&logoColor=white)](#linux)
 
 <br>
 
-<a href="https://disk.yandex.ru/d/VizfKdxayPeGQg"><img src="assets/btn_download_en.svg" alt="Download OpenFrankenDriver 621.47 v2 Beta (Yandex Disk, ~809 MiB)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty.svg" alt="Support on Boosty" height="48"></a>
+<a href="https://disk.yandex.ru/d/MySYvwWxD-weKA"><img src="assets/btn_download_en.svg" alt="Download OpenFrankenDriver 621.47 v2 Beta (Yandex Disk, ~809 MiB)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty.svg" alt="Support on Boosty" height="48"></a>
 <br>
 <a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_en.svg" alt="Download OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Yandex Disk" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) on GitHub" height="48"></a>
 <br>
@@ -26,7 +27,7 @@
 
 <br><br>
 
-[**Engineering Blueprint**](#openfrankendriver-v2--engineering-blueprint) • [**Quick Install**](#quick-install) • [**Releases & Changelog**](https://github.com/lnp/OpenFrankenDriver/releases) • [**Build From Source**](#how-to-build-from-official-nvidia-drivers) • [**Supported GPUs**](docs/SUPPORTED_DEVICES.md) • [**Architecture**](docs/ARCHITECTURE.md) • [**NVI2 Reversing**](docs/INSTALLER_REVERSE_ENGINEERING.md) • [**Troubleshooting**](docs/TROUBLESHOOTING.md)
+[**Engineering Blueprint**](#openfrankendriver-v2--engineering-blueprint) • [**Quick Install**](#quick-install) • [**Linux / Ubuntu**](#linux) • [**Releases & Changelog**](https://github.com/lnp/OpenFrankenDriver/releases) • [**Build From Source**](#how-to-build-from-official-nvidia-drivers) • [**Supported GPUs**](docs/SUPPORTED_DEVICES.md) • [**Architecture**](docs/ARCHITECTURE.md) • [**NVI2 Reversing**](docs/INSTALLER_REVERSE_ENGINEERING.md) • [**Troubleshooting**](docs/TROUBLESHOOTING.md)
 
 </div>
 
@@ -70,16 +71,16 @@ NVIDIA's stock installer carries a 2000s-era COM legacy stack bundled with moder
 - **Embedded Internet Explorer (`MSHTML`) UI:** `NVI2UI.DLL` hosts `AtlAxWin140` / `CLSID_WebBrowser` and loads its installer presentation via an external `iframe` pointing to `gfwsl.geforce.com`.
 - **Bundled `NVIDIA App`, telemetry, and MS Store lock-in:** The stock flow drags in Chromium (`libcef.dll`), `NvContainer.*` services, `NvTelemetry`, and the `_nvtopps` plugin, while withholding the classic Win32 Control Panel behind Microsoft Store (leaving stripped or Windows LTSC installs without Control Panel access).
 
-**OpenFrankenDriver v2** removes `NVI2` and `NVIDIA App` completely. Our multi-threaded Rust SFX launcher [`src/sfx_rust`](src/sfx_rust) (`sevenz-turbo`) extracts the package in **~5–9 seconds**, and [`src/setup_rust`](src/setup_rust) matches your exact GPU Hardware ID directly against the patched INF, installs via Windows SetupAPI & `pnputil`, disables `_nvtopps` (`DisableLoad=1`), and deploys the standalone Win32 `nvcplui.exe` — finishing in **~77–86 seconds** total.
+**OpenFrankenDriver v2** removes `NVI2` and `NVIDIA App` completely. Our multi-threaded Rust SFX launcher [`src/sfx_rust`](src/sfx_rust) (`sevenz-turbo`) extracts the package in **~4–9 seconds**, and [`src/setup_rust`](src/setup_rust) matches your exact GPU Hardware ID directly against the patched INF, imports the trust certificate natively via `crypt32.dll` (zero `certutil.exe`), installs via Windows SetupAPI & `pnputil` (immediately re-centering on display mode switches and overlapping VC++ runtimes), disables `_nvtopps` (`DisableLoad=1`), and deploys the standalone Win32 `nvcplui.exe` — finishing in **~77–86 seconds** total.
 
 ---
 
 ## Quick Install
 
-1. **Download the installer** via the button above or directly from [Yandex Disk (~809 MiB / 849 MB)](https://disk.yandex.ru/d/VizfKdxayPeGQg).
+1. **Download the installer** via the button above or directly from [Yandex Disk (~809 MiB / 849 MB)](https://disk.yandex.ru/d/MySYvwWxD-weKA).
 2. *(If switching from broken builds or persistent Error 43)* Run **DDU (Display Driver Uninstaller)** in Windows Safe Mode first.
 3. Launch `OpenFrankenDriver_v2_Beta_621.47.exe` *(if Windows SmartScreen prompts, click More info -> Run anyway — the package is signed with the project's local code-signing certificate; Windows `testsigning` mode is never required)*.
-4. Unpacking finishes in **~5–9 seconds**, opening the setup window:
+4. Unpacking finishes in **~4–9 seconds**, opening the setup window:
    - Select components (Display Driver + Classic Win32 Control Panel, HD Audio, PhysX, VC++ Runtime, **NVIDIA Profile Inspector v3.0.2.1** — checked by default).
    - **Recommended when coming from official NVIDIA drivers:** check **Clean Install** (`Чистая установка`) — after validating the new INF and exporting the previous Display OEM (`pnputil /export-driver`) for rollback, it stops stock `NVIDIA App`/`NvTelemetry` services, removes their directories, old OEM INFs, and shader caches (if Windows needs a reboot to unload the previous kernel driver, setup asks once at the end).
    - **Block Windows Update driver overwrites** is enabled by default, snapshots pre-existing policies before blocking, and restores them automatically when unchecked or uninstalled.
@@ -90,6 +91,43 @@ NVIDIA's stock installer carries a 2000s-era COM legacy stack bundled with moder
 > - Diagnostics & automation (`setup.exe`): `--dry-run` (full virtual simulation with zero OS mutations), `--validate-package`, `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
 > - Uninstall: **Settings -> Installed apps -> OpenFrankenDriver**, or `"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` for silent uninstall).
 > - Installer logs: `%ProgramData%\OpenFrankenDriver\setup.log` (fallback `%TEMP%\OpenFrankenDriver_setup.log`, or the **`Copy log`** button in setup UI). See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) *(documentation in `docs/` is currently in Russian)*.
+
+---
+
+<a id="linux"></a>
+
+## Linux Guide (Ubuntu 26.10+ & Other Distros)
+
+> [!NOTE]
+> **No custom driver download is needed on Linux.** Unlike Windows, mutant GPUs work directly with the **official proprietary NVIDIA driver** provided by your Linux distribution — you only need to enable `RM1457588=1` via a `modprobe` kernel module config.
+
+### Step-by-Step Setup (Ubuntu 26.10 & General Linux)
+
+1. **Install the official proprietary NVIDIA driver** via your distro's standard method (e.g. *Software & Updates -> Additional Drivers* or `ubuntu-drivers` on **Ubuntu 26.10**). **Do NOT reboot yet!**
+2. **Before rebooting**, create `/etc/modprobe.d/99-frankendriver.conf` and regenerate initramfs (the command automatically picks `dracut` on **Ubuntu 26.10** / Fedora or `update-initramfs` on older Ubuntu / Debian releases):
+   ```bash
+   printf 'options nvidia_drm modeset=1\noptions nvidia_drm fbdev=1\noptions nvidia NVreg_PreserveVideoMemoryAllocations=1\noptions nvidia NVreg_RegistryDwords="RM1457588=1;"\n' | sudo tee /etc/modprobe.d/99-frankendriver.conf && if command -v dracut >/dev/null; then sudo dracut -f --regenerate-all; else sudo update-initramfs -u; fi
+   ```
+3. **Reboot your PC.**
+4. **After rebooting**, verify that the GPU initializes and the kernel parameter is active:
+   ```bash
+   nvidia-smi
+   grep RegistryDwords /proc/driver/nvidia/params
+   ```
+   The second command should output:
+   ```text
+   RegistryDwords: "RM1457588=1;"
+   ```
+
+<details>
+<summary>What each line in <code>/etc/modprobe.d/99-frankendriver.conf</code> does</summary>
+
+- `options nvidia NVreg_RegistryDwords="RM1457588=1;"` — applies the exact same mutant VBIOS bypass (`RM1457588=1`) used by the Windows driver.
+- `options nvidia_drm modeset=1` & `fbdev=1` — enables DRM kernel mode setting and framebuffer support for Wayland, X11, and high-res TTYs.
+- `options nvidia NVreg_PreserveVideoMemoryAllocations=1` — preserves video memory across suspend/resume cycles.
+- Regenerating `initramfs` (`dracut` / `update-initramfs`) **before rebooting** ensures early-boot module loading picks up `/etc/modprobe.d/99-frankendriver.conf`.
+
+</details>
 
 ---
 
