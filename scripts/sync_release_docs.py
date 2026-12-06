@@ -311,7 +311,7 @@ def _render_gpu_list_html(devices, is_ru):
     if rtx30:
         rows.append(("**— RTX 30 (Ampere)**", ", ".join(rtx30)))
     if rtx20_gtx:
-        rows.append(("**— RTX 20 / GTX 16**", ", ".join(rtx20_gtx)))
+        rows.append(("**— RTX 20 / GTX 16 (Turing)**", ", ".join(rtx20_gtx)))
 
     ws_parts = []
     if pro_bl:
