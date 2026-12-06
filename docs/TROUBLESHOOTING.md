@@ -52,9 +52,13 @@ OpenFrankenDriver подписан локальным сертификатом �
 
 При обращении в Issues обязательно прикладывайте содержимое `setup.log` (кнопкой **`Копировать лог`** прямо из шапки установщика или из файла) и скриншот окна Диспетчера устройств (вкладка «События» / «Состояние устройства»).
 
-Также доступны автономные headless-проверки через `setup.exe` *(запускайте из консоли от имени Администратора — у `setup.exe` в манифесте задан `requireAdministrator`)*:
+Также доступны автономные headless-проверки через готовый `OpenFrankenDriver_v2_Beta_<ver>.exe` или распакованный `setup.exe` *(запускайте из консоли от имени Администратора — в манифесте задан `requireAdministrator`)*:
+- `OpenFrankenDriver_v2_Beta_<ver>.exe --verify` — проверка оверлея, TOC и CRC32 всех сжатых чанков `OFB1` в памяти без записи на диск;
+- `OpenFrankenDriver_v2_Beta_<ver>.exe --dry-run [--silent|--clean]` и `--uninstall --dry-run` — сухая симуляция пайплайна без изменений в системе;
 - `setup.exe --verify-installed --report-json check.json` — проверка активного devnode GPU, `NGXCore`, службы `NVDisplay.ContainerLocalSystem`, `nvcplui.exe`, `PhysX` и записи ARP;
-- `setup.exe --validate-package --package-dir <path>` — проверка целостности распакованного пакета без запуска установки и изменений в системе.
+- `--validate-package` (на монолитном `.exe` или с `--package-dir <path>` на `setup.exe`) — проверка целостности пакета без запуска установки.
+
+> В `setup.log` также пишется строка `[UNPACK] timings: threads=... boot=...ms core=...ms total=...ms skipped_physx=... skipped_vcpp=...` с точным временем распаковки.
 
 ---
 

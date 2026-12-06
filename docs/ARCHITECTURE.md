@@ -18,21 +18,21 @@ OpenFrankenDriver v2 — полностью нативный пакет уста
          - Инъекция HKR,,RM1457588,%REG_DWORD%,1 (обход Error 43)
                  |
                  v
-     [2] scripts/inf_utils.py + audit_guards.py + nvcpl_pkg.py + prune.py + physx_pkg.py + signing.py + rust_build.py + smoke_check.py + build.py + release.py + vhd_verify.py (dev-генератор витрины: tools/pack_showcase_v12.py)
-         - Однопроходная распаковка 7z x, поддержка --unpacked-dir в build.py/release.py и предупреждения partial_build_skips при неполных таблицах новых OS-билдов
+     [2] scripts/inf_utils.py + audit_guards.py + nvcpl_pkg.py + prune.py + physx_pkg.py + signing.py + ofb_pack.py + rust_build.py + smoke_check.py + build.py + release.py + vhd_verify.py (dev-генератор витрины: tools/pack_showcase_v12.py)
+         - Однопроходная распаковка официального архива через `7z x`, поддержка --unpacked-dir в build.py/release.py и предупреждения partial_build_skips при неполных таблицах новых OS-билдов
          - Радар 625.xx+: аудит .nvi-фаз активных/транслируемых компонентов (PhysX, MSVCRT, HDAudio, PPC + unlisted .nvi; мёртвый DisplayDriver.nvi пропускается), предупреждение о неизвестных плагинах Display.NvContainer/plugins и новых вырезаемых корневых папках
          - Генерация декларативного PhysX/physx_manifest.json и экспорт контрактов cleanup.* / inf_markers_* в Showcase/package_meta.json
          - Распаковка Win32 NVCPL (nvcpl_pkg.inspect_nvcpl_package) с авто-добором транзитивных DLL, проверкой PE-импортов + DELAY_IMPORT + локалей (`root > en-US`)
-         - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK + чистка Display.Driver (вкл. `.p_`/`.pb_`/`.??_`, SDF-декомпрессия в inf_utils.py и WSL2 .so) и CopyINF во всех Display.Driver/*.inf (корень оставляет только setup.exe)
+         - Вырезание NVI2, NvApp, ShadowPlay, Telemetry, FrameViewSDK + чистка Display.Driver (вкл. `.p_`/`.pb_`/`.??_`, SDF-декомпрессия в inf_utils.py и WSL2 .so) и CopyINF во всех Display.Driver/*.inf (корень оставляет только подписанный uninstaller.exe)
          - Ранний INF-гейт (`smoke_check.validate_package_infs`) сразу после prune.py до сборки nv_disp.cat (CatalogVersion=2, SHA256, RFC3161 или --offline без TSA) и компиляции Rust
-         - Раздельный content-hash кеш Rust (`open_franken_setup` и `open_franken_sfx`, штамп пройденных `cargo test` для пропуска избыточных прогонов без `--force-rust-tests`)
-         - Финальный Smoke Check (`setup.exe`, подписи, `HDAudio`/`PPC`, `infverif.exe`), генерация `.release.json` + `.release_notes.md`, а также 2-командный live VHD-цикл (`vhd_verify.py prepare / collect --target all` с авто-продолжением после `3010` через `phase2.flag` + `RunOnce` и вердиктом PASS/FAIL)
+         - Content-hash кеш Rust (`open_franken_setup`, штамп пройденных `cargo test` для пропуска избыточных прогонов без `--force-rust-tests`)
+         - Финальный Smoke Check (`uninstaller.exe`, подписи, `HDAudio`/`PPC`, `infverif.exe`), генерация `.release.json` + `.release_notes.md`, а также 2-командный live VHD-цикл (`vhd_verify.py prepare / collect --target all` с авто-продолжением после `3010` через `phase2.flag` + `RunOnce` и вердиктом PASS/FAIL)
                  |
                  v
      [3] Компиляция Rust-воркспейса (`src/Cargo.toml`, static CRT)
          - crates/ofd_core (`ofd_core`) -> общие константы, EN/RU i18n, CLI/текст, BackBuffer, Win32/GDI-примитивы, логирование, retry и поиск rc.exe
-         - setup.exe (`open_franken_setup` / src/setup_rust) -> подпись Authenticode
-         - sfx_stub.exe (`open_franken_sfx` / src/sfx_rust) + ;!@OFD@!1 + payload.7z -> подпись Authenticode
+         - uninstaller.exe (`open_franken_setup`, подписанная копия внутри Group 0)
+         - setup.exe (`open_franken_setup` / src/setup_rust) + ;!@OFD@!1 + OFB1 payload (Brotli q=7) -> финальная подпись Authenticode
 ```
 
 ---
@@ -56,20 +56,20 @@ NVIDIA меняет внутренние номера секций (`Section005`
 
 ---
 
-## 4. Нативный SFX-распаковщик (`src/sfx_rust`)
+## 4. Встроенный распаковщик `OFB1` (`src/setup_rust/src/ofb_archive.rs`)
 
-[`src/sfx_rust`](../src/sfx_rust) полностью заменяет проприетарный `7zSD`-распаковщик NVIDIA (`PackageLauncher.exe`):
+Распаковка интегрирована прямо в [`setup.exe`](../src/setup_rust/src/ofb_archive.rs) (отдельный SFX-процесс/окно и внешний архиватор для целевого `.exe` не используются):
 
-- **Многопоточная распаковка с retry:** Использует крейт `sevenz-turbo` (`opt-level = 3` для `sevenz-turbo` / `lzma-turbo` / `crc-turbo`, `1 MiB` буфер копирования) и многопоточный пул закрытия файлов/выставления `FileTimes` (`2–8` потоков, `sync_channel(64)`) для быстрого параллельного декодирования `LZMA2` (~809 МиБ распаковываются за ~4–9 секунд; в тесте `2.67 ГБ` — за ~4.35 с), повторяет операции при кратковременных блокировках Defender/AV и сбрасывает `HIDDEN|SYSTEM|READONLY`.
-- **Метаданные OFD и безопасность путей:** Читает блок `;!@OFD@!1 ... ;!@OFD_END@!` (версия драйвера и каталог распаковки `%SystemDrive%\NVIDIA\OpenFrankenDriver\<ver>`), проверяет целостность 7z-оверлея, в `safe_join` блокирует traversal, NTFS ADS (`:`) и DOS-имена (`CON`, `NUL`, `COM*`/`LPT*`), а маркер `.ofd_sfx_unpack` защищает пользовательские папки от случайного удаления.
-- **Защита от параллельного запуска:** Перед распаковкой проверяет `Local\OpenFrankenDriver_SetupMutex` и удерживает `Local\OpenFrankenDriver_SFXMutex` вплоть до захвата мьютекса процессом `setup.exe`, логирует ошибки в `%ProgramData%\OpenFrankenDriver\setup.log`.
-- **Чистый Win32 GDI UI + CLI:** Отрисовывается через чистый Win32 GDI (с `ExtTextOutW` `ETO_OPAQUE`) с поддержкой DPI-масштабирования и автоопределением языка RU/EN (`--lang=ru|en`); при передаче `--silent` / `-s` / `/s` / `/silent` / `/q` выполняет тихую распаковку, пробрасывает аргументы в `setup.exe` и синхронно удаляет временную папку после выхода `setup.exe`.
+- **Мгновенный старт (`< 50 мс`) и фоновый pure-Rust Brotli:** При запуске синхронно (~15–50 мс) извлекается только `Group 0` (~1.5 МБ: `package_meta.json`, `.cer`, `physx_manifest.json` и подписанный `uninstaller.exe`), сразу открывается главное окно установщика, а остальные файлы (`Group 1 Core` → `Group 2 PhysX` → `Group 3 VCPP`) параллельно декодируются pure-Rust `brotli-decompressor 5.0.3` + `crc32fast 1.5` (`opt-level = 3`, до 16 потоков через `.clamp(2, 16)`) и пишутся **строго последовательно `0 -> EOF` без предварительного `set_len()`** (`SeqFileState` — чтобы не вызывать NTFS VDL `CcZeroData` zero-fill на VHD/SSD, с немедленным закрытием хэндла на `EOF`).
+- **Приоритетные группы и барьеры:** Если пользователь сразу нажал «Установить», установщик начинает с `Group 0`/`Group 1` (`Display.Driver`, `NVCPL`, `HDAudio`, `NVPI`), пропуская невыбранный `PhysX` (`skip_physx`, `Group 2`) или уже актуальный `VC++` (`skip_vcpp`, `Group 3`). Под Крипером отображается анимированная стадия **«РАСПАКОВКА» / `UNPACKING`** с живым прогрессом в CRT.
+- **Безопасность путей и самоочистка:** Читает блок `;!@OFD@!1 ... ;!@OFD_END@!` + `OFB1` TOC с проверкой `CRC32` и границ PE/Authenticode, в `safe_join` блокирует traversal, NTFS ADS (`:`), reparse points и DOS-имена (`CON`, `NUL`, `COM*`/`LPT*`), а маркер `.ofd_sfx_unpack` защищает пользовательские папки от случайного удаления.
+- **Защита от параллельного запуска:** Удерживает `Local\OpenFrankenDriver_SetupMutex` и логирует в `%ProgramData%\OpenFrankenDriver\setup.log`.
 
 ---
 
 ## 5. Нативный установщик и деинсталлятор (`src/setup_rust`)
 
-[`src/Cargo.toml`](../src/Cargo.toml) объединяет общую библиотеку [`src/crates/ofd_core`](../src/crates/ofd_core/src/lib.rs), распаковщик [`src/sfx_rust`](../src/sfx_rust/src/main.rs) и установщик [`src/setup_rust`](../src/setup_rust), который выполняет полный цикл установки и удаления напрямую через Win32 API, `SetupAPI` и `pnputil.exe`:
+[`src/Cargo.toml`](../src/Cargo.toml) объединяет общую библиотеку [`src/crates/ofd_core`](../src/crates/ofd_core/src/lib.rs) и единый установщик [`src/setup_rust`](../src/setup_rust), который выполняет полный цикл распаковки, установки и удаления напрямую через Win32 API, `SetupAPI` и `pnputil.exe`:
 
 | Модуль | Ответственность |
 | --- | --- |
@@ -84,7 +84,8 @@ NVIDIA меняет внутренние номера секций (`Section005`
 | [`win32/`](../src/setup_rust/src/win32/mod.rs) | Модульные Win32-примитивы: `ffi.rs` (`crypt32.dll` CryptoAPI + Toolhelp/Wintrust), `registry.rs` (`RegView`, `reg_read_string_checked`), `process.rs` (`CREATE_SUSPENDED` + Job Object, односнимковый `terminate_processes_by_names`, службы с поллингом `50 ms`/`80 ms`, самоочистка), `devnode.rs` (SetupAPI/`CM_Get_DevNode_Status`, MSI, DriverStore), `mod.rs` (реэкспорт `ofd_core::gdi_shared::show_error_box`), `tests.rs` |
 | [`shortcut.rs`](../src/setup_rust/src/shortcut.rs) | Создание и адресная очистка известных `.lnk`-ярлыков NVCPL/NVPI через COM `IShellLinkW` с RAII COM-гардами и проверкой `HRESULT` |
 | [`slides.rs`](../src/setup_rust/src/slides.rs) | Встроенный Cell-RLE декодер запечённого пака `data/showcase_v12.bin`, EN/RU локализация и перемешивание витрины 17 игр |
-| [`ui/`](../src/setup_rust/src/ui/mod.rs) | Модульный Win32 GDI/GDI+ интерфейс (`mod.rs` с мгновенной рецентровкой по `WM_DISPLAYCHANGE` при `!user_moved` + общий `BackBuffer`, `win_ffi.rs`, `state.rs` с `DeskGeometry`, DPI-кешем `FontCache` и физикой свайпа/желе, `gdi.rs`, `sidebar.rs` и `screens.rs` с кликабельным анимированным Boosty-баблом `BtnBoosty`, `showcase_v12.rs` с кешем сдвига `base_buf`, `fast_sin_rad` LUT, `slide_txt_cache` и частичной clip-отрисовкой `SaveDC`/`IntersectClipRect`, `mascot_physics.rs`, `mascot_render.rs`, `tests.rs`) |
+| [`ofb_archive.rs`](../src/setup_rust/src/ofb_archive.rs) | Парсер PE/OFB1 оверлея (`;!@OFD@!1` + бинарный TOC), проверка `--verify`, `safe_join`/reparse guard, многопоточный pure-Rust Brotli-распаковщик (`Group 0..3`, `SeqFileState` без `set_len()`, `UnpackShared`), `cleanup_partial_unpack_dir` |
+| [`ui/`](../src/setup_rust/src/ui/mod.rs) | Модульный Win32 GDI/GDI+ интерфейс (`mod.rs` с рецентровкой по `WM_DISPLAYCHANGE` и поллингом фоновой распаковки + общий `BackBuffer`, `win_ffi.rs`, `state.rs` с `DeskGeometry` и физикой свайпа/желе, `gdi.rs` + глифы стадии `РАСПАКОВКА`/`UNPACKING`, `sidebar.rs` + прогресс распаковки в CRT и крипере, `screens.rs`, `showcase_v12.rs`, `mascot_physics.rs`, `mascot_render.rs`, `tests.rs`) |
 
 ### Порядок шагов установки (`installer::run_install`)
 
@@ -111,6 +112,6 @@ NVIDIA меняет внутренние номера секций (`Section005`
 
 ## 7. Автотесты и контроль качества
 
-- **Rust (`cargo test --workspace`):** `ofd_core` (CLI, `OwnedHandle`, DPI, `retry_io`), `open_franken_setup` (детерминированные `VirtualOps`-тесты установки/откатов + дымовой рендер всех 3 экранов и котика в memory DC без создания BMP), `open_franken_sfx` (PE-оверлей `;!@OFD@!1`, path-traversal guard, синтетическая распаковка `sevenz-turbo`, GDI-рендер в memory DC).
-- **Python (`python -m unittest discover -s tests -v -b`):** доменные наборы [`test_inf_inject.py`](../tests/test_inf_inject.py), [`test_packaging.py`](../tests/test_packaging.py), [`test_build_release.py`](../tests/test_build_release.py), [`test_docs_sync.py`](../tests/test_docs_sync.py) (общие фикстуры в [`pipeline_helpers.py`](../tests/pipeline_helpers.py)), включая реальный прогон `--unpacked-dir` через `build.run_build`.
-- **Документация и стенд:** [`sync_release_docs.py`](../scripts/sync_release_docs.py) (`--check` сверяет SSOT, README, `SUPPORTED_DEVICES.md` и SVG), `release.py` валидирует готовый `.exe` через `7z t`, `7z l -slt` и headless CLI, а [`vhd_verify.py`](../scripts/vhd_verify.py) обеспечивает полную живую проверку на чистых Windows 10/11 VHD с поддержкой `3010`-перезагрузки.
+- **Rust (`cargo test --workspace`):** `ofd_core` (CLI, `OwnedHandle`, DPI, `retry_io`), `open_franken_setup` (`ofb_archive` PE/OFB1 оверлей, Brotli CRC32, path-traversal guard, приоритетные группы; детерминированные `VirtualOps`-тесты установки/откатов + барьеры распаковки + дымовой рендер UI и стадии `РАСПАКОВКА` в memory DC).
+- **Python (`python -m unittest discover -s tests -v -b`):** доменные наборы [`test_inf_inject.py`](../tests/test_inf_inject.py), [`test_packaging.py`](../tests/test_packaging.py), [`test_build_release.py`](../tests/test_build_release.py), [`test_docs_sync.py`](../tests/test_docs_sync.py), [`test_ofb_pack.py`](../tests/test_ofb_pack.py) (общие фикстуры в [`pipeline_helpers.py`](../tests/pipeline_helpers.py)), включая реальный прогон `--unpacked-dir` через `build.run_build`.
+- **Документация и стенд:** [`sync_release_docs.py`](../scripts/sync_release_docs.py) (`--check` сверяет SSOT, README, `SUPPORTED_DEVICES.md` и SVG), `release.py` валидирует готовый `.exe` через `OFB1` TOC (`ofb_pack.inspect_ofb`) и headless CLI (`--verify`, `--validate-package`, `--dry-run`), а [`vhd_verify.py`](../scripts/vhd_verify.py) обеспечивает полную живую проверку на чистых Windows 10/11 VHD с поддержкой `3010`-перезагрузки.

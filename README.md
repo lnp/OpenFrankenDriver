@@ -19,7 +19,7 @@
 
 <br>
 
-<a href="https://disk.yandex.ru/d/MySYvwWxD-weKA"><img src="assets/btn_download_ru.svg" alt="Скачать OpenFrankenDriver 621.47 v2 Beta (Яндекс Диск, ~809 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty.svg" alt="Поддержать проект на Boosty" height="48"></a>
+<a href="https://drive.google.com/file/d/1RhDJZRgJ7ka5-DEX22umMKV4FpNrhfwt/view?usp=sharing"><img src="assets/btn_download_ru.svg" alt="Скачать OpenFrankenDriver 621.47 v2 Beta (Google Drive, ~912 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_half.svg" alt="Поддержать проект на Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_ru_half.svg" alt="Поддержать через ЮMoney (410012971644163)" height="48"></a>
 <br>
 <a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_ru.svg" alt="Скачать OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Яндекс.Диск" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) на GitHub" height="48"></a>
 <br>
@@ -27,41 +27,19 @@
 
 <br><br>
 
-[**Ключевые возможности**](#openfrankendriver-v2--инженерная-сводка) • [**Быстрая установка**](#быстрая-установка) • [**Linux / Ubuntu**](#linux) • [**Релизы и Changelog**](https://github.com/lnp/OpenFrankenDriver/releases) • [**Сборка с нуля**](#как-собрать-драйвер-самостоятельно) • [**Видеокарты**](docs/SUPPORTED_DEVICES.md) • [**Архитектура**](docs/ARCHITECTURE.md) • [**Разбор NVI2**](docs/INSTALLER_REVERSE_ENGINEERING.md) • [**Проблемы**](docs/TROUBLESHOOTING.md)
+[**Ключевые преимущества**](#openfrankendriver-v2--инженерная-сводка) • [**Быстрая установка**](#быстрая-установка) • [**Linux / Ubuntu**](#linux) • [**Релизы и Changelog**](https://github.com/lnp/OpenFrankenDriver/releases) • [**Сборка с нуля**](#как-собрать-драйвер-самостоятельно) • [**Видеокарты**](docs/SUPPORTED_DEVICES.md) • [**Архитектура**](docs/ARCHITECTURE.md) • [**Разбор NVI2**](docs/INSTALLER_REVERSE_ENGINEERING.md) • [**Проблемы**](docs/TROUBLESHOOTING.md)
 
 </div>
 
 ---
 
-## OpenFrankenDriver v2 — инженерная сводка
+<a id="openfrankendriver-v2--инженерная-сводка"></a>
 
-<table>
-  <tbody>
-    <tr>
-      <td width="224" align="center" valign="middle">
-        <img src="assets/kpi_v2_ru.svg" width="212" alt="~77–86s, ~809 MiB, 70 GPU">
-      </td>
-      <td valign="middle">
-        <img src="assets/tag_g1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; Нативный Win32 на Rust: без NVI2, IE/MSHTML и CEF<br>
-        <img src="assets/tag_g2.svg" height="16" align="absmiddle" alt="02 /">&nbsp; Без NvApp и телеметрии (_nvtopps DisableLoad=1)<br>
-        <img src="assets/tag_g3.svg" height="16" align="absmiddle" alt="03 /">&nbsp; Win32-панель nvcplui.exe без Store и интернета<br>
-        <img src="assets/tag_g4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; <!--OFD:KPI_LINE_RU-->70 карт (RM1457588=1), PhysX, HDAudio, NVPI, 17 игр<!--/OFD:KPI_LINE_RU--><br>
-        <img src="assets/tag_g5.svg" height="16" align="absmiddle" alt="05 /">&nbsp; Нетронутый nvlddmkm.sys (EAC/Vanguard) + --uninstall
-      </td>
-    </tr>
-    <tr>
-      <td width="224" align="center" valign="middle">
-        <img src="assets/kpi_nvi2_ru.svg" width="212" alt="~4–5 мин, 43 .inf, x86 COM">
-      </td>
-      <td valign="middle">
-        <img src="assets/tag_r1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; 32-bit COM (NVI2.DLL): кэш Installer2, фриз старта<br>
-        <img src="assets/tag_r2.svg" height="16" align="absmiddle" alt="02 /">&nbsp; Встроенный IE (MSHTML) и iframe gfwsl.geforce.com<br>
-        <img src="assets/tag_r3.svg" height="16" align="absmiddle" alt="03 /">&nbsp; Тянет NVIDIA App (libcef.dll) и NvTelemetry<br>
-        <img src="assets/tag_r4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; 1-поточный перебор 43 INF (&gt; 50 МБ) до setup
-      </td>
-    </tr>
-  </tbody>
-</table>
+## OpenFrankenDriver v2 — ключевые преимущества
+
+<p align="center">
+  <img src="assets/hero_benefits_ru.svg" alt="OpenFrankenDriver v2 — 6 ключевых преимуществ" width="100%">
+</p>
 
 ### Почему мы отказались от официального установщика NVIDIA (`NVI2`)
 
@@ -71,16 +49,16 @@
 - **Использует встроенный Internet Explorer (`MSHTML`):** интерфейс `NVI2UI.DLL` строится вокруг ActiveX-контейнера `AtlAxWin140` / `CLSID_WebBrowser` и подгружает экран прогресса через внешний `iframe` на `gfwsl.geforce.com`.
 - **Навязывает `NVIDIA App` и телеметрию:** тащит Chromium (`libcef.dll`), фоновые контейнеры `NvContainer.*`, службы `NvTelemetry` и плагин `_nvtopps`, а классическую Win32 Панель управления прячет за Microsoft Store — из-за чего на урезанных и LTSC-сборках Windows она часто не ставится вообще.
 
-В **OpenFrankenDriver v2** прослойка `NVI2` и `NVIDIA App` удалены полностью. Многопоточный SFX-распаковщик [`src/sfx_rust`](src/sfx_rust) (`sevenz-turbo`) разворачивает пакет за **~4–9 секунд**, а нативный установщик [`src/setup_rust`](src/setup_rust) мгновенно подбирает оптимальный `.inf` по PCI Hardware ID (`nv_dispi.inf`), нативно доверяет сертификату через `crypt32.dll` (без `certutil.exe`), ставит драйвер напрямую через Windows SetupAPI и `pnputil` (мгновенно перецентрируя окно при смене разрешения и параллельно доустанавливая VC++), отключает `_nvtopps` (`DisableLoad=1`) и разворачивает автономную Win32-панель `nvcplui.exe`. Всё вместе укладывается в **~77–86 секунд**.
+В **OpenFrankenDriver v2** прослойка `NVI2` и `NVIDIA App` удалены полностью. Единый нативный инсталлятор [`src/setup_rust`](src/setup_rust) открывается мгновенно (`< 50 мс`), параллельно в фоне разворачивает `OFB1` Brotli-пакет (стадия `РАСПАКОВКА` за **~2–4 секунды**), мгновенно подбирает оптимальный `.inf` по PCI Hardware ID (`nv_dispi.inf`), нативно доверяет сертификату через `crypt32.dll` (без `certutil.exe`), ставит драйвер напрямую через Windows SetupAPI и `pnputil` (мгновенно перецентрируя окно при смене разрешения и параллельно доустанавливая VC++), отключает `_nvtopps` (`DisableLoad=1`) и разворачивает автономную Win32-панель `nvcplui.exe`. Всё вместе укладывается в **~75–85 секунд**.
 
 ---
 
 ## Быстрая установка
 
-1. **Скачайте установщик** по кнопке в шапке или по прямой ссылке: [Яндекс Диск (~809 МиБ / 849 МБ)](https://disk.yandex.ru/d/MySYvwWxD-weKA).
+1. **Скачайте установщик** по кнопке в шапке или по прямой ссылке: [Google Drive (~912 МиБ / 956 МБ)](https://drive.google.com/file/d/1RhDJZRgJ7ka5-DEX22umMKV4FpNrhfwt/view?usp=sharing).
 2. *(При упорной Ошибке 43 или переходе со старых/битых сборок)* Удалите предыдущий драйвер через **DDU (Display Driver Uninstaller)** в безопасном режиме Windows.
 3. Запустите `OpenFrankenDriver_v2_Beta_621.47.exe` *(при срабатывании Windows SmartScreen нажмите «Подробнее» -> «Выполнить в любом случае» — пакет подписан локальным сертификатом проекта; отключать проверку подписи драйверов Windows и включать `testsigning` не нужно)*.
-4. Распаковка займёт **~4–9 секунд**, после чего откроется окно установщика:
+4. Главное окно открывается мгновенно (`< 50 мс`), пока в фоне (за **~2–4 секунды**) идёт распаковка под Крипером:
    - Отметьте нужные компоненты (видеодрайвер + классическая Панель управления Win32, HD Audio, PhysX, VC++ Runtime, **NVIDIA Profile Inspector v3.0.2.1** — по умолчанию включён).
    - **Рекомендуется при переходе с официального драйвера NVIDIA** отметить галочку **«Чистая установка»**: она остановит фоновые службы `NVIDIA App`/`NvTelemetry`, удалит их каталоги, кэши шейдеров и прежние OEM INF после проверки и резервного экспорта текущего драйвера (`pnputil /export-driver`) для отката (если старый драйвер занят системой, установщик сам попросит перезагрузку в конце).
    - По умолчанию включена опция **«Запретить перезапись через Windows Update»** — сохраняет прежние значения политик перед блокировкой и не даёт Windows Update молча затереть драйвер стоковым (возвращаются при снятии галочки или удалении).
@@ -151,13 +129,13 @@
    - Извлечёт автономную Win32 Панель управления (`nvcplui.exe`) из `Display.Driver\NVCPL\*.appx|*.msix|*.msixbundle|*.appxbundle`;
    - Вырежет NVI2-остатки (`DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), скрытую телеметрию (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`), ноутбучные OEM INF (по умолчанию; `--keep-oem-infs` сохраняет их) и **~610–640 МБ** Linux/WSL2-библиотек (`*.so`, `nvidia-smi` ELF) внутри `Display.Driver` с чисткой INF-ссылок (флаг `--keep-wsl` оставляет WSL2);
    - Пересоберёт и подпишет каталог безопасности `nv_disp.cat` (`CatalogVersion=2`, `SHA256`) со штампом времени RFC3161 (или чисто офлайн без TSA при `--offline`);
-   - Скомпилирует и подпишет [`src/setup_rust`](src/setup_rust) с запечённым V12+ ASCII/Braille Showcase (<!--OFD:SC_COUNT-->17<!--/OFD:SC_COUNT--> игр, `data/showcase_v12.bin`, быстрый DIBSection-рендерер, кеш `build_cache/engine/<hash>/` + `--prebuilt-engine`), обрежет `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, добавит NVPI, пройдёт **Smoke Check** (вкл. проверку INF через WDK `infverif.exe` и висячих секций `AddReg`/`Services`/`RegisterDlls`), соберёт SFX-стаб [`src/sfx_rust`](src/sfx_rust) и проверит финальный `.exe` через `signtool verify /pa`.
+   - Скомпилирует и подпишет чистый [`src/setup_rust`](src/setup_rust) (кладя подписанный `uninstaller.exe` в bootstrap, со встроенным экраном анимации распаковки V12, кешем `build_cache/engine/<hash>/` + `--prebuilt-engine`), обрежет `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, добавит NVPI, пройдёт **Smoke Check** (вкл. проверку INF через WDK `infverif.exe` и висячих секций `AddReg`/`Services`/`RegisterDlls`), упакует пакет в `OFB1` (`Brotli q=7`) поверх неподписанного `setup.exe` и проверит финальный `.exe` через `signtool verify /pa`.
 
 ---
 
 ### Способ 2: Полный релиз и ручная сборка
 
-Для полного релизного прогона (пересборка бинарников без `--prebuilt-engine`, обновление документации/SVG и проверка пакета) используйте [`scripts/release.py`](scripts/release.py), а пошаговые команды каждого этапа (`inject.py`, `makecat`, `signtool`, сборка Rust и упаковка `payload.7z`) вынесены в единый справочник [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) и [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Для полного релизного прогона (пересборка бинарников без `--prebuilt-engine`, обновление документации/SVG и проверка пакета) используйте [`scripts/release.py`](scripts/release.py), а пошаговые команды каждого этапа (`inject.py`, `makecat`, `signtool`, сборка Rust и упаковка `OFB1`) вынесены в единый справочник [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) и [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -177,4 +155,4 @@
 
 ## Лицензия
 
-Исходный код установщика, SFX-распаковщика, скриптов сборки и база устройств распространяются под лицензией **MIT** ([LICENSE](LICENSE)). Бинарные драйверы NVIDIA являются собственностью NVIDIA Corporation.
+Исходный код установщика (со встроенным OFB1-распаковщиком), скриптов сборки и база устройств распространяются под лицензией **MIT** ([LICENSE](LICENSE)). Бинарные драйверы NVIDIA являются собственностью NVIDIA Corporation.

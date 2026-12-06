@@ -63,9 +63,10 @@ class TestSyncReleaseDocs(unittest.TestCase):
             with open(os.path.join(td, "README_EN.md"), encoding="utf-8") as f:
                 rd_en = f.read()
             self.assertIn("OpenFrankenDriver_v2_Beta_621.40.exe".replace("621.40", "625.10"), rd_en)
-            self.assertIn("10 GPUs (RM1457588=1)", rd_en)
+            self.assertIn("**10 mutant GPU entries**", rd_en)
             self.assertIn("<!--OFD:OTHER_GPUS-->and 4 other<!--/OFD:OTHER_GPUS-->", rd_en)
             self.assertIn("~610–640 MiB", rd_en)
+            self.assertNotIn("17 games", rd_en)
 
             # Marker sync works even when surrounding prose (e.g., chip list) changes
             with open(os.path.join(td, "README_EN.md"), "w", encoding="utf-8") as f:

@@ -158,7 +158,7 @@ def _render_kpi_svg(aria, line1_sub, size_unit, line2_sub, mib, gpus):
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 212 136" width="212" height="136" role="img" aria-label="{aria}">'
         '<rect width="212" height="136" fill="#111B14"/>'
         '<rect width="5" height="136" fill="#76B900"/>'
-        '<text x="18" y="32" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#B8FF44">~77–86s</text>'
+        '<text x="18" y="32" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#B8FF44">~75–85s</text>'
         f'<text x="18" y="48" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#8EAD96">{line1_sub}</text>'
         f'<text x="18" y="78" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#F0F6FC">~{mib} {size_unit}</text>'
         f'<text x="18" y="94" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#8EAD96">{line2_sub}</text>'
@@ -181,8 +181,8 @@ def render_svg_assets(ssot):
         414, "#0D1215", "#243038", "#445A4A", "#6D8A73", "#A5B4AB", "#5E7A65",
         f"Download {ver} v2 Beta", f"DOWNLOAD {ver} v2 BETA", f"[{mib} MiB]", 13,
     )
-    kpi_ru = _render_kpi_svg(f"~77–86с, ~{mib} МиБ, {gpus} GPU", "установка (~5–9с распаковка)", "МиБ", "монолитный Rust SFX", mib, gpus)
-    kpi_en = _render_kpi_svg(f"~77–86s, ~{mib} MiB, {gpus} GPU", "install (~5–9s sevenz-turbo)", "MiB", "monolithic Rust SFX", mib, gpus)
+    kpi_ru = _render_kpi_svg(f"~75–85с, ~{mib} МиБ, {gpus} GPU", "установка (~2.5с, < 50мс старт)", "МиБ", "единый Rust OFB1", mib, gpus)
+    kpi_en = _render_kpi_svg(f"~75–85s, ~{mib} MiB, {gpus} GPU", "install (~2.5s, < 50ms launch)", "MiB", "unified Rust OFB1", mib, gpus)
 
     return {
         os.path.join("assets", "btn_download_ru.svg"): btn_ru,
@@ -285,15 +285,15 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
     if is_ru:
         other_w = _ru_plural(other, "конфигурация", "конфигурации", "конфигураций")
         out = _replace_marker(out, "OTHER_GPUS", f"и ещё {other} {other_w}", r"и ещё \d+ конфигураци(?:я|и|й)")
-        out = re.sub(r"\(Яндекс Диск, ~\d+ МиБ\)", f"(Яндекс Диск, ~{mib} МиБ)", out)
+        out = re.sub(r"\((?:Google Drive|Яндекс Диск), ~\d+ МиБ\)", f"(Google Drive, ~{mib} МиБ)", out)
         out = re.sub(r"~\d+ МиБ / \d+ МБ", f"~{mib} МиБ / {mb} МБ", out)
-        out = re.sub(r"alt=\"~77–86s, ~\d+ MiB, \d+ GPU\"", f"alt=\"~77–86s, ~{mib} MiB, {gpus} GPU\"", out)
-        out = _replace_marker(
-            out,
-            "KPI_LINE_RU",
-            f"{gpus} карт (RM1457588=1), PhysX, HDAudio, NVPI, {sc} игр",
-            r"\d+ карт \(RM1457588=1\), PhysX, HDAudio, NVPI, \d+ игр",
-        )
+        out = re.sub(r'alt="~(?:77–86|75–85)[sс], ~\d+ (?:MiB|МиБ), \d+ GPU"', f'alt="~75–85s, ~{mib} MiB, {gpus} GPU"', out)
+        if "<!--OFD:KPI_LINE_RU-->" in out:
+            out = _replace_marker(
+                out,
+                "KPI_LINE_RU",
+                f"{gpus} карт (RM1457588=1), PhysX, HDAudio, NVPI",
+            )
         out = _replace_marker(
             out,
             "MUTANT_GPUS_RU",
@@ -307,23 +307,21 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
             f"and {other} other",
             r"and \d+ other",
         )
-        out = re.sub(r"\(Yandex Disk, ~\d+ MiB\)", f"(Yandex Disk, ~{mib} MiB)", out)
+        out = re.sub(r"\((?:Google Drive|Yandex Disk), ~\d+ MiB\)", f"(Google Drive, ~{mib} MiB)", out)
         out = re.sub(r"~\d+ MiB / \d+ MB", f"~{mib} MiB / {mb} MB", out)
-        out = re.sub(r"alt=\"~77–86s, ~\d+ MiB, \d+ GPU\"", f"alt=\"~77–86s, ~{mib} MiB, {gpus} GPU\"", out)
-        out = _replace_marker(
-            out,
-            "KPI_LINE_EN",
-            f"{gpus} GPUs (RM1457588=1), PhysX, HDAudio, NVPI, {sc} games",
-            r"\d+ GPUs \(RM1457588=1\), PhysX, HDAudio, NVPI, \d+ games",
-        )
+        out = re.sub(r'alt="~(?:77–86|75–85)[sс], ~\d+ (?:MiB|МиБ), \d+ GPU"', f'alt="~75–85s, ~{mib} MiB, {gpus} GPU"', out)
+        if "<!--OFD:KPI_LINE_EN-->" in out:
+            out = _replace_marker(
+                out,
+                "KPI_LINE_EN",
+                f"{gpus} GPUs (RM1457588=1), PhysX, HDAudio, NVPI",
+            )
         out = _replace_marker(
             out,
             "MUTANT_GPUS_EN",
             f"**{gpus} mutant GPU entries**",
             r"\*\*\d+ mutant GPU entries\*\*",
         )
-        if "<!--OFD:SC_COUNT-->" not in out:
-            out = re.sub(r"the \d+-game showcase", f"the {sc}-game showcase", out)
 
     out = _replace_marker(out, "SC_COUNT", f"{sc}")
     out = re.sub(r"NVIDIA Profile Inspector v\d+(?:\.\d+)+", f"NVIDIA Profile Inspector v{nvpi}", out)
@@ -335,7 +333,7 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
             out,
         )
         out = re.sub(
-            r'(\[(?:Яндекс Диск|Yandex Disk|Скачать|Download) \([^\]]+\)\]\()https?://[^)]+?(\))',
+            r'(\[(?:Google Drive|Яндекс Диск|Yandex Disk|Скачать|Download) \([^\]]+\)\]\()https?://[^)]+?(\))',
             rf"\g<1>{clean_url}\g<2>",
             out,
         )
@@ -436,6 +434,18 @@ def sync_all(
                     v1_url=v1_url,
                 )
             targets[name] = updated
+
+    for hero_rel, hero_pat, hero_rep in (
+        (os.path.join("assets", "hero_benefits_ru.svg"), r">\d+\s+карт-мутантов работают</text>", f">{ssot['gpu_count']} карт-мутантов работают</text>"),
+        (os.path.join("assets", "hero_benefits_en.svg"), r">\d+\s+mutant GPUs work out of</text>", f">{ssot['gpu_count']} mutant GPUs work out of</text>"),
+    ):
+        hero_full = os.path.join(repo_dir, hero_rel)
+        if os.path.isfile(hero_full):
+            with open(hero_full, "r", encoding="utf-8") as hf:
+                h_orig = hf.read()
+            h_new = re.sub(hero_pat, hero_rep, h_orig)
+            if h_new != h_orig:
+                targets[hero_rel] = h_new
 
     changed = []
     for rel, desired in targets.items():

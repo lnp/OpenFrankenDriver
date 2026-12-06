@@ -17,7 +17,7 @@
 4. **Навязанный стек `NVIDIA App` и телеметрии:**
    Штатная поставка тащит `Display.NvApp` со встроенным Chromium (`libcef.dll`), набором контейнеров `NvContainer.*` и фоновыми службами телеметрии (`NvTelemetry`, плагин `_nvtopps`).
 
-> В OpenFrankenDriver v2 весь стек `NVI2` полностью удалён. Выбор целевого INF выполняется за миллисекунды с ранжированием специфичности PCI Hardware ID (`gpu::select_display_inf_with_contracts`), а установка выполняется напрямую через `pnputil.exe` и Win32 SetupAPI за ~77–86 секунд вместе с распаковкой.
+> В OpenFrankenDriver v2 весь стек `NVI2` полностью удалён. Выбор целевого INF выполняется за миллисекунды с ранжированием специфичности PCI Hardware ID (`gpu::select_display_inf_with_contracts`), а установка выполняется напрямую через `pnputil.exe` и Win32 SetupAPI за ~75–85 секунд вместе с распаковкой.
 
 ---
 
@@ -41,6 +41,6 @@
 
 ## 3. Порядок шагов при сборке и запуске v2
 
-1. `scripts/build.py` применяет патч `nv_dispi.inf`, чистит `CopyINF` и телеметрию по всем `Display.Driver/*.inf`, запускает **Phase Guard**, строит `physx_manifest.json`, пересобирает и подписывает `nv_disp.cat`, компилирует `src/setup_rust` и `src/sfx_rust`, удаляет `NVI2` и блоат-пакеты и упаковывает всё в единый подписанный `.exe`.
-2. При запуске `src/sfx_rust` в многопоточном режиме (`sevenz-turbo`) удерживает `Local\OpenFrankenDriver_SFXMutex` до захвата `Local\OpenFrankenDriver_SetupMutex`, распаковывает архив в `%SystemDrive%\NVIDIA\OpenFrankenDriver\<ver>` с маркером `.ofd_sfx_unpack` и передаёт управление подписанному `setup.exe`.
+1. `scripts/build.py` применяет патч `nv_dispi.inf`, чистит `CopyINF` и телеметрию по всем `Display.Driver/*.inf`, запускает **Phase Guard**, строит `physx_manifest.json`, пересобирает и подписывает `nv_disp.cat`, компилирует `src/setup_rust`, кладёт подписанный `uninstaller.exe` в bootstrap (`Group 0`), удаляет `NVI2` и блоат-пакеты и упаковывает всё в единый подписанный `.exe` с `OFB1` (`Brotli q=7`) оверлеем.
+2. При запуске единый `setup.exe` удерживает `Local\OpenFrankenDriver_SetupMutex`, за `< 50 мс` распаковывает bootstrap в `%SystemDrive%\NVIDIA\OpenFrankenDriver\<ver>` с маркером `.ofd_sfx_unpack` и сразу открывает GUI (параллельно дораспаковывая `Group 1..3` на лету).
 3. Все действия установщика протоколируются в `%ProgramData%\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`).

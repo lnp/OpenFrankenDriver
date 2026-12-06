@@ -19,7 +19,7 @@
 
 <br>
 
-<a href="https://disk.yandex.ru/d/MySYvwWxD-weKA"><img src="assets/btn_download_en.svg" alt="Download OpenFrankenDriver 621.47 v2 Beta (Yandex Disk, ~809 MiB)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty.svg" alt="Support on Boosty" height="48"></a>
+<a href="https://drive.google.com/file/d/1RhDJZRgJ7ka5-DEX22umMKV4FpNrhfwt/view?usp=sharing"><img src="assets/btn_download_en.svg" alt="Download OpenFrankenDriver 621.47 v2 Beta (Google Drive, ~912 MiB)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_half.svg" alt="Support on Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_en_half.svg" alt="Donate via YooMoney (410012971644163)" height="48"></a>
 <br>
 <a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_en.svg" alt="Download OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Yandex Disk" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) on GitHub" height="48"></a>
 <br>
@@ -27,41 +27,19 @@
 
 <br><br>
 
-[**Engineering Blueprint**](#openfrankendriver-v2--engineering-blueprint) • [**Quick Install**](#quick-install) • [**Linux / Ubuntu**](#linux) • [**Releases & Changelog**](https://github.com/lnp/OpenFrankenDriver/releases) • [**Build From Source**](#how-to-build-from-official-nvidia-drivers) • [**Supported GPUs**](docs/SUPPORTED_DEVICES.md) • [**Architecture**](docs/ARCHITECTURE.md) • [**NVI2 Reversing**](docs/INSTALLER_REVERSE_ENGINEERING.md) • [**Troubleshooting**](docs/TROUBLESHOOTING.md)
+[**Key Advantages**](#openfrankendriver-v2--engineering-blueprint) • [**Quick Install**](#quick-install) • [**Linux / Ubuntu**](#linux) • [**Releases & Changelog**](https://github.com/lnp/OpenFrankenDriver/releases) • [**Build From Source**](#how-to-build-from-official-nvidia-drivers) • [**Supported GPUs**](docs/SUPPORTED_DEVICES.md) • [**Architecture**](docs/ARCHITECTURE.md) • [**NVI2 Reversing**](docs/INSTALLER_REVERSE_ENGINEERING.md) • [**Troubleshooting**](docs/TROUBLESHOOTING.md)
 
 </div>
 
 ---
 
-## OpenFrankenDriver v2 — Engineering Blueprint
+<a id="openfrankendriver-v2--engineering-blueprint"></a>
 
-<table>
-  <tbody>
-    <tr>
-      <td width="224" align="center" valign="middle">
-        <img src="assets/kpi_v2_en.svg" width="212" alt="~77–86s, ~809 MiB, 70 GPU">
-      </td>
-      <td valign="middle">
-        <img src="assets/tag_g1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; Pure Rust Win32: zero NVI2, IE/MSHTML, or CEF<br>
-        <img src="assets/tag_g2.svg" height="16" align="absmiddle" alt="02 /">&nbsp; Zero NvApp/telemetry (_nvtopps DisableLoad=1)<br>
-        <img src="assets/tag_g3.svg" height="16" align="absmiddle" alt="03 /">&nbsp; Offline Win32 nvcplui.exe on Win 10/11 &amp; LTSC<br>
-        <img src="assets/tag_g4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; <!--OFD:KPI_LINE_EN-->70 GPUs (RM1457588=1), PhysX, HDAudio, NVPI, 17 games<!--/OFD:KPI_LINE_EN--><br>
-        <img src="assets/tag_g5.svg" height="16" align="absmiddle" alt="05 /">&nbsp; Untouched nvlddmkm.sys (EAC/Vanguard) + --uninstall
-      </td>
-    </tr>
-    <tr>
-      <td width="224" align="center" valign="middle">
-        <img src="assets/kpi_nvi2_en.svg" width="212" alt="~4–5 min, 43 .inf, x86 COM">
-      </td>
-      <td valign="middle">
-        <img src="assets/tag_r1.svg" height="16" align="absmiddle" alt="01 /">&nbsp; 32-bit x86 COM (NVI2): Installer2 startup stall<br>
-        <img src="assets/tag_r2.svg" height="16" align="absmiddle" alt="02 /">&nbsp; Embedded IE (MSHTML): AtlAxWin140 + gfwsl iframe<br>
-        <img src="assets/tag_r3.svg" height="16" align="absmiddle" alt="03 /">&nbsp; Bundles NVIDIA App (libcef.dll) &amp; NvTelemetry<br>
-        <img src="assets/tag_r4.svg" height="16" align="absmiddle" alt="04 /">&nbsp; Single-thread scan of 43 INFs (&gt;50 MB) pre-setup
-      </td>
-    </tr>
-  </tbody>
-</table>
+## OpenFrankenDriver v2 — Key Advantages
+
+<p align="center">
+  <img src="assets/hero_benefits_en.svg" alt="OpenFrankenDriver v2 — 6 Key Advantages" width="100%">
+</p>
 
 ### Why We Replaced NVIDIA's Official Installer (`NVI2`)
 
@@ -71,20 +49,20 @@ NVIDIA's stock installer carries a 2000s-era COM legacy stack bundled with moder
 - **Embedded Internet Explorer (`MSHTML`) UI:** `NVI2UI.DLL` hosts `AtlAxWin140` / `CLSID_WebBrowser` and loads its installer presentation via an external `iframe` pointing to `gfwsl.geforce.com`.
 - **Bundled `NVIDIA App`, telemetry, and MS Store lock-in:** The stock flow drags in Chromium (`libcef.dll`), `NvContainer.*` services, `NvTelemetry`, and the `_nvtopps` plugin, while withholding the classic Win32 Control Panel behind Microsoft Store (leaving stripped or Windows LTSC installs without Control Panel access).
 
-**OpenFrankenDriver v2** removes `NVI2` and `NVIDIA App` completely. Our multi-threaded Rust SFX launcher [`src/sfx_rust`](src/sfx_rust) (`sevenz-turbo`) extracts the package in **~4–9 seconds**, and [`src/setup_rust`](src/setup_rust) matches your exact GPU Hardware ID directly against the patched INF, imports the trust certificate natively via `crypt32.dll` (zero `certutil.exe`), installs via Windows SetupAPI & `pnputil` (immediately re-centering on display mode switches and overlapping VC++ runtimes), disables `_nvtopps` (`DisableLoad=1`), and deploys the standalone Win32 `nvcplui.exe` — finishing in **~77–86 seconds** total.
+**OpenFrankenDriver v2** removes `NVI2` and `NVIDIA App` completely. Our unified native Rust installer [`src/setup_rust`](src/setup_rust) opens instantaneously (`< 50 ms`) and unpacks the embedded `OFB1` Brotli payload in the background (~**2–4 seconds**), matches your exact GPU Hardware ID directly against the patched INF, imports the trust certificate natively via `crypt32.dll` (zero `certutil.exe`), installs via Windows SetupAPI & `pnputil` (immediately re-centering on display mode switches and overlapping VC++ runtimes), disables `_nvtopps` (`DisableLoad=1`), and deploys the standalone Win32 `nvcplui.exe` — finishing in **~75–85 seconds** total.
 
 ---
 
 ## Quick Install
 
-1. **Download the installer** via the button above or directly from [Yandex Disk (~809 MiB / 849 MB)](https://disk.yandex.ru/d/MySYvwWxD-weKA).
+1. **Download the installer** via the button above or directly from [Google Drive (~912 MiB / 956 MB)](https://drive.google.com/file/d/1RhDJZRgJ7ka5-DEX22umMKV4FpNrhfwt/view?usp=sharing).
 2. *(If switching from broken builds or persistent Error 43)* Run **DDU (Display Driver Uninstaller)** in Windows Safe Mode first.
 3. Launch `OpenFrankenDriver_v2_Beta_621.47.exe` *(if Windows SmartScreen prompts, click More info -> Run anyway — the package is signed with the project's local code-signing certificate; Windows `testsigning` mode is never required)*.
-4. Unpacking finishes in **~4–9 seconds**, opening the setup window:
+4. The setup window opens instantaneously (`< 50 ms`) while unpacking completes in the background (~**2–4 seconds**):
    - Select components (Display Driver + Classic Win32 Control Panel, HD Audio, PhysX, VC++ Runtime, **NVIDIA Profile Inspector v3.0.2.1** — checked by default).
    - **Recommended when coming from official NVIDIA drivers:** check **Clean Install** (`Чистая установка`) — after validating the new INF and exporting the previous Display OEM (`pnputil /export-driver`) for rollback, it stops stock `NVIDIA App`/`NvTelemetry` services, removes their directories, old OEM INFs, and shader caches (if Windows needs a reboot to unload the previous kernel driver, setup asks once at the end).
    - **Block Windows Update driver overwrites** is enabled by default, snapshots pre-existing policies before blocking, and restores them automatically when unchecked or uninstalled.
-5. In **~1.5 minutes**, your mutant GPU initializes without Error 43, with the classic **NVIDIA Control Panel** added to your desktop context menu, Desktop, and Start Menu. Temporary SFX unpack files are removed automatically when setup exits (or on reboot via `MoveFileExW`).
+5. In **~1.5 minutes**, your mutant GPU initializes without Error 43, with the classic **NVIDIA Control Panel** added to your desktop context menu, Desktop, and Start Menu. The temporary unpack directory is removed automatically when setup exits (or on reboot via `MoveFileExW`).
 
 > **CLI & Logs:**
 > - Unattended install: `OpenFrankenDriver_v2_Beta_621.47.exe --silent` (`/s`, `/q`, `--clean`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=en|ru`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>` are also supported; exits with `3010` when a reboot is required).
@@ -151,13 +129,13 @@ You can build OpenFrankenDriver v2 cleanly from any official NVIDIA DCH WHQL ins
    - Extracts the standalone Win32 Control Panel (`nvcplui.exe`) from `Display.Driver\NVCPL\*.appx|*.msix|*.msixbundle|*.appxbundle`;
    - Prunes dead NVI2 remnants (`DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), telemetry (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`), laptop OEM INFs (stripped by default; pass `--keep-oem-infs` to retain them), and **~610–640 MiB** of Linux/WSL2 GPU libraries (`*.so`, `nvidia-smi` ELF) inside `Display.Driver` cleanly from all INFs (pass `--keep-wsl` if you need WSL2 GPU compute);
    - Compiles and signs `nv_disp.cat` (`CatalogVersion=2`, `SHA256`) with an RFC3161 timestamp (or honest offline Authenticode when `--offline` is set);
-   - Compiles and signs [`src/setup_rust`](src/setup_rust) with the baked V12+ ASCII/Braille <!--OFD:SC_COUNT-->17<!--/OFD:SC_COUNT-->-game showcase (`data/showcase_v12.bin`, fast DIBSection renderer, content-hash cache `build_cache/engine/<hash>/` + `--prebuilt-engine`), trims `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, bundles NVPI, runs pre-pack **Smoke Checks** (including WDK `infverif.exe` and dangling `AddReg`/`Services`/`RegisterDlls` validation across all package INFs), builds the [`src/sfx_rust`](src/sfx_rust) stub, packs the monolithic `.exe`, and verifies signatures via `signtool verify /pa`.
+   - Compiles and signs clean [`src/setup_rust`](src/setup_rust) (bundling signed `uninstaller.exe` in bootstrap, with the embedded V12 unpacking animation screen, content-hash cache `build_cache/engine/<hash>/` + `--prebuilt-engine`), trims `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, bundles NVPI, runs pre-pack **Smoke Checks** (including WDK `infverif.exe` and dangling `AddReg`/`Services`/`RegisterDlls` validation across all package INFs), packs the `OFB1` (`Brotli q=7`) overlay onto unsigned `setup.exe`, and verifies signatures via `signtool verify /pa`.
 
 ---
 
 ### Method 2: Full Release Pipeline & Manual Steps
 
-For a full release run (rebuilding Rust binaries without `--prebuilt-engine`, syncing docs/SVGs, and validating the package), use [`scripts/release.py`](scripts/release.py). Step-by-step manual commands (`inject.py`, `makecat`, `signtool`, Rust build, and `payload.7z` packing) live in a single source of truth at [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) and [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For a full release run (rebuilding Rust binaries without `--prebuilt-engine`, syncing docs/SVGs, and validating the package), use [`scripts/release.py`](scripts/release.py). Step-by-step manual commands (`inject.py`, `makecat`, `signtool`, Rust build, and `OFB1` packing) live in a single source of truth at [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) and [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -177,4 +155,4 @@ If your mutant card is missing from [Supported Hardware](docs/SUPPORTED_DEVICES.
 
 ## License
 
-The native installer, SFX launcher, build scripts, and device database are licensed under the **MIT License** ([LICENSE](LICENSE)). NVIDIA driver binaries remain property of NVIDIA Corporation.
+The native installer (with built-in OFB1 unpacker), build scripts, and device database are licensed under the **MIT License** ([LICENSE](LICENSE)). NVIDIA driver binaries remain property of NVIDIA Corporation.
