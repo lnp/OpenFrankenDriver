@@ -69,6 +69,7 @@ pub trait SystemOps {
     fn stop_service(&self, service_name: &str, timeout_ms: u64);
     fn start_service(&self, service_name: &str, timeout_ms: u64) -> bool;
     fn is_service_running(&self, service_name: &str) -> bool;
+    fn delete_service(&self, service_name: &str) -> bool;
 
     fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)>;
     fn enum_pci_nvidia_devices(&self, present_only: bool) -> Vec<win32::EnumDevice>;
@@ -212,6 +213,9 @@ impl SystemOps for LiveWin32Ops {
     fn is_service_running(&self, service_name: &str) -> bool {
         win32::is_service_running(service_name)
     }
+    fn delete_service(&self, service_name: &str) -> bool {
+        win32::delete_service(service_name)
+    }
 
     fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)> {
         win32::check_nvidia_gpu_devnode_status()
@@ -324,13 +328,13 @@ impl SystemOps for LiveWin32Ops {
         fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
     }
     fn remove_file(&self, p: &Path) -> Result<(), String> {
-        fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))
+        ofd_core::fs_win::remove_file_clearing_readonly(p).map_err(|e| format!("{}: {e}", p.display()))
     }
     fn remove_dir(&self, p: &Path) -> Result<(), String> {
-        fs::remove_dir(p).map_err(|e| format!("{}: {e}", p.display()))
+        ofd_core::retry::retry_io(|| fs::remove_dir(p)).map_err(|e| format!("{}: {e}", p.display()))
     }
     fn remove_dir_all(&self, p: &Path) -> Result<(), String> {
-        fs::remove_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))
+        ofd_core::fs_win::remove_dir_all_clearing_readonly(p).map_err(|e| format!("{}: {e}", p.display()))
     }
     fn list_dir_paths(&self, p: &Path) -> Vec<PathBuf> {
         fs::read_dir(p)
@@ -721,6 +725,11 @@ impl SystemOps for VirtualOps {
     }
     fn is_service_running(&self, service_name: &str) -> bool {
         self.running_services.borrow().contains(&service_name.to_ascii_lowercase())
+    }
+    fn delete_service(&self, service_name: &str) -> bool {
+        self.running_services.borrow_mut().remove(&service_name.to_ascii_lowercase());
+        self.trace.borrow_mut().push(format!("SVC_DEL {service_name}"));
+        true
     }
 
     fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)> {

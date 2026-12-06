@@ -380,6 +380,40 @@ pub fn is_service_running(name: &str) -> bool {
     }
 }
 
+/// Delete a Windows service registration from SCM if present (ignores non-existent services).
+pub fn delete_service(name: &str) -> bool {
+    let w_name = to_wide(name);
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            log_line(&format!("Warning: delete_service({name}) OpenSCManagerW failed (err={})", GetLastError()));
+            return false;
+        }
+        let svc = OpenServiceW(scm, w_name.as_ptr(), DELETE);
+        let mut deleted = false;
+        if !svc.is_null() {
+            if DeleteService(svc) != 0 {
+                deleted = true;
+            } else {
+                let err = GetLastError();
+                if err == ERROR_SERVICE_MARKED_FOR_DELETE {
+                    deleted = true;
+                } else {
+                    log_line(&format!("Warning: DeleteService({name}) failed (err={err})"));
+                }
+            }
+            CloseServiceHandle(svc);
+        } else {
+            let err = GetLastError();
+            if err != ERROR_SERVICE_DOES_NOT_EXIST {
+                log_line(&format!("Warning: OpenServiceW({name}, DELETE) failed (err={err})"));
+            }
+        }
+        CloseServiceHandle(scm);
+        deleted
+    }
+}
+
 /// Terminate all running processes whose executable filename matches any entry in `exe_names` in one snapshot pass.
 pub fn terminate_processes_by_names(exe_names: &[&str]) {
     if exe_names.is_empty() {
@@ -390,6 +424,7 @@ pub fn terminate_processes_by_names(exe_names: &[&str]) {
         if snap.is_null() || snap as isize == -1 {
             return;
         }
+        let mut handles: Vec<HANDLE> = Vec::new();
         let mut pe: PROCESSENTRY32W = std::mem::zeroed();
         pe.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         if Process32FirstW(snap, &mut pe) != 0 {
@@ -399,8 +434,7 @@ pub fn terminate_processes_by_names(exe_names: &[&str]) {
                     let hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pe.th32_process_id);
                     if !hp.is_null() {
                         TerminateProcess(hp, 0);
-                        WaitForSingleObject(hp, 3_000);
-                        CloseHandle(hp);
+                        handles.push(hp);
                     }
                 }
                 if Process32NextW(snap, &mut pe) == 0 {
@@ -409,6 +443,12 @@ pub fn terminate_processes_by_names(exe_names: &[&str]) {
             }
         }
         CloseHandle(snap);
+        for chunk in handles.chunks(64) {
+            WaitForMultipleObjects(chunk.len() as u32, chunk.as_ptr(), 1 /* bWaitAll */, 3_000);
+        }
+        for hp in handles {
+            CloseHandle(hp);
+        }
     }
 }
 
@@ -448,20 +488,22 @@ pub fn schedule_dir_self_cleanup(dir: &Path, remove_empty_parent: bool) {
         .current_dir(&sys32)
         .env("OFD_CLEANUP_DIR", dir)
         .creation_flags(CREATE_NO_WINDOW);
+    // Clean non-marker entries first so `.ofd_sfx_unpack` is deleted LAST, preserving SFX unpack ownership if any locked file stays behind.
+    const CLEAN_MARKER_LAST_BODY: &str = r#"for /l %i in (1,1,5) do @(if exist "%OFD_CLEANUP_DIR%" (ping -n 2 127.0.0.1 >nul & attrib -r "%OFD_CLEANUP_DIR%\*" /s /d >nul 2>nul & (for /d %d in ("%OFD_CLEANUP_DIR%\*") do @rmdir /s /q "%d" 2>nul) & (for %f in ("%OFD_CLEANUP_DIR%\*") do @if /i not "%~nxf"==".ofd_sfx_unpack" del /f /q "%f" 2>nul) & set "_rem=" & (for /d %d in ("%OFD_CLEANUP_DIR%\*") do @set "_rem=1") & (for %f in ("%OFD_CLEANUP_DIR%\*") do @if /i not "%~nxf"==".ofd_sfx_unpack" set "_rem=1") & if not defined _rem (del /f /q "%OFD_CLEANUP_DIR%\.ofd_sfx_unpack" >nul 2>nul & rmdir "%OFD_CLEANUP_DIR%" 2>nul)))"#;
     let raw = if remove_empty_parent {
         if let Some(parent) = dir.parent() {
             command.env("OFD_CLEANUP_PARENT", parent);
             if let Some(gp) = ofd_core::fs_win::nvidia_root_grandparent(parent) {
                 command.env("OFD_CLEANUP_GRANDPARENT", gp);
-                r#"/d /s /c "for /l %i in (1,1,5) do @(if exist "%OFD_CLEANUP_DIR%" (ping -n 2 127.0.0.1 >nul & attrib -r "%OFD_CLEANUP_DIR%\*.*" /s /d >nul 2>nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul)) & rmdir "%OFD_CLEANUP_PARENT%" 2>nul & rmdir "%OFD_CLEANUP_GRANDPARENT%" 2>nul""#
+                format!(r#"/d /s /c "{CLEAN_MARKER_LAST_BODY} & rmdir "%OFD_CLEANUP_PARENT%" 2>nul & rmdir "%OFD_CLEANUP_GRANDPARENT%" 2>nul""#)
             } else {
-                r#"/d /s /c "for /l %i in (1,1,5) do @(if exist "%OFD_CLEANUP_DIR%" (ping -n 2 127.0.0.1 >nul & attrib -r "%OFD_CLEANUP_DIR%\*.*" /s /d >nul 2>nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul)) & rmdir "%OFD_CLEANUP_PARENT%" 2>nul""#
+                format!(r#"/d /s /c "{CLEAN_MARKER_LAST_BODY} & rmdir "%OFD_CLEANUP_PARENT%" 2>nul""#)
             }
         } else {
-            r#"/d /s /c "for /l %i in (1,1,5) do @(if exist "%OFD_CLEANUP_DIR%" (ping -n 2 127.0.0.1 >nul & attrib -r "%OFD_CLEANUP_DIR%\*.*" /s /d >nul 2>nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul))""#
+            format!(r#"/d /s /c "{CLEAN_MARKER_LAST_BODY}""#)
         }
     } else {
-        r#"/d /s /c "for /l %i in (1,1,5) do @(if exist "%OFD_CLEANUP_DIR%" (ping -n 2 127.0.0.1 >nul & attrib -r "%OFD_CLEANUP_DIR%\*.*" /s /d >nul 2>nul & rmdir /s /q "%OFD_CLEANUP_DIR%" 2>nul))""#
+        format!(r#"/d /s /c "{CLEAN_MARKER_LAST_BODY}""#)
     };
     let _ = command.raw_arg(raw).spawn();
 }

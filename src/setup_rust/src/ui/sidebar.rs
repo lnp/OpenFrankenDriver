@@ -533,8 +533,14 @@ pub(super) unsafe fn draw_stage_block(hdc: HDC, st: &AppState, sb_w: i32, stage_
     const SHOCK_DECAY_MS: u64 = 600;
     let y0 = stage_rc.top;
     let box_h = stage_rc.h();
-    let cur_idx = screen_to_word_idx(st.screen, st.error_text.is_some());
-    let prog = (st.progress.min(100) as f64) / 100.0;
+    let (cur_idx, prog) = if st.unpack_active && st.error_text.is_none() && !st.started_in_uninstall {
+        (6, (st.unpack_pct.min(100) as f64) / 100.0)
+    } else {
+        (
+            screen_to_word_idx(st.screen, st.error_text.is_some()),
+            (st.progress.min(100) as f64) / 100.0,
+        )
+    };
 
     let saved = SaveDC(hdc);
     IntersectClipRect(hdc, 0, y0 - st.s(12), sb_w, stage_rc.bottom + st.s(18));
@@ -555,7 +561,7 @@ pub(super) unsafe fn draw_stage_block(hdc: HDC, st: &AppState, sb_w: i32, stage_
         let u = (elapsed_morph as f64) / (MORPH_DUR_MS as f64);
         let split_at = 0.42;
         let to_p = if st.morph_to_idx == 2 || st.morph_to_idx == 5 { 1.0 } else { prog };
-        let from_p = if st.morph_from_idx == 1 || st.morph_from_idx == 4 { 1.0 } else { 0.0 };
+        let from_p = if matches!(st.morph_from_idx, 1 | 4 | 6) { 1.0 } else { 0.0 };
 
         if u < split_at {
             // Accelerating bottom -> top heavy Anvil slam
@@ -1000,8 +1006,33 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
             draw_shatterable_line(hdc, st, 105, cx0, ly, st.s(18), &format!("~{est_gb:.1} {unit}"), f_log, COL_CRT_PH, cx1);
         }
 
-        let prompt = if st.crt_blink_on { ">_" } else { ">" };
-        draw_shatterable_line(hdc, st, 106, cx0, crt.bottom - st.s(22), st.s(16), prompt, f_tab, COL_GREEN, cx1);
+        if st.had_overlay_unpack && !st.started_in_uninstall {
+            let status_y = crt.bottom - st.s(22);
+            if st.unpack_error.is_some() {
+                draw_shatterable_line(hdc, st, 106, cx0, status_y, st.s(16), "> UNPACK ERR!", f_log, rgb(226, 68, 74), cx1);
+            } else if st.unpack_active || !st.unpack_all_done {
+                let msg = if st.unpack_total_bytes >= 1024 * 1024 * 1024 {
+                    let done_g = (st.unpack_done_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                    let tot_g = (st.unpack_total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                    let unit = tr("ГБ", "GB");
+                    format!("> UNPACK: {}% ({done_g:.1}/{tot_g:.1} {unit})", st.unpack_pct)
+                } else {
+                    let done_m = st.unpack_done_bytes / (1024 * 1024);
+                    let tot_m = (st.unpack_total_bytes / (1024 * 1024)).max(1);
+                    let unit = tr("МБ", "MB");
+                    format!("> UNPACK: {}% ({done_m}/{tot_m} {unit})", st.unpack_pct)
+                };
+                draw_shatterable_line(hdc, st, 106, cx0, status_y, st.s(16), &msg, f_log, COL_GREEN, cx1);
+            } else {
+                let secs = (st.unpack_elapsed_ms as f64) / 1000.0;
+                let cur = if st.crt_blink_on { "_" } else { "" };
+                let msg = format!("> UNPACK OK: {secs:.1}s{cur}");
+                draw_shatterable_line(hdc, st, 106, cx0, status_y, st.s(16), &msg, f_log, COL_GREEN, cx1);
+            }
+        } else {
+            let prompt = if st.crt_blink_on { ">_" } else { ">" };
+            draw_shatterable_line(hdc, st, 106, cx0, crt.bottom - st.s(22), st.s(16), prompt, f_tab, COL_GREEN, cx1);
+        }
     } else {
         let active_phase = st.current_crt_phase();
         let line_h = st.s(13).max(11);
@@ -1034,15 +1065,47 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
             }
             items.push((5, tr("Регистрация / ARP", "ARP / System Config").to_string()));
 
+            let draw_phase_row = |hdc: HDC, st: &mut AppState, row_id: usize, y_row: i32, is_active: bool, is_failed: bool, mark: &str, col: u32, label: &str| {
+                if is_active {
+                    fill_rect(hdc, RECT { left: crt.left + st.s(2), top: y_row - st.s(1), right: crt.right - st.s(2), bottom: y_row + line_h - st.s(1) }, rgb(13, 37, 20));
+                } else if is_failed {
+                    fill_rect(hdc, RECT { left: crt.left + st.s(2), top: y_row - st.s(1), right: crt.right - st.s(2), bottom: y_row + line_h - st.s(1) }, rgb(48, 16, 18));
+                }
+                let row_txt = format!("[{mark}] {label}");
+                draw_shatterable_line(hdc, st, row_id, cx0, y_row, line_h, &row_txt, f_log, col, cx1);
+                if is_active && !st.cat.shattered.iter().any(|s| s.row == row_id && s.col == 1) {
+                    let char_w = text_width(hdc, f_log, "M").max(5);
+                    let sq = st.s(4).max(3);
+                    let ix = cx0 + char_w + (char_w - sq) / 2;
+                    let iy = y_row + (line_h - sq) / 2;
+                    let u = (t * 2.2).sin() * 0.5 + 0.5;
+                    let sr = (53.0 + (110.0 - 53.0) * u).round() as u8;
+                    let sg = (184.0 + (255.0 - 184.0) * u).round() as u8;
+                    let sb = (86.0 + (142.0 - 86.0) * u).round() as u8;
+                    fill_rect(hdc, RECT { left: ix, top: iy, right: ix + sq, bottom: iy + sq }, rgb(sr, sg, sb));
+                }
+            };
+
+            if st.had_overlay_unpack {
+                let u_failed = st.unpack_error.is_some();
+                let u_done = !u_failed && st.unpack_all_done;
+                let u_active = !u_failed && !u_done;
+                let (u_mark, u_col, u_lbl) = if u_failed {
+                    ("!", rgb(226, 68, 74), tr("Распаковка пакета", "Unpacking package").to_string())
+                } else if u_done {
+                    let sec = (st.unpack_elapsed_ms as f64) / 1000.0;
+                    ("✓", rgb(56, 124, 72), format!("{} ({sec:.1}s)", tr("Распаковка", "Unpacking")))
+                } else {
+                    (" ", rgb(66, 255, 122), format!("{} ({}%)", tr("Распаковка", "Unpacking"), st.unpack_pct))
+                };
+                draw_phase_row(hdc, st, 209, ly, u_active, u_failed, u_mark, u_col, &u_lbl);
+                ly += line_h;
+            }
+
             for (idx, (p_id, label)) in items.iter().enumerate() {
                 let has_err = st.error_text.is_some();
                 let is_failed = has_err && *p_id == active_phase;
                 let is_active = !has_err && *p_id == active_phase && matches!(st.screen, Screen::Installing);
-                if is_active {
-                    fill_rect(hdc, RECT { left: crt.left + st.s(2), top: ly - st.s(1), right: crt.right - st.s(2), bottom: ly + line_h - st.s(1) }, rgb(13, 37, 20));
-                } else if is_failed {
-                    fill_rect(hdc, RECT { left: crt.left + st.s(2), top: ly - st.s(1), right: crt.right - st.s(2), bottom: ly + line_h - st.s(1) }, rgb(48, 16, 18));
-                }
                 let (mark, col) = if is_failed {
                     ("!", rgb(226, 68, 74))
                 } else if *p_id < active_phase {
@@ -1052,19 +1115,7 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
                 } else {
                     (" ", rgb(37, 69, 46))
                 };
-                let row_txt = format!("[{mark}] {label}");
-                draw_shatterable_line(hdc, st, 210 + idx, cx0, ly, line_h, &row_txt, f_log, col, cx1);
-                if is_active && !st.cat.shattered.iter().any(|s| s.row == 210 + idx && s.col == 1) {
-                    let char_w = text_width(hdc, f_log, "M").max(5);
-                    let sq = st.s(4).max(3);
-                    let ix = cx0 + char_w + (char_w - sq) / 2;
-                    let iy = ly + (line_h - sq) / 2;
-                    let u = (t * 2.2).sin() * 0.5 + 0.5;
-                    let sr = (53.0 + (110.0 - 53.0) * u).round() as u8;
-                    let sg = (184.0 + (255.0 - 184.0) * u).round() as u8;
-                    let sb = (86.0 + (142.0 - 86.0) * u).round() as u8;
-                    fill_rect(hdc, RECT { left: ix, top: iy, right: ix + sq, bottom: iy + sq }, rgb(sr, sg, sb));
-                }
+                draw_phase_row(hdc, st, 210 + idx, ly, is_active, is_failed, mark, col, label);
                 ly += line_h;
             }
             ly += st.s(2);
@@ -1079,7 +1130,6 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
         let avail_h = (crt.bottom - st.s(4) - ly).max(line_h);
         let max_lines = (avail_h / line_h).max(1) as usize;
         let max_w = (cx1 - cx0).max(40);
-        let safe_max_w = ((sb_w - st.s(132)).min(cx1) - cx0).max(st.s(40));
         let cursor_w = text_width(hdc, f_log, "_");
 
         let total_chars = st.crt_stream.chars().count();
@@ -1101,9 +1151,7 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
                     .unwrap_or(st.crt_stream.len());
                 let stream = &st.crt_stream[..end_byte];
                 let limit_w = max_w.saturating_sub(cursor_w);
-                let safe_limit_w = safe_max_w.saturating_sub(cursor_w);
                 let char_w = text_width(hdc, f_log, "W").max(5);
-                let safe_rows_from_bottom = (((crt.bottom - (ch - st.s(86))) / line_h) + 1).max(0) as usize;
                 let wrap_tokens = |tokens: &[(char, u8)], w_lim: i32| -> Vec<Vec<(char, u8)>> {
                     let mut lines_out: Vec<Vec<(char, u8)>> = Vec::new();
                     let mut cur: Vec<(char, u8)> = Vec::new();
@@ -1132,16 +1180,7 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
                     .enumerate()
                     .map(|(ci, ch_c)| (ch_c, st.crt_char_phases.get(ci).copied().unwrap_or(active_phase)))
                     .collect();
-                let mut wrapped = wrap_tokens(&all_toks, limit_w);
-                // Re-wrap only rows that actually intersect the sleeping cat zone near the bottom of the CRT box.
-                let safe_start_row = max_lines.saturating_sub(safe_rows_from_bottom);
-                let overlap_rows = wrapped.len().saturating_sub(safe_start_row).min(safe_rows_from_bottom);
-                if overlap_rows > 0 && safe_limit_w < limit_w {
-                    let split_at = wrapped.len().saturating_sub(overlap_rows);
-                    let tail_toks: Vec<(char, u8)> = wrapped.drain(split_at..).flatten().collect();
-                    wrapped.extend(wrap_tokens(&tail_toks, safe_limit_w));
-                }
-                st.crt_wrap_cache = wrapped;
+                st.crt_wrap_cache = wrap_tokens(&all_toks, limit_w);
                 st.crt_wrap_cache_key = cache_key;
             }
 
@@ -1172,12 +1211,7 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
                     row_glyphs.push(('_', rgb(168, 255, 146)));
                 }
                 let font = if is_last { f_log_bold } else { f_log };
-                let pc_safe_right = if ly + line_h > ch - st.s(86) {
-                    (sb_w - st.s(132)).min(cx1).max(cx0 + st.s(40))
-                } else {
-                    cx1
-                };
-                draw_shatterable_glyphs(hdc, st, 300 + idx, cx0, ly, line_h, &row_glyphs, font, pc_safe_right);
+                draw_shatterable_glyphs(hdc, st, 300 + idx, cx0, ly, line_h, &row_glyphs, font, cx1);
                 ly += line_h;
             }
         }

@@ -2,7 +2,7 @@
 
 Extracts an official clean NVIDIA WHQL installer, patches nv_dispi.inf with Mutant GPUs +
 RM1457588 (Error 43 bypass), removes NVI2/NVIDIA App/Telemetry/WSL2 bloat, builds native Rust
-setup.exe & sfx_stub.exe, generates/signs nv_disp.cat, and packs a monolithic SFX executable.
+setup.exe (with embedded OFB1 Brotli unpacker + clean uninstaller.exe), generates/signs nv_disp.cat, and packs a unified executable.
 """
 
 import argparse
@@ -22,6 +22,7 @@ import audit_guards
 import inf_utils
 import inject as inf_inject
 import nvcpl_pkg
+import ofb_pack
 import physx_pkg
 import prune
 import rust_build
@@ -415,7 +416,7 @@ def build_arg_parser():
     )
     parser.add_argument(
         "--prebuilt-engine",
-        help="Directory containing prebuilt setup.exe (signed/unsigned) & unsigned sfx_stub.exe (skips Cargo compilation)",
+        help="Directory containing prebuilt unsigned setup.exe (skips Cargo compilation)",
     )
     parser.add_argument(
         "--rebuild-engine",
@@ -511,7 +512,7 @@ def run_build(args, repo_dir=None):
     work_dir = args.work_dir or os.path.join(repo_dir, "build_temp")
     os.makedirs(work_dir, exist_ok=True)
     unpack_dir = os.path.join(work_dir, "driver_unpacked")
-    archive_7z = os.path.join(work_dir, "payload.7z")
+    archive_ofb = os.path.join(work_dir, "payload.ofb")
     temp_exe = os.path.join(work_dir, "unsigned.exe")
 
     try:
@@ -567,7 +568,7 @@ def run_build(args, repo_dir=None):
 
         ver_str = pkg_meta["driver_version"].strip()
 
-        print("\n[5/8] Resolving Rust setup.exe, preparing metadata & trimming payload...")
+        print("\n[5/8] Resolving clean signed uninstaller.exe, preparing metadata & trimming payload...")
         rust_build.build_and_install_rust_setup(
             repo_dir,
             unpack_dir,
@@ -594,8 +595,8 @@ def run_build(args, repo_dir=None):
             prevalidated_inf_report=val_inf_report,
         )
 
-        print("\n[7/8] Building native Rust SFX & monolithic self-extracting archive (-mx=4, d24)...")
-        clean_stub = rust_build.build_rust_sfx_stub(
+        print("\n[7/8] Building unified OFB1 installer (unsigned setup.exe + Brotli q=7 payload)...")
+        clean_stub = rust_build.build_rust_ofb_stub(
             repo_dir,
             ver_str,
             offline=args.offline,
@@ -603,18 +604,15 @@ def run_build(args, repo_dir=None):
             prebuilt_engine_dir=args.prebuilt_engine,
             rebuild_engine=args.rebuild_engine,
         )
-        if os.path.exists(archive_7z):
-            os.remove(archive_7z)
-        subprocess.run(
-            [seven_zip, "a", archive_7z, os.path.join(unpack_dir, "*"), "-m0=LZMA2:d24", "-mf=off", "-mx=4", "-ms=on", "-mmt=16"],
-            check=True,
-        )
+        if os.path.exists(archive_ofb):
+            os.remove(archive_ofb)
+        ofb_pack.pack_ofb(unpack_dir, archive_ofb, quality=ofb_pack.DEFAULT_BROTLI_QUALITY, offline=args.offline)
 
         out_exe = args.output or inf_utils.default_output_exe_path(ver_str, repo_dir)
 
         with open(temp_exe, "wb") as f_out:
             f_out.write(clean_stub)
-            with open(archive_7z, "rb") as f_in:
+            with open(archive_ofb, "rb") as f_in:
                 while chunk := f_in.read(16 * 1024 * 1024):
                     f_out.write(chunk)
 
@@ -634,7 +632,7 @@ def run_build(args, repo_dir=None):
     finally:
         if not args.keep_work:
             shutil.rmtree(unpack_dir, ignore_errors=True)
-            for p_tmp in (archive_7z, temp_exe):
+            for p_tmp in (archive_ofb, temp_exe):
                 if os.path.exists(p_tmp):
                     try:
                         os.remove(p_tmp)

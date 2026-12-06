@@ -111,12 +111,14 @@ pub(super) fn bold_glyph_rows(ch: char) -> Option<&'static [&'static str; 7]> {
         'Л' => Some(&["00111", "01111", "11011", "11011", "11011", "11011", "11011"]),
         'И' => Some(&["110011", "110011", "110111", "111111", "111011", "110011", "110011"]),
         'Б' => Some(&["11111", "11000", "11110", "11011", "11011", "11011", "11110"]),
+        'Р' => Some(&["11110", "11011", "11011", "11110", "11000", "11000", "11000"]),
         'Ш' => Some(&["1101011", "1101011", "1101011", "1101011", "1101011", "1101011", "1111111"]),
         'A' => Some(&["0110", "1001", "1001", "1111", "1001", "1001", "1001"]),
         'C' => Some(&["0111", "1100", "1000", "1000", "1000", "1100", "0111"]),
         'E' => Some(&["1111", "1100", "1110", "1110", "1100", "1100", "1111"]),
         'G' => Some(&["0111", "1100", "1000", "1011", "1001", "1101", "0111"]),
         'I' => Some(&["111", "010", "010", "010", "010", "010", "111"]),
+        'K' => Some(&["1001", "1010", "1100", "1100", "1110", "1010", "1001"]),
         'L' => Some(&["1100", "1100", "1100", "1100", "1100", "1100", "1111"]),
         'M' => Some(&["10001", "11011", "11111", "10101", "10001", "10001", "10001"]),
         'N' => Some(&["1001", "1101", "1111", "1011", "1001", "1001", "1001"]),
@@ -165,6 +167,7 @@ pub(super) fn stage_word_by_idx(idx: u8) -> &'static str {
         2 => tr("ГОТОВО", "COMPLETE"),
         3 => tr("ПОДГОТОВКА", "PREPARING"),
         5 => tr("ОШИБКА", "ERROR"),
+        6 => tr("РАСПАКОВКА", "UNPACKING"),
         _ => tr("УДАЛЕНИЕ", "UNINSTALL"),
     }
 }
@@ -182,10 +185,10 @@ pub(super) fn screen_to_word_idx(screen: Screen, has_error: bool) -> u8 {
 
 pub(super) fn screen_phase_mode(idx: u8) -> u8 {
     match idx {
-        0 | 3 => 0, // Comp / Prepare
-        1 | 4 => 1, // Installing / Uninstalling
-        5 => 3,     // Error
-        _ => 2,     // Done
+        0 | 3 => 0,     // Comp / Prepare
+        1 | 4 | 6 => 1, // Installing / Uninstalling / Unpacking (green thermal fill)
+        5 => 3,         // Error
+        _ => 2,         // Done
     }
 }
 
@@ -266,6 +269,53 @@ pub(super) unsafe fn draw_github_icon(hdc: HDC, st: &AppState, rc: RECT, hovered
 }
 
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RowTone {
+    Normal,
+    CleanSafe,
+    DangerUnchecked,
+}
+
+pub(super) fn checkbox_row_colors(
+    hovered: bool,
+    checked: bool,
+    locked: bool,
+    tone: RowTone,
+) -> (u32, u32, u32, u32, u32) {
+    let card_border = match tone {
+        RowTone::CleanSafe if checked => if hovered { COL_GREEN } else { COL_GREEN_DARK },
+        RowTone::DangerUnchecked if !checked => if hovered { rgb(232, 74, 78) } else { COL_RED_HOVER },
+        _ => if hovered { COL_GREEN_DARK } else { COL_BORDER },
+    };
+    let box_fill = if checked {
+        if locked { COL_GREEN_DARK } else { COL_GREEN }
+    } else {
+        COL_BG
+    };
+    let box_border = if checked {
+        box_fill
+    } else if tone == RowTone::DangerUnchecked {
+        COL_RED_HOVER
+    } else if locked {
+        COL_BORDER
+    } else {
+        COL_MUTED
+    };
+    let title_col = if locked && !checked {
+        COL_MUTED
+    } else if tone == RowTone::DangerUnchecked && !checked {
+        rgb(245, 118, 122)
+    } else {
+        COL_TEXT
+    };
+    let sub_col = if tone == RowTone::DangerUnchecked && !checked {
+        rgb(218, 150, 154)
+    } else {
+        COL_MUTED
+    };
+    (card_border, box_fill, box_border, title_col, sub_col)
+}
+
 pub(super) unsafe fn draw_checkbox_row(
     hdc: HDC,
     st: &mut AppState,
@@ -273,7 +323,7 @@ pub(super) unsafe fn draw_checkbox_row(
     id: HitId,
     checked: bool,
     locked: bool,
-    amber: bool,
+    tone: RowTone,
     title: &str,
     sub: &str,
     f_title: HFONT,
@@ -281,26 +331,13 @@ pub(super) unsafe fn draw_checkbox_row(
 ) {
     let hovered = !locked && st.hover == id;
     let fill = if hovered { COL_CARD_HOVER } else { COL_CARD };
-    let border = if amber && checked { COL_AMBER } else if hovered { COL_GREEN_DARK } else { COL_BORDER };
+    let (border, box_fill, box_border, title_col, sub_col) = checkbox_row_colors(hovered, checked, locked, tone);
     draw_square_box(hdc, rect, fill, border);
 
     let bs = st.s(18);
     let bx = rect.left + st.s(14);
     let by = rect.top + (rect.h() - bs) / 2;
     let box_rc = RECT { left: bx, top: by, right: bx + bs, bottom: by + bs };
-
-    let box_fill = if checked {
-        if locked { COL_GREEN_DARK } else if amber { COL_AMBER } else { COL_GREEN }
-    } else {
-        COL_BG
-    };
-    let box_border = if checked {
-        box_fill
-    } else if locked {
-        COL_BORDER
-    } else {
-        COL_MUTED
-    };
     draw_square_box(hdc, box_rc, box_fill, box_border);
 
     if checked {
@@ -314,13 +351,6 @@ pub(super) unsafe fn draw_checkbox_row(
     }
 
     let tx = bx + bs + st.s(14);
-    let title_col = if locked && !checked {
-        COL_MUTED
-    } else if amber && checked {
-        COL_AMBER
-    } else {
-        COL_TEXT
-    };
     draw_text(
         hdc,
         title,
@@ -334,7 +364,7 @@ pub(super) unsafe fn draw_checkbox_row(
         sub,
         RECT { left: tx, top: rect.top + st.s(24), right: rect.right - st.s(12), bottom: rect.bottom - st.s(5) },
         f_sub,
-        COL_MUTED,
+        sub_col,
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 

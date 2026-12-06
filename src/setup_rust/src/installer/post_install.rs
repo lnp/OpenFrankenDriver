@@ -224,12 +224,13 @@ pub(super) fn confirm_display_install(
     Ok(saw_code14)
 }
 
-pub(super) fn backup_existing_display_oems(
+pub(super) fn backup_existing_display_oems<G: FnMut(&str)>(
     ops: &dyn SystemOps,
     windows_inf_dir: &Path,
     pnputil: &Path,
     keep_new_oems: &[String],
     display_markers: &[String],
+    on_crt: &mut G,
 ) -> Option<PathBuf> {
     let existing = ops.find_nvidia_display_oem_infs(windows_inf_dir, display_markers);
     let to_backup: Vec<String> = existing
@@ -253,7 +254,15 @@ pub(super) fn backup_existing_display_oems(
             continue;
         }
         let oem_dir_str = oem_dir.to_string_lossy().into_owned();
-        match ops.run_hidden_timeout(pnputil, &["/export-driver", &oem, &oem_dir_str], 45_000) {
+        match super::cleanup::run_pnputil_with_ticks(
+            ops,
+            pnputil,
+            &["/export-driver", &oem, &oem_dir_str],
+            120_000,
+            "PNP.BACKUP",
+            "pnputil /export-driver",
+            on_crt,
+        ) {
             Ok((0, _, false)) => {
                 ops.log_line(&format!("Backed up prior display OEM {oem} to {}", oem_dir.display()));
                 exported += 1;
@@ -440,9 +449,15 @@ pub(super) fn register_arp_and_uninstaller(
         .map_err(|e| format!("{} {}: {e}", tr("Не удалось создать", "Failed to create"), app_dir.display()))?;
 
     let uninst_exe = app_dir.join(ofd_core::constants::UNINSTALLER_EXE);
-    if let Some(cur_exe) = ops.current_exe_path() {
-        if !cur_exe.to_string_lossy().eq_ignore_ascii_case(&uninst_exe.to_string_lossy()) {
-            ops.copy_file(&cur_exe, &uninst_exe)
+    let pkg_uninst = pkg_root.join(ofd_core::constants::UNINSTALLER_EXE);
+    let copy_src = if ops.path_is_file(&pkg_uninst) {
+        Some(pkg_uninst)
+    } else {
+        ops.current_exe_path()
+    };
+    if let Some(src_exe) = copy_src {
+        if !src_exe.to_string_lossy().eq_ignore_ascii_case(&uninst_exe.to_string_lossy()) {
+            ops.copy_file(&src_exe, &uninst_exe)
                 .map_err(|e| format!("{} uninstaller.exe: {e}", tr("Не удалось скопировать", "Failed to copy")))?;
         }
     }

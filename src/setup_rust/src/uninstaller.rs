@@ -118,6 +118,7 @@ where
         ops.reg_delete_value(plugin_key, "DisableLoad", RegView::Native64);
     }
     crate::installer::cleanup::cleanup_nvidia_driver_registry(ops);
+    crate::installer::cleanup::delete_non_display_nvidia_services(ops, pkg_meta);
     crate::installer::cleanup::cleanup_nvidia_uninstall_leftovers(ops);
 
     // Restore Windows Update driver policy ONLY if OpenFrankenDriver applied it

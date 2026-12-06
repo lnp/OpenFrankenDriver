@@ -43,8 +43,8 @@ pub(super) fn remove_store_nvcpl_if_present(
                 .into_iter()
                 .any(|sub| sub.to_ascii_lowercase().contains(&pkg_prefix_low))
         });
-    if !has_pfn && !has_appx_reg {
-        return "AppX NVCPL: none";
+    if !has_appx_reg {
+        return if has_pfn { "AppX NVCPL: pfn cleared" } else { "AppX NVCPL: none" };
     }
     let ps = sys32.join("WindowsPowerShell").join("v1.0").join("powershell.exe");
     if ops.path_is_file(&ps) && !pkg_prefix.is_empty() {
@@ -194,7 +194,9 @@ pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
         .join("Control Panel Client");
     ops.log_line(&format!("Installing Win32 NVCPL: {} -> {}", src_dir.display(), dst_dir.display()));
 
-    super::cleanup::stop_nv_cpl_and_container_services(ops);
+    // Kill only interactive NVCPL/inspector binaries that live in dst_dir; NVDisplay.ContainerLocalSystem
+    // runs out of DriverStore and must not endure an 18s stop+restart cycle during file deployment.
+    super::cleanup::stop_nv_user_tools(ops);
 
     ops.create_dir_all(&dst_dir)
         .map_err(|e| format!("{} {}: {e}", tr("Не удалось создать", "Failed to create"), dst_dir.display()))?;

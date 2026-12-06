@@ -248,7 +248,7 @@ def apply_beta_trim(unpack_dir, profile):
     """Remove NVI2, NVIDIA App, Telemetry, and all NVI/Ext installer remnants per build profile."""
     prune_cfg = profile.get("prune", {})
     keep_top_dirs = {x.lower() for x in prune_cfg.get("keep_top_dirs", [])}
-    keep_top_files = {"setup.exe"}
+    keep_top_files = {"uninstaller.exe", "setup.exe"}
 
     removed = 0
     for entry in sorted(os.listdir(unpack_dir)):

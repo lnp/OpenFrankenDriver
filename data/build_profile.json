@@ -130,6 +130,8 @@
       "NVIDIA App.exe",
       "NVIDIA Overlay.exe",
       "nvcontainer.exe",
+      "NvTelemetryContainer.exe",
+      "FrameViewService.exe",
       "nvsphelper64.exe",
       "PresentMon_x64.exe"
     ],

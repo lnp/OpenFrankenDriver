@@ -25,16 +25,6 @@ pub(crate) const DEFAULT_INF_MARKERS_ALL: &[&str] = &[
     "nv_dispwi",
 ];
 
-pub(crate) fn matches_any_marker(txt: &str, markers: &[String], fallback: &[&str]) -> bool {
-    if !markers.is_empty() {
-        return markers
-            .iter()
-            .map(|m| m.trim().to_ascii_lowercase())
-            .any(|m| !m.is_empty() && txt.contains(&m));
-    }
-    fallback.iter().any(|&m| txt.contains(m))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentSizesMb {
     pub physx: u64,

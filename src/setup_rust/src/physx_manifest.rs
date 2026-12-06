@@ -120,9 +120,28 @@ pub fn expand_physx_placeholders(s: &str, install_loc: &Path) -> String {
     s.replace("${InstallLocation}", &loc)
 }
 
+/// Uninstall any legacy PhysX MSI products listed in `physx_manifest.json` (`UpgradeCode`s).
+pub(crate) fn uninstall_legacy_msi_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<bool, String> {
+    let manifest_path = pkg_root.join("PhysX").join("physx_manifest.json");
+    let txt = ops
+        .read_to_string(&manifest_path)
+        .map_err(|e| format!("{}: {e}", tr("Не найден physx_manifest.json", "Missing physx_manifest.json")))?;
+    let manifest = parse_manifest(&txt)?;
+    let codes: Vec<&str> = manifest.upgrade_codes.iter().map(|s| s.as_str()).collect();
+    Ok(!codes.is_empty() && ops.uninstall_msi_by_upgrade_codes(&codes))
+}
+
 /// Install PhysX files, dual WOW6432/Native64 registry keys, and System PATH from manifest,
 /// returning `(staged_file_count, msi_reboot_required)`.
 pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<(usize, bool), String> {
+    install_with_ops_ex(ops, pkg_root, true)
+}
+
+pub(crate) fn install_with_ops_ex(
+    ops: &dyn SystemOps,
+    pkg_root: &Path,
+    run_msi_uninstall: bool,
+) -> Result<(usize, bool), String> {
     let physx_dir = pkg_root.join("PhysX");
     let manifest_path = physx_dir.join("physx_manifest.json");
     let txt = ops
@@ -130,9 +149,13 @@ pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<(usize, 
         .map_err(|e| format!("{}: {e}", tr("Не найден physx_manifest.json", "Missing physx_manifest.json")))?;
     let manifest = parse_manifest(&txt)?;
 
-    let codes: Vec<&str> = manifest.upgrade_codes.iter().map(|s| s.as_str()).collect();
-    let msi_reboot = if !codes.is_empty() {
-        ops.uninstall_msi_by_upgrade_codes(&codes)
+    let msi_reboot = if run_msi_uninstall {
+        let codes: Vec<&str> = manifest.upgrade_codes.iter().map(|s| s.as_str()).collect();
+        if !codes.is_empty() {
+            ops.uninstall_msi_by_upgrade_codes(&codes)
+        } else {
+            false
+        }
     } else {
         false
     };

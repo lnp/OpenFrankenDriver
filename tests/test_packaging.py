@@ -503,11 +503,11 @@ class TestPackagingAndGuards(unittest.TestCase):
 
             prebuilt_dir = os.path.join(td, "prebuilt")
             os.makedirs(prebuilt_dir, exist_ok=True)
-            pb_exe = os.path.join(prebuilt_dir, "sfx_stub.exe")
+            pb_exe = os.path.join(prebuilt_dir, "setup.exe")
             with open(pb_exe, "wb") as f:
                 f.write(b"MZ_PREBUILT")
             picked_pb = rust_build.resolve_rust_binary(
-                REPO_ROOT, "open_franken_sfx", "sfx_stub.exe", "sfx_rust", prebuilt_engine_dir=prebuilt_dir
+                REPO_ROOT, "open_franken_setup", "setup.exe", "setup_rust", prebuilt_engine_dir=prebuilt_dir
             )
             self.assertEqual(picked_pb, pb_exe)
 
@@ -667,7 +667,7 @@ class TestPackagingAndGuards(unittest.TestCase):
             any("non-x64" in err for _, err in nvcpl_pkg.verify_nvcpl_pe_imports({"nvcplui.exe": bytes(x86_pe)}))
         )
 
-        # 3. Prebuilt signed sfx_stub.exe must be rejected before appending overlay
+        # 3. Prebuilt signed setup.exe must be rejected before appending OFB1 overlay
         signed_pe = bytearray(0x200)
         signed_pe[0:2] = b"MZ"
         struct.pack_into("<I", signed_pe, 0x3C, 0x80)

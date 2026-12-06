@@ -43,7 +43,9 @@ pub(super) const SERVICE_STOPPED: u32 = 0x0000_0001;
 pub(super) const SERVICE_STOP_PENDING: u32 = 0x0000_0003;
 pub(super) const SERVICE_RUNNING: u32 = 0x0000_0004;
 pub(super) const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
+pub(super) const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
 pub(super) const ERROR_SERVICE_CANNOT_ACCEPT_CTRL: u32 = 1061;
+pub(super) const ERROR_SERVICE_MARKED_FOR_DELETE: u32 = 1072;
 pub(super) const SC_STATUS_PROCESS_INFO: u32 = 0;
 
 pub(super) const DIGCF_PRESENT: u32 = 0x0000_0002;
@@ -75,6 +77,9 @@ pub const CSIDL_PROGRAMS: i32 = 0x0002;
 pub const CSIDL_APPDATA: i32 = 0x001A;
 pub const CSIDL_LOCAL_APPDATA: i32 = 0x001C;
 
+pub(super) const SHCNE_CREATE: i32 = 0x0000_0002;
+pub(super) const SHCNE_DELETE: i32 = 0x0000_0004;
+pub(super) const SHCNE_UPDATEDIR: i32 = 0x0000_1000;
 pub(super) const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
 pub(super) const SHCNE_UPDATEITEM: i32 = 0x0000_2000;
 pub(super) const SHCNF_PATHW: u32 = 0x0005;
@@ -251,6 +256,7 @@ extern "system" {
     pub(super) fn OpenSCManagerW(lpMachineName: *const u16, lpDatabaseName: *const u16, dwDesiredAccess: u32) -> SC_HANDLE;
     pub(super) fn OpenServiceW(hSCManager: SC_HANDLE, lpServiceName: *const u16, dwDesiredAccess: u32) -> SC_HANDLE;
     pub(super) fn StartServiceW(hService: SC_HANDLE, dwNumServiceArgs: u32, lpServiceArgVectors: *const *const u16) -> i32;
+    pub(super) fn DeleteService(hService: SC_HANDLE) -> i32;
     pub(super) fn ControlService(hService: SC_HANDLE, dwControl: u32, lpServiceStatus: *mut SERVICE_STATUS) -> i32;
     pub(super) fn QueryServiceStatusEx(
         hService: SC_HANDLE, InfoLevel: u32, lpBuffer: *mut u8, cbBufSize: u32, pcbBytesNeeded: *mut u32,
@@ -334,6 +340,7 @@ extern "system" {
         lpProcessInformation: *mut PROCESS_INFORMATION,
     ) -> i32;
     pub(super) fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
+    pub(super) fn WaitForMultipleObjects(nCount: u32, lpHandles: *const HANDLE, bWaitAll: i32, dwMilliseconds: u32) -> u32;
     pub(super) fn ResumeThread(hThread: HANDLE) -> u32;
     pub(super) fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut u32) -> i32;
     pub(super) fn MultiByteToWideChar(

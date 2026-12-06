@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/ofd_core",
     "setup_rust",
-    "sfx_rust",
 ]
 
 [workspace.package]
@@ -17,14 +16,11 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-[profile.release.package.open_franken_sfx]
+[profile.release.package.open_franken_setup]
 opt-level = 3
 
-[profile.release.package.sevenz-turbo]
+[profile.release.package.brotli-decompressor]
 opt-level = 3
 
-[profile.release.package.lzma-turbo]
-opt-level = 3
-
-[profile.release.package.crc-turbo]
+[profile.release.package.crc32fast]
 opt-level = 3

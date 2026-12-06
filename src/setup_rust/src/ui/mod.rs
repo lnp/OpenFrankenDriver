@@ -37,6 +37,11 @@ use win_ffi::*;
 
 pub(crate) use state::ComponentAvailability;
 
+pub struct OfbBackgroundUnpack {
+    pub shared: Arc<crate::ofb_archive::UnpackShared>,
+    pub join: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
 pub fn run_gui(
     pkg_root: PathBuf,
     meta: PackageMeta,
@@ -46,6 +51,7 @@ pub fn run_gui(
     start_uninstall: bool,
     initial_opts: InstallOptions,
     report_path: Option<&std::path::Path>,
+    mut ofb_unpack: Option<OfbBackgroundUnpack>,
 ) -> i32 {
     unsafe {
         let mut gp_token: usize = 0;
@@ -74,7 +80,33 @@ pub fn run_gui(
             Screen::Components
         };
 
-        let init_word_idx = if start_uninstall { 3 } else { 0 };
+        let has_bg_unpack = !start_uninstall && ofb_unpack.is_some();
+        let (init_all_done, init_pct, init_done_b, init_tot_b, init_elapsed) =
+            if let Some(ref u) = ofb_unpack {
+                if has_bg_unpack {
+                    let s = &u.shared;
+                    let all = s.all_done.load(Ordering::Acquire);
+                    (
+                        all,
+                        if all { 100 } else { s.progress_pct() },
+                        s.bytes_done.load(Ordering::Relaxed),
+                        s.active_total_bytes(),
+                        s.total_ms.load(Ordering::Relaxed),
+                    )
+                } else {
+                    (false, 0, 0, 0, 0)
+                }
+            } else {
+                (false, 0, 0, 0, 0)
+            };
+        let init_unpack_active = has_bg_unpack && !init_all_done;
+        let init_word_idx = if start_uninstall {
+            3
+        } else if init_unpack_active {
+            6
+        } else {
+            0
+        };
         let init_ms = win32::tick_count();
         let state = Box::new(AppState {
             pkg_root: pkg_root.clone(),
@@ -126,6 +158,16 @@ pub fn run_gui(
             uninstall_reboot: false,
             uninstall_succeeded: false,
             worker,
+            unpack_shared: ofb_unpack.as_ref().map(|u| Arc::clone(&u.shared)),
+            had_overlay_unpack: has_bg_unpack,
+            unpack_active: init_unpack_active,
+            unpack_all_done: init_all_done,
+            unpack_pct: init_pct,
+            unpack_done_bytes: init_done_b,
+            unpack_total_bytes: init_tot_b,
+            unpack_elapsed_ms: init_elapsed,
+            unpack_error: None,
+            unpack_crt_stage: 0,
             window_alive: Arc::new(AtomicBool::new(true)),
             should_reboot_on_exit: false,
             started_in_uninstall: start_uninstall,
@@ -232,10 +274,25 @@ pub fn run_gui(
         if uninstall_ok {
             uninstaller::schedule_self_cleanup_if_installed(reboot);
         }
-        if reboot || std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
+        let has_self_ofb = ofb_unpack.is_some();
+        if let Some(mut u) = ofb_unpack.take() {
+            u.shared.cancel.store(true, Ordering::Release);
+            if let Some(jh) = u.join.take() {
+                let _ = jh.join();
+            }
+            crate::ofb_archive::cleanup_partial_unpack_dir(&pkg_root);
+        }
+        let sfx_owns_cleanup = std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_some();
+        if reboot || (!has_self_ofb && !sfx_owns_cleanup) {
             installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, reboot);
         }
-        let code = if had_error || cancelled { 1 } else { 0 };
+        let code = if had_error || cancelled {
+            1
+        } else if reboot && sfx_owns_cleanup {
+            3010
+        } else {
+            0
+        };
         if let Some(rp) = report_path {
             let mode = if cancelled {
                 if start_uninstall { "gui-uninstall-cancelled" } else { "gui-install-cancelled" }
@@ -255,7 +312,11 @@ pub fn run_gui(
             ofd_core::cli::write_json_report(Some(rp), mode, finished_ok && !had_error, code, &driver_ver, &details, &errs);
         }
         if reboot {
-            win32::reboot_system_now();
+            if sfx_owns_cleanup {
+                win32::log_line("Deferring reboot_system_now() to parent SFX after unpack cleanup.");
+            } else {
+                win32::reboot_system_now();
+            }
         }
         code
     }
@@ -526,11 +587,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DISPLAYCHANGE => {
+            (&mut *state_ptr).backbuf.clear();
             recenter_and_fit_window(hwnd, state_ptr, 0, false);
             0
         }
         WM_SETTINGCHANGE => {
-            recenter_and_fit_window(hwnd, state_ptr, 0, false);
+            if !ofd_core::gdi_shared::is_wm_settingchange_env(wparam, lparam) {
+                recenter_and_fit_window(hwnd, state_ptr, 0, false);
+            }
             0
         }
         WM_SIZE => {
@@ -563,23 +627,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     let dist = st.swipe_dx.hypot(st.swipe_dy);
                     if dist > st.swipe_max_dist {
                         st.swipe_max_dist = dist;
-                    }
-                    if !st.swipe_switched && !st.slides.is_empty() {
-                        let edge_pad = st.s(20);
-                        let n = st.slides.len();
-                        if (x <= st.showcase_rc.left + edge_pad && st.swipe_dx < -8.0) || st.swipe_dx <= -95.0 {
-                            let next = (st.slide_idx + 1) % n;
-                            st.switch_slide_dir(hwnd, next, true);
-                            st.swipe_switched = true;
-                            st.swipe_dx = 0.0;
-                            st.swipe_dy = 0.0;
-                        } else if (x >= st.showcase_rc.right - edge_pad && st.swipe_dx > 8.0) || st.swipe_dx >= 95.0 {
-                            let prev = if st.slide_idx == 0 { n - 1 } else { st.slide_idx - 1 };
-                            st.switch_slide_dir(hwnd, prev, false);
-                            st.swipe_switched = true;
-                            st.swipe_dx = 0.0;
-                            st.swipe_dy = 0.0;
-                        }
                     }
                     let now_ms = win32::tick_count();
                     if now_ms > st.last_jelly_ms {
@@ -634,7 +681,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
         WM_LBUTTONDOWN => {
             let x = (lparam as i16) as i32;
             let y = ((lparam >> 16) as i16) as i32;
-            enum ClickAct { None, Capture, Minimize, Destroy }
+            enum ClickAct { None, Capture, Minimize, Destroy, CopyLogError, InstallConfirm }
             let act = {
                 let st = &mut *state_ptr;
                 let hit = hit_test(&st.hits, x, y);
@@ -665,6 +712,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     ClickAct::None
                 } else if hit == HitId::BtnWinMin {
                     ClickAct::Minimize
+                } else if hit == HitId::BtnInstall {
+                    ClickAct::InstallConfirm
+                } else if hit == HitId::BtnCopyLog {
+                    let live_txt = win32::get_live_log_text();
+                    if win32::set_clipboard_unicode(hwnd, &live_txt) {
+                        st.copied_until_ms = win32::tick_count().saturating_add(2000);
+                        ClickAct::None
+                    } else {
+                        ClickAct::CopyLogError
+                    }
                 } else if handle_click(hwnd, st, hit) {
                     ClickAct::Destroy
                 } else {
@@ -675,11 +732,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 ClickAct::Capture => { SetCapture(hwnd); }
                 ClickAct::Minimize => { ShowWindow(hwnd, SW_MINIMIZE); }
                 ClickAct::Destroy => { DestroyWindow(hwnd); }
+                ClickAct::InstallConfirm => { trigger_install_with_confirm(hwnd, state_ptr); }
+                ClickAct::CopyLogError => {
+                    // Display modal MessageBoxW outside `&mut AppState` borrow so nested WM_PAINT/WM_TIMER cannot alias it.
+                    win32::show_error_box(
+                        "openfrankendriver",
+                        tr("Не удалось скопировать лог в буфер обмена.", "Failed to copy log to clipboard."),
+                    );
+                }
                 ClickAct::None => {}
             }
             0
         }
         WM_LBUTTONUP => {
+            let x = (lparam as i16) as i32;
             let (was_dots, was_swipe) = {
                 let st = &mut *state_ptr;
                 let d = st.dots_dragging;
@@ -689,11 +755,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 }
                 if s {
                     if !st.swipe_switched && !st.slides.is_empty() {
+                        let edge_pad = st.s(20);
                         let n = st.slides.len();
-                        if st.swipe_max_dist < 6.0 || st.swipe_dx <= -55.0 {
+                        if st.swipe_max_dist < 6.0
+                            || (x <= st.showcase_rc.left + edge_pad && st.swipe_dx < -8.0)
+                            || st.swipe_dx <= -55.0
+                        {
                             let next = (st.slide_idx + 1) % n;
                             st.switch_slide_dir(hwnd, next, true);
-                        } else if st.swipe_dx >= 55.0 {
+                        } else if (x >= st.showcase_rc.right - edge_pad && st.swipe_dx > 8.0)
+                            || st.swipe_dx >= 55.0
+                        {
                             let prev = if st.slide_idx == 0 { n - 1 } else { st.slide_idx - 1 };
                             st.switch_slide_dir(hwnd, prev, false);
                         }
@@ -731,6 +803,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
         }
         WM_KEYDOWN => {
             let mut should_destroy = false;
+            let mut install_confirm = false;
             {
                 let st = &mut *state_ptr;
                 if st.screen == Screen::Installing && !st.slides.is_empty() {
@@ -748,7 +821,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     should_destroy = true;
                 } else if wparam == VK_RETURN {
                     match st.screen {
-                        Screen::Components => { should_destroy = handle_click(hwnd, st, HitId::BtnInstall); }
+                        Screen::Components => { install_confirm = true; }
                         Screen::UninstallConfirm => { should_destroy = handle_click(hwnd, st, HitId::BtnUninstallConfirm); }
                         Screen::Done => {
                             let needs_reboot = st.install_report.as_ref().map(|r| r.reboot_required).unwrap_or(false);
@@ -768,6 +841,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
             }
             if should_destroy {
                 DestroyWindow(hwnd);
+            } else if install_confirm {
+                trigger_install_with_confirm(hwnd, state_ptr);
             }
             0
         }
@@ -795,6 +870,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 st.advance_crt_typewriter();
                 st.tick_slide_pill();
                 let now_ms = win32::tick_count();
+                st.poll_unpack_state(now_ms);
                 let dt = if st.last_jelly_ms == 0 || now_ms <= st.last_jelly_ms {
                     0.033
                 } else {
@@ -872,15 +948,8 @@ fn hit_test(hits: &[HitRect], x: i32, y: i32) -> HitId {
 unsafe fn handle_click(hwnd: HWND, st: &mut AppState, hit: HitId) -> bool {
     match hit {
         HitId::BtnCopyLog => {
-            let live_txt = win32::get_live_log_text();
-            if win32::set_clipboard_unicode(hwnd, &live_txt) {
-                st.copied_until_ms = win32::tick_count().saturating_add(2000);
-            } else {
-                win32::show_error_box(
-                    "openfrankendriver",
-                    tr("Не удалось скопировать лог в буфер обмена.", "Failed to copy log to clipboard."),
-                );
-            }
+            // Handled outside `&mut AppState` in WM_LBUTTONDOWN.
+            return false;
         }
         HitId::BtnGitHub => {
             win32::open_url_external("https://github.com/lnp/OpenFrankenDriver");
@@ -936,7 +1005,8 @@ unsafe fn handle_click(hwnd: HWND, st: &mut AppState, hit: HitId) -> bool {
             return true;
         }
         HitId::BtnInstall => {
-            start_install_worker(hwnd, st);
+            // Handled outside `&mut AppState` in WM_LBUTTONDOWN / WM_KEYDOWN so confirmation dialog cannot alias state.
+            return false;
         }
         HitId::BtnUninstallConfirm => {
             start_uninstall_worker(hwnd, st);
@@ -961,9 +1031,77 @@ unsafe fn handle_click(hwnd: HWND, st: &mut AppState, hit: HitId) -> bool {
     false
 }
 
+pub(super) fn foreign_clean_warning_message(sys: &SystemSummary) -> Option<String> {
+    if !sys.has_foreign_nvidia() {
+        return None;
+    }
+    let header = match sys.current_driver_version.as_deref() {
+        Some(ver) => format!(
+            "{} ({ver}).",
+            tr(
+                "В системе обнаружен сторонний драйвер NVIDIA",
+                "A third-party NVIDIA driver is currently installed on this system",
+            )
+        ),
+        None => tr(
+            "В системе обнаружены компоненты официального драйвера или NVIDIA App.",
+            "Official NVIDIA driver or NVIDIA App components were detected on this system.",
+        )
+        .to_string(),
+    };
+    Some(format!(
+        "{header}\r\n\r\n{}\r\n\r\n{}",
+        tr(
+            "Установка поверх них без «Чистой установки» может оставить активные службы (NVIDIA App, NvContainer, телеметрия) и вызвать конфликты или сбои.",
+            "Installing over them without Clean Install may leave active background services (NVIDIA App, NvContainer, telemetry) and cause conflicts or instability.",
+        ),
+        tr(
+            "Вы действительно хотите продолжить БЕЗ чистой установки?",
+            "Do you really want to continue WITHOUT Clean Install?",
+        )
+    ))
+}
+
+unsafe fn trigger_install_with_confirm(hwnd: HWND, state_ptr: *mut AppState) {
+    let warn_opt = {
+        let st = &*state_ptr;
+        if st.opts.clean_install {
+            None
+        } else {
+            foreign_clean_warning_message(&st.sys)
+        }
+    };
+    if let Some(msg) = warn_opt {
+        let proceed = win32::confirm_yesno_warning_box(
+            hwnd,
+            tr("Внимание — обнаружен сторонний драйвер", "Warning — Third-Party Driver Detected"),
+            &msg,
+        );
+        if !proceed {
+            return;
+        }
+    }
+    let st = &mut *state_ptr;
+    if st.screen == Screen::Components {
+        start_install_worker(hwnd, st);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
 unsafe fn start_install_worker(hwnd: HWND, st: &mut AppState) {
     let start_ms = win32::tick_count();
-    st.trigger_stage_morph(0, 1, start_ms);
+    let core_ready = st
+        .unpack_shared
+        .as_ref()
+        .is_some_and(|u| u.core_done.load(Ordering::Acquire));
+    if st.unpack_active && !core_ready {
+        // Stay on stage 6 ("РАСПАКОВКА" / "UNPACKING") until Core group finishes.
+    } else if st.unpack_active {
+        st.unpack_active = false;
+        st.trigger_stage_morph(6, 1, start_ms);
+    } else {
+        st.trigger_stage_morph(0, 1, start_ms);
+    }
     st.screen = Screen::Installing;
     st.progress = 2;
     st.status_text = tr("Подготовка установки...", "Preparing installation...").to_string();
@@ -979,6 +1117,8 @@ unsafe fn start_install_worker(hwnd: HWND, st: &mut AppState) {
     st.crt_revealed_chars = 0;
     st.crt_wrap_cache_key = (usize::MAX, 0, 0, 0);
     st.crt_wrap_cache.clear();
+    st.unpack_crt_stage = 0;
+    st.poll_unpack_state(start_ms);
     st.install_start_ms = Some(start_ms);
     st.install_end_ms = None;
 
@@ -997,6 +1137,7 @@ unsafe fn start_install_worker(hwnd: HWND, st: &mut AppState) {
     let sys = st.sys.clone();
     let opts = st.opts.clone();
     let worker = Arc::clone(&st.worker);
+    let unpack_shared = st.unpack_shared.clone();
     let alive = Arc::clone(&st.window_alive);
 
     std::thread::spawn(move || {
@@ -1005,11 +1146,12 @@ unsafe fn start_install_worker(hwnd: HWND, st: &mut AppState) {
         let alive_cb = Arc::clone(&alive);
         let alive_crt = Arc::clone(&alive);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            installer::run_install(
+            installer::run_install_with_unpack(
                 &pkg_root,
                 &meta,
                 &sys,
                 &opts,
+                unpack_shared,
                 move |pct, text| {
                     {
                         let mut g = w_cb.lock().unwrap_or_else(|e| e.into_inner());
@@ -1135,7 +1277,8 @@ unsafe fn poll_worker(hwnd: HWND, state_ptr: *mut AppState) {
     let mut finished_screen = false;
     {
         let st = &mut *state_ptr;
-        changed = pct != st.progress || status != st.status_text || !new_crt.is_empty();
+        let now_ms = win32::tick_count();
+        changed = st.poll_unpack_state(now_ms) || pct != st.progress || status != st.status_text || !new_crt.is_empty();
         st.progress = pct;
         st.status_text = status;
         if !new_crt.is_empty() {
@@ -1161,7 +1304,14 @@ unsafe fn poll_worker(hwnd: HWND, state_ptr: *mut AppState) {
                 Ok(rep) => st.install_report = Some(rep),
                 Err(e) => st.error_text = Some(e),
             }
-            st.trigger_stage_morph(1, if st.error_text.is_some() { 5 } else { 2 }, done_ms);
+            let from_word = if st.unpack_active {
+                st.unpack_active = false;
+                6
+            } else {
+                1
+            };
+            st.trigger_stage_morph(from_word, if st.error_text.is_some() { 5 } else { 2 }, done_ms);
+            st.flush_crt_typewriter();
             st.screen = Screen::Done;
             changed = true;
             finished_screen = true;
@@ -1181,6 +1331,7 @@ unsafe fn poll_worker(hwnd: HWND, state_ptr: *mut AppState) {
                 }
             }
             st.trigger_stage_morph(4, if st.error_text.is_some() { 5 } else { 2 }, done_ms);
+            st.flush_crt_typewriter();
             st.screen = Screen::UninstallDone;
             changed = true;
             finished_screen = true;

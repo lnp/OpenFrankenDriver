@@ -386,11 +386,19 @@ class TestBuildAndRelease(unittest.TestCase):
             _write_file(nvidia_exe, b"MZ", binary=True)
             _write_file(out_exe, b"MZ" + b"\x00" * 100, binary=True)
             pkg_meta = {"driver_version": "621.40", "display_inf": "nv_dispi.inf", "catalog_file": "nv_disp.cat", "nvcpl_required_files": ["nvcplui.exe"]}
-            fake_7z_list = (
-                "Path = setup.exe\nPath = Showcase\\package_meta.json\n"
-                "Path = Display.Driver\\nv_dispi.inf\nPath = Display.Driver\\nv_disp.cat\n"
-                "Path = FrankenDriver\\FrankenDriver.cer\nPath = Display.NVCPL\\nvcplui.exe\nPath = PhysX\\physx_manifest.json\n"
-            )
+            fake_toc = {
+                "files": [{"path": "uninstaller.exe"}] * 7,
+                "chunks": [{}],
+                "paths_lower": {
+                    "uninstaller.exe",
+                    "showcase/package_meta.json",
+                    "display.driver/nv_dispi.inf",
+                    "display.driver/nv_disp.cat",
+                    "frankendriver/frankendriver.cer",
+                    "display.nvcpl/nvcplui.exe",
+                    "physx/physx_manifest.json",
+                },
+            }
             with mock.patch("release.inf_utils.find_seven_zip", return_value="7z.exe"), \
                  mock.patch("release.smoke_check.ensure_admin_for_headless"), \
                  mock.patch("release.rust_build.are_engines_cached_and_tested", return_value=False), \
@@ -398,7 +406,7 @@ class TestBuildAndRelease(unittest.TestCase):
                  mock.patch("release.build_mod.run_build", return_value={"output_exe": out_exe, "driver_version": "621.40", "pkg_meta": pkg_meta, "cer_path": None}) as m_build, \
                  mock.patch("release._run_step") as m_step, \
                  mock.patch("release.rust_build.verify_sfx_overlay_structure", return_value={"archive_offset": 100}), \
-                 mock.patch("release.subprocess.run", return_value=mock.Mock(returncode=0, stdout=fake_7z_list, stderr="")), \
+                 mock.patch("release.ofb_pack.inspect_ofb", return_value=fake_toc), \
                  mock.patch("release.smoke_check.run_local_headless") as m_headless, \
                  mock.patch("release.sync_release_docs.sync_all", return_value=([], 0)) as m_sync, \
                  mock.patch("release.sync_release_docs.load_ssot", return_value={"version": "621.40", "gpu_count": 72}):
@@ -527,35 +535,30 @@ class TestBuildAndRelease(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     smoke_check.run_local_headless()
 
-    def test_split_cargo_hashes_isolate_setup_from_sfx(self):
+    def test_setup_engine_hash_tracks_setup_and_v12_pack(self):
         with tempfile.TemporaryDirectory() as td:
             _write_file(os.path.join(td, "src", "Cargo.toml"), "[workspace]\n")
             _write_file(os.path.join(td, "src", "crates", "ofd_core", "src", "lib.rs"), "pub fn ok() {}\n")
             _write_file(os.path.join(td, "src", "setup_rust", "src", "main.rs"), "fn main() {}\n")
-            _write_file(os.path.join(td, "src", "sfx_rust", "src", "main.rs"), "fn main() {}\n")
+            _write_file(os.path.join(td, "docs", "README.md"), "doc v1\n")
             v12_p = os.path.join(td, "data", "showcase_v12.bin")
             _write_file(v12_p, b"v12_a", binary=True)
             sh_a = rust_build.compute_engine_source_hash(td, "open_franken_setup")
-            xh_a = rust_build.compute_engine_source_hash(td, "open_franken_sfx")
-            self.assertNotEqual(sh_a, xh_a)
+            _write_file(os.path.join(td, "docs", "README.md"), "doc v2\n")
+            self.assertEqual(sh_a, rust_build.compute_engine_source_hash(td, "open_franken_setup"))
             _write_file(v12_p, b"v12_b", binary=True)
             sh_b = rust_build.compute_engine_source_hash(td, "open_franken_setup")
-            xh_b = rust_build.compute_engine_source_hash(td, "open_franken_sfx")
             self.assertNotEqual(sh_a, sh_b)
-            self.assertEqual(xh_a, xh_b)
 
     def test_release_tested_stamp_skips_cargo_test_and_enforces_admin_early(self):
         with tempfile.TemporaryDirectory() as td:
             _write_file(os.path.join(td, "src", "Cargo.toml"), "[workspace]\n")
             _write_file(os.path.join(td, "src", "crates", "ofd_core", "src", "lib.rs"), "pub fn ok() {}\n")
             _write_file(os.path.join(td, "src", "setup_rust", "src", "main.rs"), "fn main() {}\n")
-            _write_file(os.path.join(td, "src", "sfx_rust", "src", "main.rs"), "fn main() {}\n")
             _write_file(os.path.join(td, "data", "showcase_v12.bin"), b"v12", binary=True)
             sh = rust_build.compute_engine_source_hash(td, "open_franken_setup")
-            xh = rust_build.compute_engine_source_hash(td, "open_franken_sfx")
             cache_dir = os.path.join(td, "cache")
             _write_file(os.path.join(cache_dir, "engine", sh, "setup.exe"), b"MZ", binary=True)
-            _write_file(os.path.join(cache_dir, "engine", xh, "sfx_stub.exe"), b"MZ", binary=True)
             self.assertFalse(rust_build.are_engines_cached_and_tested(td, cache_dir))
             rust_build.mark_engines_tested(td, cache_dir)
             self.assertTrue(rust_build.are_engines_cached_and_tested(td, cache_dir))
@@ -564,13 +567,24 @@ class TestBuildAndRelease(unittest.TestCase):
             out_exe = os.path.join(td, "OpenFrankenDriver_v2_Beta_621.40.exe")
             _write_file(nv_exe, b"MZ", binary=True)
             _write_file(out_exe, b"MZ", binary=True)
-            fake_7z = "Path = setup.exe\nPath = Showcase\\package_meta.json\nPath = Display.Driver\\nv_dispi.inf\nPath = Display.Driver\\nv_disp.cat\nPath = FrankenDriver\\FrankenDriver.cer\nPath = Display.NVCPL\\nvcplui.exe\n"
+            fake_toc = {
+                "files": [{"path": "uninstaller.exe"}] * 6,
+                "chunks": [{}],
+                "paths_lower": {
+                    "uninstaller.exe",
+                    "showcase/package_meta.json",
+                    "display.driver/nv_dispi.inf",
+                    "display.driver/nv_disp.cat",
+                    "frankendriver/frankendriver.cer",
+                    "display.nvcpl/nvcplui.exe",
+                },
+            }
             with mock.patch("release.inf_utils.find_seven_zip", return_value="7z.exe"), \
                  mock.patch("release.smoke_check.ensure_admin_for_headless"), \
                  mock.patch("release.build_mod.run_build", return_value={"output_exe": out_exe, "driver_version": "621.40", "pkg_meta": {"display_inf": "nv_dispi.inf", "catalog_file": "nv_disp.cat", "nvcpl_required_files": ["nvcplui.exe"]}, "cer_path": None}), \
                  mock.patch("release._run_step") as m_step, \
                  mock.patch("release.rust_build.verify_sfx_overlay_structure", return_value={"archive_offset": 100}), \
-                 mock.patch("release.subprocess.run", return_value=mock.Mock(returncode=0, stdout=fake_7z, stderr="")), \
+                 mock.patch("release.ofb_pack.inspect_ofb", return_value=fake_toc), \
                  mock.patch("release.smoke_check.run_local_headless") as m_headless, \
                  mock.patch("release.sync_release_docs.sync_all", return_value=([], 0)), \
                  mock.patch("release.sync_release_docs.load_ssot", return_value={"version": "621.40", "gpu_count": 70}):
@@ -634,7 +648,7 @@ class TestBuildAndRelease(unittest.TestCase):
             rdata = bytearray(0x100)
             fake_in_rdata = b";!@OFD@!1 fake in rdata ;!@OFD_END@!"
             rdata[: len(fake_in_rdata)] = fake_in_rdata
-            real_overlay = b";!@OFD@!1\r\nversion=640.00\r\ninstall_dir=%SystemDrive%\\OFD\r\n;!@OFD_END@!\r\n7z\xbc\xaf'\x1cDUMMY"
+            real_overlay = b";!@OFD@!1\r\nversion=640.00\r\ninstall_dir=%SystemDrive%\\OFD\r\n;!@OFD_END@!\r\nOFB1DUMMY"
             _write_file(fake_sfx, pe_hdr + rdata + real_overlay, binary=True)
             info = rust_build.verify_sfx_overlay_structure(fake_sfx)
             self.assertEqual(info["pe_end"], 0x300)
@@ -656,7 +670,7 @@ class TestBuildAndRelease(unittest.TestCase):
             prebuilt = os.path.join(td, "prebuilt")
             pfx_p = os.path.join(td, "test.pfx")
             cer_p = os.path.join(td, "test.cer")
-            for p in (pfx_p, cer_p, os.path.join(prebuilt, "setup.exe"), os.path.join(prebuilt, "sfx_stub.exe")):
+            for p in (pfx_p, cer_p, os.path.join(prebuilt, "setup.exe")):
                 _write_file(p, b"MZ", binary=True)
 
             _write_file(os.path.join(src_unpacked, "Display.Driver", "DisplayDriver.nvi"), '<nvi version="625.10"></nvi>')
@@ -689,12 +703,14 @@ class TestBuildAndRelease(unittest.TestCase):
                 for fn in profile["nvpi"]["files"]:
                     _write_file(os.path.join(unpack_dir, "NVProfileInspector", fn), b"NVPI", binary=True)
 
+            def _fake_pack_ofb(src_d, out_ofb, **kw):
+                _write_file(out_ofb, b"OFB1_FAKE_ARCHIVE", binary=True)
+                return {"paths_lower": set()}
+
             def _fake_sub(cmd, **kw):
                 exe_l = os.path.basename(cmd[0]).lower()
                 if "makecat" in exe_l:
                     _write_file(os.path.join(work_d, "driver_unpacked", "Display.Driver", "nv_disp.cat"), b"CAT", binary=True)
-                elif "7z" in exe_l and cmd[1] == "a":
-                    _write_file(cmd[2], b"7Z_ARC", binary=True)
                 return mock.Mock(returncode=0, stdout="", stderr="")
 
             stack.enter_context(mock.patch("build.inf_utils.find_seven_zip", return_value="7z.exe"))
@@ -703,6 +719,7 @@ class TestBuildAndRelease(unittest.TestCase):
             stack.enter_context(mock.patch("build.signing.resolve_signing_certs", return_value=(pfx_p, cer_p)))
             stack.enter_context(mock.patch("build.signing.sign_with_timestamp"))
             stack.enter_context(mock.patch("build.prepare_nvpi", side_effect=_fake_prep_nvpi))
+            stack.enter_context(mock.patch("build.ofb_pack.pack_ofb", side_effect=_fake_pack_ofb))
             stack.enter_context(mock.patch("smoke_check.subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")))
             m_sub = stack.enter_context(mock.patch("build.subprocess.run", side_effect=_fake_sub))
 
@@ -717,10 +734,9 @@ class TestBuildAndRelease(unittest.TestCase):
             res = build.run_build(b_args, repo_dir=REPO_ROOT)
             self.assertEqual(res["driver_version"], "625.10")
             self.assertTrue(os.path.isfile(out_e))
-            # Only makecat + 7z a (never 7z x extraction)!
+            # Only makecat (zero 7z x or 7z a calls)!
             cmds = [c.args[0] for c in m_sub.call_args_list]
-            self.assertFalse(any(os.path.basename(cmd[0]).lower().startswith("7z") and len(cmd) > 1 and cmd[1] == "x" for cmd in cmds))
-            self.assertTrue(any(os.path.basename(cmd[0]).lower().startswith("7z") and len(cmd) > 1 and cmd[1] == "a" for cmd in cmds))
+            self.assertFalse(any(os.path.basename(cmd[0]).lower().startswith("7z") for cmd in cmds))
 
 
 class TestVhdVerify(unittest.TestCase):
@@ -782,14 +798,25 @@ class TestVhdVerify(unittest.TestCase):
             out_exe = os.path.join(td, "OpenFrankenDriver_v2_Beta_621.40.exe")
             _write_file(nvidia_exe, b"MZ", binary=True)
             _write_file(out_exe, b"MZ", binary=True)
-            fake_7z = "Path = setup.exe\nPath = Showcase\\package_meta.json\nPath = Display.Driver\\nv_dispi.inf\nPath = Display.Driver\\nv_disp.cat\nPath = FrankenDriver\\FrankenDriver.cer\nPath = Display.NVCPL\\nvcplui.exe\n"
+            fake_toc = {
+                "files": [{"path": "uninstaller.exe"}] * 6,
+                "chunks": [{}],
+                "paths_lower": {
+                    "uninstaller.exe",
+                    "showcase/package_meta.json",
+                    "display.driver/nv_dispi.inf",
+                    "display.driver/nv_disp.cat",
+                    "frankendriver/frankendriver.cer",
+                    "display.nvcpl/nvcplui.exe",
+                },
+            }
             with mock.patch("release.inf_utils.find_seven_zip", return_value="7z.exe"), \
                  mock.patch("release.smoke_check.ensure_admin_for_headless"), \
                  mock.patch("release.rust_build.are_engines_cached_and_tested", return_value=False), \
                  mock.patch("release.rust_build.mark_engines_tested"), \
                  mock.patch("release.build_mod.run_build", return_value={"output_exe": out_exe, "driver_version": "621.40", "pkg_meta": {"display_inf": "nv_dispi.inf", "catalog_file": "nv_disp.cat", "nvcpl_required_files": ["nvcplui.exe"]}, "cer_path": None}), \
                  mock.patch("release.rust_build.verify_sfx_overlay_structure", return_value={"archive_offset": 100}), \
-                 mock.patch("release.subprocess.run", return_value=mock.Mock(returncode=0, stdout=fake_7z, stderr="")), \
+                 mock.patch("release.ofb_pack.inspect_ofb", return_value=fake_toc), \
                  mock.patch("release.smoke_check.run_local_headless") as m_headless, \
                  mock.patch("release.sync_release_docs.sync_all", return_value=([], 0)), \
                  mock.patch("release.sync_release_docs.load_ssot", return_value={"version": "621.40", "gpu_count": 70}):

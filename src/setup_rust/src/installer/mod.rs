@@ -8,9 +8,12 @@ mod post_install;
 mod tests;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use crate::gpu::{PackageMeta, SystemSummary};
 use crate::i18n::tr;
+use crate::ofb_archive::UnpackShared;
 use crate::physx_manifest;
 use crate::sys_ops::{ARP_KEY_PATH, LiveWin32Ops, SystemOps};
 use crate::win32::{self, RegView};
@@ -94,32 +97,9 @@ fn validate_nvcpl_required_files(ops: &dyn SystemOps, nvcpl_src: &Path, meta: &P
     Ok(())
 }
 
-fn validate_package_inputs(ops: &dyn SystemOps, pkg_root: &Path, meta: &PackageMeta, opts: &InstallOptions) -> Result<(), String> {
+fn validate_core_inputs(ops: &dyn SystemOps, pkg_root: &Path, meta: &PackageMeta, opts: &InstallOptions) -> Result<(), String> {
     if opts.install_nvcpl && ops.path_is_dir(&pkg_root.join("Display.NVCPL")) {
         validate_nvcpl_required_files(ops, &pkg_root.join("Display.NVCPL"), meta)?;
-    }
-    if opts.install_physx {
-        let pm = pkg_root.join("PhysX").join("physx_manifest.json");
-        if ops.path_is_file(&pm) {
-            let txt = ops.read_to_string(&pm)?;
-            let parsed = physx_manifest::parse_manifest(&txt)?;
-            for cf in &parsed.confirm_files {
-                let matching_src = parsed
-                    .copy_files
-                    .iter()
-                    .find(|c| c.target.replace('/', "\\").eq_ignore_ascii_case(&cf.replace('/', "\\")));
-                if let Some(item) = matching_src {
-                    let src_file = pkg_root.join("PhysX").join(&item.source);
-                    if !ops.path_is_file(&src_file) {
-                        return Err(format!(
-                            "{}: {}",
-                            tr("В пакете PhysX отсутствует обязательный файл", "Required PhysX payload file missing"),
-                            item.source
-                        ));
-                    }
-                }
-            }
-        }
     }
     if opts.install_hdaudio && ops.path_is_dir(&pkg_root.join("HDAudio")) {
         let hda_list: Vec<&str> = if meta.hdaudio_infs.is_empty() {
@@ -153,6 +133,39 @@ fn validate_package_inputs(ops: &dyn SystemOps, pkg_root: &Path, meta: &PackageM
             }
         }
     }
+    Ok(())
+}
+
+fn validate_physx_inputs(ops: &dyn SystemOps, pkg_root: &Path, opts: &InstallOptions) -> Result<(), String> {
+    if opts.install_physx {
+        let pm = pkg_root.join("PhysX").join("physx_manifest.json");
+        if ops.path_is_file(&pm) {
+            let txt = ops.read_to_string(&pm)?;
+            let parsed = physx_manifest::parse_manifest(&txt)?;
+            for cf in &parsed.confirm_files {
+                let matching_src = parsed
+                    .copy_files
+                    .iter()
+                    .find(|c| c.target.replace('/', "\\").eq_ignore_ascii_case(&cf.replace('/', "\\")));
+                if let Some(item) = matching_src {
+                    let src_file = pkg_root.join("PhysX").join(&item.source);
+                    if !ops.path_is_file(&src_file) {
+                        return Err(format!(
+                            "{}: {}",
+                            tr("В пакете PhysX отсутствует обязательный файл", "Required PhysX payload file missing"),
+                            item.source
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_package_inputs(ops: &dyn SystemOps, pkg_root: &Path, meta: &PackageMeta, opts: &InstallOptions) -> Result<(), String> {
+    validate_core_inputs(ops, pkg_root, meta, opts)?;
+    validate_physx_inputs(ops, pkg_root, opts)?;
     Ok(())
 }
 
@@ -249,6 +262,23 @@ impl InstallTxn {
     }
 }
 
+fn is_direct_upgrade_install(meta: &PackageMeta, sys: &SystemSummary, opts: &InstallOptions) -> bool {
+    if opts.clean_install {
+        return false;
+    }
+    let Some(active_ver) = sys.current_driver_version.as_deref() else {
+        return false;
+    };
+    match crate::gpu::compare_nvidia_versions(&meta.driver_version, active_ver) {
+        Some(std::cmp::Ordering::Greater) => true,
+        Some(std::cmp::Ordering::Equal) => sys
+            .openfranken_installed_version
+            .as_deref()
+            .is_some_and(|v| crate::gpu::nvidia_versions_match(v, &meta.driver_version)),
+        _ => false,
+    }
+}
+
 fn newly_added_nvidia_oems(
     ops: &dyn SystemOps,
     windows_inf_dir: &Path,
@@ -256,7 +286,7 @@ fn newly_added_nvidia_oems(
     pnp_out: &str,
     meta: &PackageMeta,
 ) -> Vec<String> {
-    let diff: std::collections::BTreeSet<String> = ops
+    let diff: Vec<String> = ops
         .snapshot_oem_infs(windows_inf_dir)
         .difference(before_infs)
         .cloned()
@@ -265,13 +295,30 @@ fn newly_added_nvidia_oems(
         return Vec::new();
     }
     let published = crate::gpu::extract_oem_infs_from_output(pnp_out);
-    let nv_all = ops.find_nvidia_oem_infs(windows_inf_dir, &meta.inf_markers_all);
-    diff.into_iter()
-        .filter(|oem| {
-            published.iter().any(|p| p.eq_ignore_ascii_case(oem))
-                || nv_all.iter().any(|nv| nv.eq_ignore_ascii_case(oem))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(diff.len());
+    let mut unresolved = Vec::new();
+    for oem in diff {
+        if published.iter().any(|p| p.eq_ignore_ascii_case(&oem)) {
+            out.push(oem);
+            continue;
+        }
+        if let Ok(bytes) = ops.read_bytes(&windows_inf_dir.join(&oem)) {
+            if crate::gpu::is_nvidia_inf_bytes(&bytes, false, &meta.inf_markers_all) {
+                out.push(oem);
+            }
+        } else {
+            unresolved.push(oem);
+        }
+    }
+    if !unresolved.is_empty() {
+        let nv_all = ops.find_nvidia_oem_infs(windows_inf_dir, &meta.inf_markers_all);
+        for oem in unresolved {
+            if nv_all.iter().any(|nv| nv.eq_ignore_ascii_case(&oem)) {
+                out.push(oem);
+            }
+        }
+    }
+    out
 }
 
 fn push_dir_backup_undo(
@@ -320,9 +367,10 @@ fn rollback_with_bg<G: FnMut(&str)>(
     warnings: &mut Vec<String>,
     on_crt: &mut G,
 ) {
+    // Restore display driver, registry, and component backups first so a slow/hung 180s VC++ task never blocks rollback.
+    txn.rollback(ops, pnputil);
     let _ = post_install::finish_vcpp_runtime_bg(vcpp_bg_task.take(), warnings);
     post_install::finish_ngx_update_bg(ops, ngx_bg_task.take(), on_crt);
-    txn.rollback(ops, pnputil);
 }
 
 fn cleanup_rotated_certs(ops: &dyn SystemOps, old_thumb: &str, old_mask: u32) {
@@ -444,7 +492,24 @@ fn install_optional_inf_group(
     }
 }
 
-pub fn run_install<F, G>(
+pub fn run_install_with_unpack<F, G>(
+    pkg_root: &Path,
+    meta: &PackageMeta,
+    sys: &SystemSummary,
+    opts: &InstallOptions,
+    unpack: Option<Arc<UnpackShared>>,
+    on_progress: F,
+    on_crt: G,
+) -> Result<InstallReport, String>
+where
+    F: FnMut(u32, &str),
+    G: FnMut(&str),
+{
+    run_install_with_ops_and_unpack(&LiveWin32Ops, pkg_root, meta, sys, opts, unpack, on_progress, on_crt)
+}
+
+pub fn run_install_with_ops<F, G>(
+    ops: &dyn SystemOps,
     pkg_root: &Path,
     meta: &PackageMeta,
     sys: &SystemSummary,
@@ -456,15 +521,16 @@ where
     F: FnMut(u32, &str),
     G: FnMut(&str),
 {
-    run_install_with_ops(&LiveWin32Ops, pkg_root, meta, sys, opts, on_progress, on_crt)
+    run_install_with_ops_and_unpack(ops, pkg_root, meta, sys, opts, None, on_progress, on_crt)
 }
 
-pub fn run_install_with_ops<F, G>(
+fn run_install_with_ops_and_unpack<F, G>(
     ops: &dyn SystemOps,
     pkg_root: &Path,
     meta: &PackageMeta,
     sys: &SystemSummary,
     opts: &InstallOptions,
+    unpack: Option<Arc<UnpackShared>>,
     mut on_progress: F,
     mut on_crt: G,
 ) -> Result<InstallReport, String>
@@ -479,6 +545,7 @@ where
         ).to_string());
     }
 
+    let install_t0 = std::time::Instant::now();
     let mut reboot_required = false;
     let mut installed = Vec::new();
     let mut warnings = Vec::new();
@@ -500,6 +567,36 @@ where
     }
 
     // Pre-validate read-only package inputs BEFORE stopping active services/containers or making any changes.
+    if let Some(ref u) = unpack {
+        if !opts.install_physx {
+            u.skip_physx.store(true, Ordering::Release);
+        }
+        if !opts.install_vcpp || (sys.vc_x64_ok && sys.vc_x86_ok) {
+            u.skip_vcpp.store(true, Ordering::Release);
+        }
+        if !u.core_done.load(Ordering::Acquire) {
+            on_crt("UNPACK.CORE:WAIT");
+            let mut last_log_pct: u32 = 999;
+            u.wait_core(|pct, done_b, tot_b| {
+                let mb_done = done_b / (1024 * 1024);
+                let mb_tot = (tot_b / (1024 * 1024)).max(1);
+                let msg = if crate::i18n::is_ru() {
+                    format!("[0/10] Распаковка файлов драйвера ({pct}% · {mb_done}/{mb_tot} МБ)...")
+                } else {
+                    format!("[0/10] Unpacking driver files ({pct}% · {mb_done}/{mb_tot} MB)...")
+                };
+                on_progress((pct * 4 / 100).max(1), &msg);
+                if last_log_pct == 999 || pct.saturating_sub(last_log_pct) >= 25 {
+                    last_log_pct = pct;
+                    on_crt(&format!("UNPACK:{pct}%[{mb_done}/{mb_tot}M]"));
+                }
+            })?;
+            on_crt("UNPACK.CORE:OK");
+        } else if let Some(err) = u.take_error() {
+            return Err(err);
+        }
+    }
+
     let cer = pkg_root.join("FrankenDriver").join("FrankenDriver.cer");
     if !ops.path_is_file(&cer) {
         on_crt("CERT:MISSING");
@@ -533,7 +630,11 @@ where
     }
     let inf_name = target_inf.file_name().and_then(|n| n.to_str()).unwrap_or(&meta.display_inf);
     // Pre-validate downstream NVCPL/PhysX/NVPI inputs BEFORE stopping services/containers or PnP driver changes.
-    validate_package_inputs(ops, pkg_root, meta, opts)?;
+    if unpack.is_some() {
+        validate_core_inputs(ops, pkg_root, meta, opts)?;
+    } else {
+        validate_package_inputs(ops, pkg_root, meta, opts)?;
+    }
 
     // Step 1: Stop active tray/CPL/container processes & services (non-destructive until package stage succeeds!)
     on_progress(5, tr("[1/10] Подготовка системы и остановка служб...", "[1/10] Preparing system & stopping active services..."));
@@ -567,6 +668,7 @@ where
     on_crt("REG:PLUGINS.DisableLoad=1");
 
     // Step 4: Verify/stage new driver package first BEFORE any destructive cleanup
+    let pre_done_ms = install_t0.elapsed().as_millis();
     on_progress(24, tr("[4/10] Проверка и подготовка пакета видеодрайвера (stage)...", "[4/10] Verifying & staging display driver package..."));
     on_crt(&format!("MATCH.INF=>{inf_name}"));
 
@@ -575,8 +677,17 @@ where
     let inf_arg = target_inf.to_string_lossy().into_owned();
     let mut stage_out = String::new();
     let mut keep_staged_infs: Vec<String> = Vec::new();
-    if !prior_display_oems.is_empty() {
-        let (stage_rc, out, stage_timed_out) = match ops.run_hidden_timeout(&pnputil, &["/add-driver", &inf_arg], 120_000) {
+    let need_pre_purge = !prior_display_oems.is_empty() && !is_direct_upgrade_install(meta, sys, opts);
+    if need_pre_purge {
+        let (stage_rc, out, stage_timed_out) = match cleanup::run_pnputil_with_ticks(
+            ops,
+            &pnputil,
+            &["/add-driver", &inf_arg],
+            120_000,
+            "PNP.STAGE",
+            "pnputil stage",
+            &mut on_crt,
+        ) {
             Ok(res) => res,
             Err(e) => {
                 on_crt("PNP.STAGE_ERR");
@@ -616,58 +727,72 @@ where
         }
         txn.new_oems = newly_staged_only;
 
-        // Export existing Display OEM(s) to a temporary rollback backup BEFORE replacing Display OEMs
-        txn.backup_dir = post_install::backup_existing_display_oems(
-            ops,
-            &windows_inf_dir,
-            &pnputil,
-            &keep_staged_infs,
-            &meta.inf_markers_display,
-        );
-        if txn.backup_dir.is_some() {
-            on_crt("BACKUP:OLD_DRV[OK]");
+        if opts.clean_install {
+            // New package is already staged & validated and the user requested Clean Install; skip slow >2GB export-driver copy.
+            ops.log_line("Clean Install: skipping prior display OEM backup export (pnputil /export-driver).");
+            on_crt("BACKUP:SKIP_CLEAN");
         } else {
-            warnings.push(tr(
-                "Не удалось экспортировать резервную копию прежнего видеодрайвера (pnputil /export-driver).",
-                "Failed to export backup of previous display driver (pnputil /export-driver).",
-            ).to_string());
+            // Export existing Display OEM(s) to a temporary rollback backup BEFORE replacing Display OEMs (downgrade / same-version / non-clean foreign replace).
+            let has_unkept_prior = prior_display_oems
+                .iter()
+                .any(|oem| !keep_staged_infs.iter().any(|k| k.eq_ignore_ascii_case(oem)));
+            if has_unkept_prior {
+                on_progress(28, tr("[4/10] Резервная копия прежнего драйвера (rollback)...", "[4/10] Exporting previous driver backup (rollback)..."));
+                txn.backup_dir = post_install::backup_existing_display_oems(
+                    ops,
+                    &windows_inf_dir,
+                    &pnputil,
+                    &keep_staged_infs,
+                    &meta.inf_markers_display,
+                    &mut on_crt,
+                );
+                if txn.backup_dir.is_some() {
+                    on_crt("BACKUP:OLD_DRV[OK]");
+                } else {
+                    on_crt("BACKUP:OLD_DRV[ERR]");
+                    txn.rollback(ops, &pnputil);
+                    return Err(tr(
+                        "Не удалось экспортировать резервную копию прежнего видеодрайвера (pnputil /export-driver). Установка прервана до удаления текущего драйвера.",
+                        "Failed to export backup of previous display driver (pnputil /export-driver). Aborted before removing the active driver.",
+                    ).to_string());
+                }
+            }
         }
+    } else if !prior_display_oems.is_empty() {
+        on_crt("PNP.STAGE:SKIP_UPGRADE");
     } else {
         on_crt("PNP.STAGE:SKIP_CLEAN");
     }
+    let stage_done_ms = install_t0.elapsed().as_millis();
 
     if opts.clean_install {
-        // Inputs were pre-validated above; uninstall legacy NVIDIA VulkanRT BEFORE pnputil /install so it cannot delete the new vulkan-1.dll.
+        // Inputs were pre-validated above; uninstall legacy NVIDIA VulkanRT BEFORE purge / pnputil /install so it cannot delete the new vulkan-1.dll.
         cleanup::uninstall_legacy_nvidia_vulkan_rt(ops);
     }
 
-    // Step 5: Replace Display OEM only (backed up above) and run /install; defer destructive cleanup until display confirm succeeds!
-    on_progress(32, tr("[5/10] Установка видеодрайвера NVIDIA (pnputil)...", "[5/10] Installing NVIDIA Display Driver (pnputil)..."));
-    let purge_reboot_pending = !prior_display_oems.is_empty()
-        && cleanup::purge_old_nvidia_oems(ops, &windows_inf_dir, &pnputil, &keep_staged_infs, true, &meta.inf_markers_display, &mut on_crt);
-    if purge_reboot_pending {
-        reboot_required = true;
-    }
+    // Step 5: Replace Display OEM only when needed (downgrade/clean/unknown) and run /install; defer cleanup until display confirm succeeds!
+    let purge_reboot_pending = if need_pre_purge {
+        on_progress(32, tr("[5/10] Удаление прежнего видеодрайвера (pnputil)...", "[5/10] Removing previous display driver (pnputil)..."));
+        let p_reb = cleanup::purge_nvidia_oem_list(ops, &pnputil, &prior_display_oems, &keep_staged_infs, &mut on_crt);
+        if p_reb {
+            reboot_required = true;
+        }
+        on_progress(40, tr("[5/10] Установка видеодрайвера NVIDIA (pnputil)...", "[5/10] Installing NVIDIA Display Driver (pnputil)..."));
+        p_reb
+    } else {
+        on_progress(32, tr("[5/10] Установка видеодрайвера NVIDIA (pnputil)...", "[5/10] Installing NVIDIA Display Driver (pnputil)..."));
+        false
+    };
 
     on_crt("PNP.ADD:/install");
-    let mut next_tick_ms = 2_000u64;
-    let mut next_disk_log_ms = 12_000u64;
-    let mut tick_fn = |elapsed_ms: u64| {
-        if elapsed_ms >= next_tick_ms {
-            let secs = elapsed_ms / 1000;
-            on_crt(&format!("PNP.INSTALL[{secs}s]"));
-            next_tick_ms += 2_000;
-        }
-        if elapsed_ms >= next_disk_log_ms {
-            ops.log_line(&format!("pnputil heartbeat [{}s] still running...", elapsed_ms / 1000));
-            next_disk_log_ms += 12_000;
-        }
-    };
-    let (pnp_rc, pnp_out, pnp_timed_out) = match ops.run_hidden_timeout_with_ticks(
+    let (pnp_rc, pnp_out, pnp_timed_out) = match cleanup::run_pnputil_with_ticks(
+        ops,
         &pnputil,
         &["/add-driver", &inf_arg, "/install"],
         600_000,
-        &mut tick_fn,
+        "PNP.INSTALL",
+        "pnputil",
+        &mut on_crt,
     ) {
         Ok(res) => res,
         Err(e) => {
@@ -743,7 +868,11 @@ where
     if active_oems.is_empty() {
         active_oems = keep_staged_infs.clone();
     }
+    if active_oems.is_empty() {
+        active_oems = crate::gpu::extract_oem_infs_from_output(&combined_pnp_out);
+    }
     let oem_label = active_oems.first().map(|s| s.as_str()).unwrap_or("nv_dispi");
+    let pnp_disp_done_ms = install_t0.elapsed().as_millis();
     on_crt(&format!("PNP.MOUNT:+{oem_label}[0x0]"));
     installed.push(format!("{} {}", tr("Видеодрайвер NVIDIA", "NVIDIA Display Driver"), meta.driver_version));
 
@@ -793,6 +922,17 @@ where
         on_crt("CACHE.PURGE:NV+GL");
         let _ = cleanup::cleanup_official_arp_entries(ops, meta, false);
         on_crt("ARP.CLEAN:CONFLICTS");
+        if !need_pre_purge && !prior_display_oems.is_empty() && !active_oems.is_empty() {
+            let mut keep_after_install = keep_staged_infs.clone();
+            for o in &active_oems {
+                if !keep_after_install.iter().any(|x| x.eq_ignore_ascii_case(o)) {
+                    keep_after_install.push(o.clone());
+                }
+            }
+            if cleanup::purge_nvidia_oem_list(ops, &pnputil, &prior_display_oems, &keep_after_install, &mut on_crt) {
+                reboot_required = true;
+            }
+        }
     }
 
     if opts.install_nvcpl {
@@ -853,6 +993,50 @@ where
     };
     on_crt(&format!("DEV.PRUNE:ROOT={removed_root}"));
 
+    // Overlap VC++ x64 (or x86 directly when x64 is already present) BEFORE PPC/HDAudio/PhysX file copy/NVPI,
+    // running any legacy PhysX MSI uninstall beforehand so two MSI/Burn transactions never contend for _MSIExecute.
+    let post_disp_done_ms = install_t0.elapsed().as_millis();
+    let mut vcpp_bg_task: Option<post_install::VcppBgTask> = None;
+    let physx_manifest_present =
+        opts.install_physx && ops.path_is_file(&pkg_root.join("PhysX").join("physx_manifest.json"));
+    let mut physx_msi_handled_early = false;
+    let mut physx_msi_reboot_early = false;
+    let mut vcpp_x86_spawned_early = false;
+    if opts.install_vcpp {
+        if let Some(ref u) = unpack {
+            if !u.skip_vcpp.load(Ordering::Acquire) {
+                if let Err(e) = u.wait_vcpp() {
+                    rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
+                    return Err(e);
+                }
+            }
+        }
+        on_crt(&format!("VC++.CHK:{}", meta.vcpp_version));
+        let need_early_vcpp = !sys.vc_x64_ok || !sys.vc_x86_ok;
+        if need_early_vcpp && physx_manifest_present {
+            on_crt("PHX.UNINST:OLD_MSI");
+            match physx_manifest::uninstall_legacy_msi_with_ops(ops, pkg_root) {
+                Ok(msi_rb) => {
+                    physx_msi_handled_early = true;
+                    physx_msi_reboot_early = msi_rb;
+                }
+                Err(e) => {
+                    rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
+                    return Err(e);
+                }
+            }
+        }
+        if !sys.vc_x64_ok {
+            vcpp_bg_task = post_install::spawn_vcpp_runtime_bg(ops, pkg_root, &meta.vcpp_x64_exe, false, meta);
+        } else {
+            let _ = post_install::spawn_vcpp_runtime_bg(ops, pkg_root, &meta.vcpp_x64_exe, true, meta);
+            if !sys.vc_x86_ok {
+                vcpp_bg_task = post_install::spawn_vcpp_runtime_bg(ops, pkg_root, &meta.vcpp_x86_exe, false, meta);
+                vcpp_x86_spawned_early = vcpp_bg_task.is_some();
+            }
+        }
+    }
+
     // Optional USB Type-C Policy Controller for Turing RTX 20xx VirtualLink GPUs
     if sys.has_ppc_hw {
         install_optional_inf_group(
@@ -903,31 +1087,32 @@ where
     }
 
     // Step 8: NVIDIA PhysX (files + WOW6432Node & Native64 registry + PATH)
-    let mut vcpp_bg_task: Option<post_install::VcppBgTask> = None;
-    if opts.install_physx && ops.path_is_file(&pkg_root.join("PhysX").join("physx_manifest.json")) {
+    if physx_manifest_present {
+        if let Some(ref u) = unpack {
+            if let Err(e) = u.wait_physx().and_then(|_| validate_physx_inputs(ops, pkg_root, opts)) {
+                rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
+                return Err(e);
+            }
+            on_crt("UNPACK.PHX:OK");
+        }
         on_progress(75, tr("[8/10] Установка NVIDIA PhysX (32+64 реестр)...", "[8/10] Installing NVIDIA PhysX (x86+x64 registry)..."));
-        on_crt("PHX.UNINST:OLD_MSI");
-        let (phx_cnt, phx_msi_reboot) = match physx_manifest::install_with_ops(ops, pkg_root) {
+        if !physx_msi_handled_early {
+            on_crt("PHX.UNINST:OLD_MSI");
+        }
+        let (phx_cnt, phx_msi_reboot) = match physx_manifest::install_with_ops_ex(ops, pkg_root, !physx_msi_handled_early) {
             Ok(c) => c,
             Err(e) => {
                 rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
                 return Err(e);
             }
         };
-        if phx_msi_reboot {
+        if phx_msi_reboot || physx_msi_reboot_early {
             reboot_required = true;
         }
         txn.undo_ops.push(UndoOp::UninstallPhysx(Some(pkg_root.to_path_buf())));
         on_crt(&format!("PHX.STAGE:{phx_cnt}_FILES"));
         installed.push(format!("NVIDIA PhysX {}", meta.physx_version));
         on_crt(&format!("PHX.REG:x86+x64+PATH[{}]", meta.physx_version));
-    }
-
-    // Overlap VC++ x64 install (post-PhysX so it never collides with PhysX MSI uninstall) with NVPI + WU policy.
-    // Await VC++ x64 before Display.NVCPL starts NVDisplay.ContainerLocalSystem, then overlap VC++ x86 with NVCPL + ARP.
-    if opts.install_vcpp {
-        on_crt(&format!("VC++.CHK:{}", meta.vcpp_version));
-        vcpp_bg_task = post_install::spawn_vcpp_runtime_bg(ops, pkg_root, &meta.vcpp_x64_exe, sys.vc_x64_ok, meta);
     }
 
     // Optional: NVIDIA Profile Inspector + Start Menu shortcut under NVIDIA Corporation
@@ -992,15 +1177,16 @@ where
         on_crt("POLICY:WU_DRV_BLOCK=0");
     }
 
-    // Step 9: Finish VC++ x64 before NVCPL/Container, overlap VC++ x86 (serializing Burn/MSI mutex after x64),
-    // then deploy Classic Win32 NVIDIA Control Panel strictly before finalizing ARP / uninstaller.exe.
-    if opts.install_vcpp && (vcpp_bg_task.is_some() || !sys.vc_x86_ok) {
-        on_progress(86, tr("[9/10] Установка Visual C++ Runtime...", "[9/10] Installing Visual C++ Runtime..."));
-    }
-    if post_install::finish_vcpp_runtime_bg(vcpp_bg_task.take(), &mut warnings) {
-        reboot_required = true;
-    }
-    if opts.install_vcpp {
+    // Step 9: If VC++ x64 ran early, finish it before NVCPL/Container and then spawn VC++ x86;
+    // if VC++ x86 was already spawned early (when x64 was preinstalled), keep it running concurrently through NVCPL + ARP.
+    let hda_phx_done_ms = install_t0.elapsed().as_millis();
+    if opts.install_vcpp && !vcpp_x86_spawned_early {
+        if vcpp_bg_task.is_some() || !sys.vc_x86_ok {
+            on_progress(86, tr("[9/10] Установка Visual C++ Runtime...", "[9/10] Installing Visual C++ Runtime..."));
+        }
+        if post_install::finish_vcpp_runtime_bg(vcpp_bg_task.take(), &mut warnings) {
+            reboot_required = true;
+        }
         vcpp_bg_task = post_install::spawn_vcpp_runtime_bg(ops, pkg_root, &meta.vcpp_x86_exe, sys.vc_x86_ok, meta);
     }
 
@@ -1095,6 +1281,24 @@ where
         on_crt(&format!("DEV_STATUS=0x{max_prob:X}[{tag}]"));
     }
 
+    let total_done_ms = install_t0.elapsed().as_millis();
+    if let Some(ref u) = unpack {
+        if let Ok(g) = u.timings_line.lock() {
+            if let Some(ref tl) = *g {
+                ops.log_line(tl);
+            }
+        }
+    }
+    ops.log_line(&format!(
+        "Setup timings: pre={}ms stage={}ms pnp_disp={}ms post_disp={}ms hda_phx={}ms nvcpl_arp={}ms total={}ms",
+        pre_done_ms,
+        stage_done_ms.saturating_sub(pre_done_ms),
+        pnp_disp_done_ms.saturating_sub(stage_done_ms),
+        post_disp_done_ms.saturating_sub(pnp_disp_done_ms),
+        hda_phx_done_ms.saturating_sub(post_disp_done_ms),
+        total_done_ms.saturating_sub(hda_phx_done_ms),
+        total_done_ms,
+    ));
     on_progress(100, tr("Установка завершена.", "Installation complete."));
 
     Ok(InstallReport {

@@ -19,6 +19,7 @@ fn make_pkg(ops: &VirtualOps) -> (PathBuf, PackageMeta, SystemSummary) {
         has_ppc_hw: false,
         current_driver_version: None,
         openfranken_installed_version: None,
+        foreign_nvidia_detected: false,
         vc_x64_ok: true,
         vc_x86_ok: true,
     };
@@ -269,6 +270,10 @@ fn installer_honors_custom_declarative_package_meta_contracts() {
         r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceSetup\InstalledPfns",
         &meta.nvcpl_store_pfn,
         1,
+        RegView::Native64,
+    ).unwrap();
+    ops.reg_ensure_key(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications\CustomCorp.Panel_1.0.0.0_x64__12345",
         RegView::Native64,
     ).unwrap();
 
@@ -1308,4 +1313,371 @@ fn vcpp_overlap_runs_x64_before_nvcpl_x86_and_computes_partial_cert_mask() {
     let idx_x86 = tr.iter().position(|t| t.contains("VC_redist.x86.exe")).expect("x86 ran");
     assert!(idx_x64 < idx_nvcpl, "VC++ x64 must spawn/complete before NVCPL starts container");
     assert!(idx_x64 < idx_x86, "VC++ x64 must finish before VC++ x86 spawns");
+
+    // 2. When VC++ x64 is already present and only x86 is missing, VC_redist.x86.exe spawns early before HDAudio/NVPI
+    let ops_x86 = VirtualOps::new_empty();
+    let (root_x86, mut meta_x86, mut sys_x86) = make_pkg(&ops_x86);
+    meta_x86.vcpp_x64_exe = "VC_redist.x64.exe".to_string();
+    meta_x86.vcpp_x86_exe = "VC_redist.x86.exe".to_string();
+    sys_x86.vc_x64_ok = true;
+    sys_x86.vc_x86_ok = false;
+    ops_x86.seed_file(&root_x86.join("MSVCRT").join(&meta_x86.vcpp_x86_exe), b"MZ");
+    ops_x86.seed_file(&root_x86.join("HDAudio").join("nvhda.inf"), b"[Version]\n");
+    for f in &meta_x86.display_verify_files {
+        ops_x86.seed_file(&ops_x86.system_directory().join(f), b"verified");
+    }
+    let mut opts_x86 = InstallOptions::default();
+    opts_x86.install_physx = false;
+    opts_x86.install_hdaudio = true;
+    run_install_with_ops(&ops_x86, &root_x86, &meta_x86, &sys_x86, &opts_x86, |_, _| {}, |_| {})
+        .expect("x86-only VC++ overlap install should succeed");
+    let tr_x86 = ops_x86.trace.borrow();
+    let idx_vcpp86 = tr_x86.iter().position(|t| t.contains("VC_redist.x86.exe")).expect("x86 ran");
+    let idx_hda = tr_x86.iter().position(|t| t.contains("nvhda.inf")).expect("hda ran");
+    assert!(idx_vcpp86 < idx_hda, "when x64 is ok, VC++ x86 must spawn early before HDAudio: {tr_x86:?}");
+}
+
+#[test]
+fn upgrade_skips_export_and_pre_purge_downgrade_aborts_on_export_err_and_pfn_skips_ps() {
+    // 1. Standard upgrade (621.40 > 566.36) skips /export-driver and pre-delete, purges old OEM AFTER confirm
+    let ops = VirtualOps::new_empty();
+    ops.nv_display_oems.borrow_mut().push("oem5.inf".to_string());
+    let (root, mut meta, mut sys) = make_pkg(&ops);
+    meta.driver_version = "621.40".to_string();
+    sys.current_driver_version = Some("566.36".to_string());
+    let mut opts = InstallOptions::default();
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect("direct upgrade from older driver must succeed");
+    let tr = ops.trace.borrow();
+    assert!(!tr.iter().any(|t| t.contains("/export-driver")), "upgrade must skip /export-driver: {tr:?}");
+    let add_calls: Vec<&String> = tr.iter().filter(|t| t.contains("/add-driver")).collect();
+    assert_eq!(add_calls.len(), 1, "upgrade must run single /add-driver /install: {add_calls:?}");
+    let inst_idx = tr.iter().position(|t| t.contains("/add-driver") && t.contains("/install")).unwrap();
+    let del_idx = tr
+        .iter()
+        .position(|t| t.contains("/delete-driver") && t.contains("oem5.inf"))
+        .expect("old OEM purged post-confirm");
+    assert!(inst_idx < del_idx, "old OEM must be purged strictly AFTER /install+confirm");
+
+    // 2. Downgrade (621.40 < 625.10) aborts cleanly BEFORE deleting active oem5.inf when /export-driver fails
+    let ops_dg = VirtualOps::new_empty();
+    ops_dg.nv_display_oems.borrow_mut().push("oem5.inf".to_string());
+    let (root_dg, mut meta_dg, mut sys_dg) = make_pkg(&ops_dg);
+    meta_dg.driver_version = "621.40".to_string();
+    sys_dg.current_driver_version = Some("625.10".to_string());
+    *ops_dg.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
+        if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") {
+            if args.contains(&"/export-driver") {
+                return Ok((1, "export failed".to_string(), false));
+            }
+            if args.contains(&"/add-driver") && !args.contains(&"/install") {
+                v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+                return Ok((0, "Published Name: oem99.inf".to_string(), false));
+            }
+        }
+        Ok((0, String::new(), false))
+    });
+    let err_dg = run_install_with_ops(&ops_dg, &root_dg, &meta_dg, &sys_dg, &opts, |_, _| {}, |_| {})
+        .expect_err("downgrade must abort when /export-driver fails");
+    assert!(err_dg.contains("export-driver"), "{err_dg}");
+    let tr_dg = ops_dg.trace.borrow();
+    assert!(
+        !tr_dg.iter().any(|t| t.contains("/delete-driver") && t.contains("oem5.inf")),
+        "must not delete working oem5.inf when backup failed: {tr_dg:?}"
+    );
+    assert!(
+        tr_dg.iter().any(|t| t.contains("/delete-driver") && t.contains("oem99.inf")),
+        "must roll back staged oem99.inf: {tr_dg:?}"
+    );
+
+    // 3. Stale InstalledPfns without AppxAllUserStore skips powershell.exe AND Step 9 NVCPL skips container stop
+    let ops_pfn = VirtualOps::new_empty();
+    let (root_pfn, meta_pfn, sys_pfn) = make_pkg(&ops_pfn);
+    for f in &meta_pfn.display_verify_files {
+        ops_pfn.seed_file(&ops_pfn.system_directory().join(f), b"verified");
+    }
+    ops_pfn.reg_set_dword(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceSetup\InstalledPfns",
+        &meta_pfn.nvcpl_store_pfn,
+        1,
+        RegView::Native64,
+    ).unwrap();
+    run_install_with_ops(&ops_pfn, &root_pfn, &meta_pfn, &sys_pfn, &opts, |_, _| {}, |_| {})
+        .expect("PFN-only cleanup must succeed without powershell");
+    let tr_pfn = ops_pfn.trace.borrow();
+    assert!(!tr_pfn.iter().any(|t| t.to_ascii_lowercase().contains("powershell.exe")), "must skip PowerShell when no Appx reg exists: {tr_pfn:?}");
+    let nvcpl_start = tr_pfn.iter().position(|t| t.contains("Installing Win32 NVCPL:")).unwrap();
+    assert!(!tr_pfn[nvcpl_start..].iter().any(|t| t == "SVC_STOP NVDisplay.ContainerLocalSystem"), "Step 9 NVCPL must not stop container service: {tr_pfn:?}");
+    assert!(!ops_pfn.reg_value_exists(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceSetup\InstalledPfns",
+        &meta_pfn.nvcpl_store_pfn,
+        RegView::Native64,
+    ));
+}
+
+#[test]
+fn clean_install_skips_export_driver_and_splits_step4_step5_progress() {
+    let ops = VirtualOps::new_empty();
+    ops.nv_display_oems.borrow_mut().push("oem3.inf".to_string());
+    let (root, mut meta, mut sys) = make_pkg(&ops);
+    meta.driver_version = "621.47".to_string();
+    sys.current_driver_version = Some("617.14".to_string());
+    *ops.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
+        if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") {
+            if args.contains(&"/add-driver") && !args.contains(&"/install") {
+                v.oem_infs.borrow_mut().insert("oem6.inf".to_string());
+                return Ok((0, "Published Name: oem6.inf".to_string(), false));
+            }
+            if args.contains(&"/delete-driver") && args.contains(&"oem3.inf") {
+                v.oem_infs.borrow_mut().remove("oem3.inf");
+                return Ok((0, String::new(), false));
+            }
+            if args.contains(&"/install") {
+                v.seed_file(Path::new(r"C:\Windows\System32\nvinfo.pb"), b"pb");
+                v.seed_file(Path::new(r"C:\Windows\System32\nvapi64.dll"), b"dll");
+                return Ok((259, String::new(), false));
+            }
+        }
+        Ok((0, String::new(), false))
+    });
+    let mut opts = InstallOptions::default();
+    opts.clean_install = true;
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    let mut pcts = Vec::new();
+    let mut crt = Vec::new();
+    run_install_with_ops(
+        &ops,
+        &root,
+        &meta,
+        &sys,
+        &opts,
+        |pct, _| pcts.push(pct),
+        |tok| crt.push(tok.to_string()),
+    )
+    .expect("clean install over prior foreign OEM should succeed without export-driver");
+    {
+        let tr = ops.trace.borrow();
+        assert!(
+            !tr.iter().any(|t| t.starts_with("RUN ") && t.contains("/export-driver")),
+            "clean install must skip /export-driver command: {tr:?}"
+        );
+    }
+    assert!(crt.iter().any(|c| c == "BACKUP:SKIP_CLEAN"), "expected BACKUP:SKIP_CLEAN in CRT: {crt:?}");
+    assert!(!pcts.contains(&28), "clean install must not show 28% rollback backup progress: {pcts:?}");
+    for expected in [24u32, 32, 40] {
+        assert!(pcts.contains(&expected), "expected progress step {expected}% in {pcts:?}");
+    }
+
+    // Non-clean downgrade still exports prior OEM backup at 28%
+    let ops_dg = VirtualOps::new_empty();
+    ops_dg.nv_display_oems.borrow_mut().push("oem5.inf".to_string());
+    let (root_dg, mut meta_dg, mut sys_dg) = make_pkg(&ops_dg);
+    meta_dg.driver_version = "621.47".to_string();
+    sys_dg.current_driver_version = Some("625.10".to_string());
+    *ops_dg.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
+        if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") {
+            if args.contains(&"/export-driver") {
+                v.seed_file(&Path::new(args[2]).join("oem5.inf"), b"[Version]\n");
+                return Ok((0, String::new(), false));
+            }
+            if args.contains(&"/add-driver") && !args.contains(&"/install") {
+                v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+                return Ok((0, "Published Name: oem99.inf".to_string(), false));
+            }
+            if args.contains(&"/install") {
+                v.seed_file(Path::new(r"C:\Windows\System32\nvinfo.pb"), b"pb");
+                v.seed_file(Path::new(r"C:\Windows\System32\nvapi64.dll"), b"dll");
+                return Ok((0, String::new(), false));
+            }
+        }
+        Ok((0, String::new(), false))
+    });
+    let mut opts_dg = InstallOptions::default();
+    opts_dg.clean_install = false;
+    opts_dg.install_physx = false;
+    opts_dg.install_hdaudio = false;
+    let mut pcts_dg = Vec::new();
+    run_install_with_ops(&ops_dg, &root_dg, &meta_dg, &sys_dg, &opts_dg, |pct, _| pcts_dg.push(pct), |_| {})
+        .expect("non-clean downgrade with working backup should succeed");
+    assert!(ops_dg.trace.borrow().iter().any(|t| t.contains("/export-driver")));
+    assert!(pcts_dg.contains(&28), "non-clean backup should report 28%: {pcts_dg:?}");
+    assert!(pcts_dg.contains(&40), "non-clean pre-purge + install should report 40%: {pcts_dg:?}");
+}
+
+#[test]
+fn clean_install_removes_nv_app_x86_telemetry_shortcuts_and_non_display_services() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+
+    let seed_paths = [
+        r"C:\Users\Public\Desktop\NVIDIA App.lnk",
+        r"C:\Users\Public\Desktop\Steam.lnk",
+        r"C:\Users\Default\Desktop\NVIDIA App.lnk",
+        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\NVIDIA Corporation\NVIDIA App.lnk",
+        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\NVIDIA Corporation\NVIDIA Control Panel.lnk",
+        r"C:\Program Files\NVIDIA Corporation\NvTelemetry\NvTelemetry64.dll",
+        r"C:\Program Files\NVIDIA Corporation\CUDA Samples\keep.txt",
+        r"C:\Program Files (x86)\NVIDIA Corporation\NVIDIA App\cef.pak",
+        r"C:\Program Files (x86)\NVIDIA Corporation\NvTelemetry\NvTelemetry.dll",
+        r"C:\ProgramData\NVIDIA Corporation\NVIDIA App\app.json",
+        r"C:\ProgramData\NVIDIA Corporation\FrameViewSDK\fv.cfg",
+        r"C:\ProgramData\NVIDIA Corporation\GameSessionTelemetry\gst.bin",
+        r"C:\ProgramData\NVIDIA Corporation\NvProfileUpdaterPlugin\state.dat",
+        r"C:\ProgramData\NVIDIA Corporation\ShadowPlay\sp.log",
+        r"C:\ProgramData\NVIDIA Corporation\Drs\nvdrsdb0.bin",
+        r"C:\ProgramData\NVIDIA Corporation\nvtopps\nvtopps.db3",
+        r"C:\ProgramData\NVIDIA\DisplaySessionContainer1.log",
+        r"C:\ProgramData\NVIDIA\NGX\models\dlss\custom.bin",
+    ];
+    for p in seed_paths {
+        ops.seed_file(Path::new(p), b"data");
+    }
+
+    let mut opts = InstallOptions::default();
+    opts.clean_install = true;
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    opts.install_nvpi = false;
+
+    run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect("clean install should purge NVIDIA App / telemetry leftovers and succeed");
+
+    for removed in [
+        r"C:\Program Files\NVIDIA Corporation\NvTelemetry\NvTelemetry64.dll",
+        r"C:\Program Files (x86)\NVIDIA Corporation\NVIDIA App\cef.pak",
+        r"C:\Program Files (x86)\NVIDIA Corporation\NvTelemetry\NvTelemetry.dll",
+        r"C:\ProgramData\NVIDIA Corporation\NVIDIA App\app.json",
+        r"C:\ProgramData\NVIDIA Corporation\FrameViewSDK\fv.cfg",
+        r"C:\ProgramData\NVIDIA Corporation\GameSessionTelemetry\gst.bin",
+        r"C:\ProgramData\NVIDIA Corporation\NvProfileUpdaterPlugin\state.dat",
+        r"C:\ProgramData\NVIDIA Corporation\ShadowPlay\sp.log",
+        r"C:\ProgramData\NVIDIA Corporation\Drs\nvdrsdb0.bin",
+        r"C:\ProgramData\NVIDIA Corporation\nvtopps\nvtopps.db3",
+        r"C:\ProgramData\NVIDIA\DisplaySessionContainer1.log",
+    ] {
+        assert!(!ops.path_is_file(Path::new(removed)), "leftover file survived clean install: {removed}");
+    }
+    assert!(ops.path_is_file(Path::new(r"C:\Program Files\NVIDIA Corporation\CUDA Samples\keep.txt")));
+    assert!(ops.path_is_file(Path::new(r"C:\ProgramData\NVIDIA\NGX\models\dlss\custom.bin")));
+
+    let tr = ops.trace.borrow();
+    assert!(tr.iter().any(|t| t == r"RM_LNKS_ALL C:\Users\Public\Desktop"));
+    assert!(tr.iter().any(|t| t == r"RM_LNKS_ALL C:\Users\Default\Desktop"));
+    assert!(tr.iter().any(|t| t == r"RM_LNKS_ALL C:\ProgramData\Microsoft\Windows\Start Menu\Programs\NVIDIA Corporation"));
+    assert!(tr.iter().any(|t| t == r"RM_LNKS_ALL C:\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\NVIDIA Corporation"));
+    for svc in ["FvSvc", "NvTelemetryContainer", "NvContainerLocalSystem", "NvContainerNetworkService"] {
+        assert!(tr.iter().any(|t| t == &format!("SVC_DEL {svc}")), "expected SVC_DEL {svc}: {tr:?}");
+    }
+    assert!(!tr.iter().any(|t| t == "SVC_DEL NVDisplay.ContainerLocalSystem"), "must never delete NVDisplay.ContainerLocalSystem during install");
+}
+
+#[test]
+fn step10_prefers_pkg_root_uninstaller_over_current_exe() {
+    let ops = VirtualOps::new_empty();
+    let root = PathBuf::from(r"C:\NVIDIA\OpenFrankenDriver\621.47");
+    ops.seed_file(&root.join("uninstaller.exe"), b"CLEAN_SIGNED_UNINSTALLER");
+    ops.seed_file(&root.join("Showcase").join("package_meta.json"), b"{}");
+    ops.seed_file(&root.join("PhysX").join("physx_manifest.json"), b"{}");
+
+    let meta = PackageMeta::default();
+    let opts = InstallOptions::default();
+    post_install::register_arp_and_uninstaller(&ops, &root, &meta, &opts, false, None, None)
+        .expect("register_arp_and_uninstaller failed");
+
+    let installed = ops
+        .files
+        .borrow()
+        .get(r"c:\program files\openfrankendriver\uninstaller.exe")
+        .cloned()
+        .expect("missing installed uninstaller.exe");
+    assert_eq!(installed, b"CLEAN_SIGNED_UNINSTALLER");
+}
+
+#[test]
+fn unpack_barrier_waits_core_skips_optional_and_logs_timings() {
+    use crate::ofb_archive::{OfbFileEntry, OfbToc, UnpackShared};
+    use std::sync::atomic::Ordering;
+
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+
+    let toc = OfbToc {
+        dirs: vec![],
+        files: vec![
+            OfbFileEntry { rel_path: "Display.Driver/nv_dispi.inf".into(), size: 1024 * 1024, group: 1 },
+            OfbFileEntry { rel_path: "PhysX/PhysX.msi".into(), size: 512 * 1024, group: 2 },
+        ],
+        chunks: vec![],
+    };
+
+    // Case 1: Error during wait_core aborts BEFORE Step 1 without touching services/registry
+    let shared_err = UnpackShared::from_toc(&toc);
+    shared_err.set_error("synthetic corrupt core chunk".to_string());
+    let mut opts_err = InstallOptions::default();
+    opts_err.install_physx = false;
+    opts_err.install_hdaudio = false;
+    let err = run_install_with_ops_and_unpack(
+        &ops,
+        &root,
+        &meta,
+        &sys,
+        &opts_err,
+        Some(Arc::clone(&shared_err)),
+        |_, _| {},
+        |_| {},
+    )
+    .expect_err("wait_core error must abort before Step 1");
+    assert!(err.contains("synthetic corrupt core chunk"), "got: {err}");
+    assert!(
+        !ops.trace.borrow().iter().any(|t| t.starts_with("pnputil")),
+        "must abort before pnputil when core unpack fails"
+    );
+
+    // Case 2: Happy path waits on core barrier, skips optional PhysX/VC++, and emits [UNPACK] timings
+    let shared_ok = UnpackShared::from_toc(&toc);
+    let bg_shared = Arc::clone(&shared_ok);
+    let bg = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        bg_shared.bytes_done.store(1024 * 1024, Ordering::Relaxed);
+        if let Ok(mut g) = bg_shared.timings_line.lock() {
+            *g = Some("[UNPACK] timings: threads=4 boot=5ms core=20ms total=25ms skipped_physx=true skipped_vcpp=true".to_string());
+        }
+        bg_shared.core_done.store(true, Ordering::Release);
+        bg_shared.physx_done.store(true, Ordering::Release);
+        bg_shared.vcpp_done.store(true, Ordering::Release);
+        bg_shared.all_done.store(true, Ordering::Release);
+        bg_shared.notify_all();
+    });
+
+    let mut crt = Vec::new();
+    let mut opts_ok = InstallOptions::default();
+    opts_ok.install_physx = false;
+    opts_ok.install_hdaudio = false;
+    opts_ok.install_vcpp = false;
+    let rep = run_install_with_ops_and_unpack(
+        &ops,
+        &root,
+        &meta,
+        &sys,
+        &opts_ok,
+        Some(Arc::clone(&shared_ok)),
+        |_, _| {},
+        |line| crt.push(line.to_string()),
+    )
+    .expect("install with UnpackShared barrier should succeed");
+    let _ = bg.join();
+
+    assert!(shared_ok.skip_physx.load(Ordering::Acquire));
+    assert!(shared_ok.skip_vcpp.load(Ordering::Acquire));
+    assert!(crt.iter().any(|l| l == "UNPACK.CORE:WAIT"), "missing UNPACK.CORE:WAIT in {crt:?}");
+    assert!(crt.iter().any(|l| l == "UNPACK.CORE:OK"), "missing UNPACK.CORE:OK in {crt:?}");
+    assert!(rep.installed_components.iter().any(|c| c.contains("GeForce") || c.contains("NVIDIA")), "{rep:?}");
+    assert!(
+        ops.trace.borrow().iter().any(|l| l.starts_with("LOG: [UNPACK] timings:")),
+        "missing [UNPACK] timings log line: {:?}",
+        ops.trace.borrow()
+    );
 }

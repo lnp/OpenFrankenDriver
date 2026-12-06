@@ -140,7 +140,10 @@ pub fn create_shortcut(
         let _ = fs::remove_file(lnk_path);
         let w_lnk = to_wide(&lnk_path.to_string_lossy());
         check_hr("IPersistFile::Save", save(ppf.0, w_lnk.as_ptr(), 1))?;
-        win32::sh_notify_path(lnk_path);
+        win32::sh_notify_create(lnk_path);
+        if let Some(parent) = lnk_path.parent() {
+            win32::sh_notify_updatedir(parent);
+        }
         Ok(())
     }
 }
@@ -149,6 +152,7 @@ fn remove_shortcuts_where<F: Fn(&str) -> bool>(dir: &Path, pred: F) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let mut removed_any = false;
     for ent in entries.flatten() {
         let p = ent.path();
         if !p.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
@@ -156,9 +160,14 @@ fn remove_shortcuts_where<F: Fn(&str) -> bool>(dir: &Path, pred: F) {
         }
         let name = ent.file_name().to_string_lossy().into_owned();
         if pred(&name) {
-            let _ = fs::remove_file(&p);
-            win32::sh_notify_path(&p);
+            if fs::remove_file(&p).is_ok() {
+                win32::sh_notify_delete(&p);
+                removed_any = true;
+            }
         }
+    }
+    if removed_any {
+        win32::sh_notify_updatedir(dir);
     }
 }
 
@@ -177,6 +186,9 @@ pub fn remove_matching_shortcuts(dir: &Path) {
         low == "nvidia control panel.lnk"
             || low == "nvcpl.lnk"
             || low == "nvidia profile inspector.lnk"
+            || low == "nvidia app.lnk"
+            || low == "geforce experience.lnk"
+            || low == "nvidia geforce experience.lnk"
             || name.starts_with("Панель управления NVIDIA")
             || name.starts_with("Удалить OpenFrankenDriver")
             || low.starts_with("uninstall openfrankendriver")
@@ -197,5 +209,30 @@ mod tests {
         let meta = fs::metadata(&tmp).expect(".lnk missing on disk");
         assert!(meta.len() > 100, "unexpected small .lnk size: {}", meta.len());
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn remove_matching_shortcuts_cleans_nv_app_and_preserves_other_links() {
+        let dir = std::env::temp_dir().join(format!("ofd_lnk_clean_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "NVIDIA App.lnk",
+            "GeForce Experience.lnk",
+            "NVIDIA GeForce Experience.lnk",
+            "NVIDIA Control Panel.lnk",
+            "Steam.lnk",
+            "Google Chrome.lnk",
+        ] {
+            fs::write(dir.join(name), b"lnk").unwrap();
+        }
+        remove_matching_shortcuts(&dir);
+        assert!(!dir.join("NVIDIA App.lnk").exists());
+        assert!(!dir.join("GeForce Experience.lnk").exists());
+        assert!(!dir.join("NVIDIA GeForce Experience.lnk").exists());
+        assert!(!dir.join("NVIDIA Control Panel.lnk").exists());
+        assert!(dir.join("Steam.lnk").exists());
+        assert!(dir.join("Google Chrome.lnk").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

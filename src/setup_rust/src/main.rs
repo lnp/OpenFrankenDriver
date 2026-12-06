@@ -6,6 +6,7 @@ mod gpu;
 pub(crate) use ofd_core::i18n;
 mod installer;
 mod json_mini;
+mod ofb_archive;
 mod package_meta;
 mod physx_manifest;
 mod shortcut;
@@ -261,12 +262,23 @@ fn run_verify_installed_mode_with_ops(
     code
 }
 
+fn resolve_initial_clean_install(cli_clean: bool, cli_no_clean: bool, is_uninstall: bool, sys: &gpu::SystemSummary) -> bool {
+    if cli_clean {
+        true
+    } else if cli_no_clean || is_uninstall {
+        false
+    } else {
+        sys.has_foreign_nvidia()
+    }
+}
+
 fn setup_usage_text() -> &'static str {
     "OpenFrankenDriver Setup Engine\r\n\
 Usage: setup.exe [OPTIONS]\r\n\
   --silent, -s, /s, /q     Unattended install/uninstall (returns 3010 if reboot required)\r\n\
   --uninstall, /uninstall  Uninstall driver, NVCPL, PhysX and restore policies\r\n\
-  --clean                  Perform clean install (purge legacy caches & OEM INFs)\r\n\
+  --clean                  Perform clean install (default when a 3rd-party NVIDIA driver is present)\r\n\
+  --no-clean, --upgrade    Force upgrade install without wiping previous driver caches/apps\r\n\
   --nvpi                   Install bundled NVIDIA Profile Inspector (default)\r\n\
   --no-nvpi                Skip NVIDIA Profile Inspector installation\r\n\
   --allow-wu-drivers       Allow Windows Update driver overwrites (alias: --no-wu-block)\r\n\
@@ -277,6 +289,7 @@ Usage: setup.exe [OPTIONS]\r\n\
   --dry-run                Simulate full pipeline in VirtualOps without OS changes\r\n\
   --validate-package       Validate driver package structure and metadata\r\n\
   --verify-installed       Verify live installed driver, devnode, NGXCore, NVCPL & ARP\r\n\
+  --verify                 Verify embedded OFB1 archive integrity cleanly without installing\r\n\
   --package-dir <path>     Override package directory (instead of setup.exe parent)\r\n\
   --log-file <path>        Override setup.log output file path\r\n\
   --report-json <path>     Write machine-readable JSON result report\r\n\
@@ -294,23 +307,52 @@ fn main() {
     let args = std::env::current_dir()
         .map(|cwd| ofd_core::cli::resolve_forwarded_cli_paths(&raw_args, &cwd))
         .unwrap_or(raw_args);
-    let cli = ofd_core::cli::parse_cli_args(&args, false);
+    let cli = ofd_core::cli::parse_cli_args(&args, true);
     i18n::init_from_lang(cli.lang_is_ru);
 
     if let Some(ref custom_log) = cli.log_file {
         ofd_core::logging::set_custom_log_path(custom_log);
     }
 
-    let pkg_root = resolve_package_root(cli.package_dir.as_deref());
+    let cur_exe_opt = std::env::current_exe().ok();
+    let probe_ofb = cli.verify || (cli.package_dir.is_none() && !cli.verify_installed);
+    let ofb_meta = if probe_ofb {
+        if let Some(ref cur_exe) = cur_exe_opt {
+            match ofb_archive::inspect_ofb_exe(cur_exe) {
+                Ok(m) => m,
+                Err(e) if !cli.help => {
+                    let msg = format!("{e}");
+                    win32::log_line(&format!("FATAL OFB1: {msg}"));
+                    write_json_report(cli.report_json.as_deref(), "ofb-error", false, 1, "", &[], &[msg.clone()]);
+                    if !cli.silent && !cli.verify && !cli.dry_run && !cli.validate_package {
+                        win32::show_error_box("openfrankendriver", &msg);
+                    } else {
+                        ofd_core::cli::write_console(&format!("ERROR: {msg}"));
+                    }
+                    std::process::exit(1);
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     if cli.help {
         ofd_core::cli::write_console(setup_usage_text());
         std::process::exit(0);
     }
     if cli.version {
-        let pkg_ver = gpu::try_load_package_meta(&pkg_root)
-            .map(|m| m.driver_version)
-            .unwrap_or_else(|_| "unbundled".to_string());
+        let pkg_ver = ofb_meta
+            .as_ref()
+            .map(|m| m.version.clone())
+            .or_else(|| {
+                let pr = resolve_package_root(cli.package_dir.as_deref());
+                gpu::try_load_package_meta(&pr).ok().map(|m| m.driver_version)
+            })
+            .unwrap_or_else(|| "unbundled".to_string());
         ofd_core::cli::write_console(&format!(
             "open_franken_setup {} (driver_package={})",
             env!("CARGO_PKG_VERSION"),
@@ -341,6 +383,73 @@ fn main() {
         std::process::exit(2);
     }
 
+    if cli.verify {
+        let Some(ref cur_exe) = cur_exe_opt else {
+            ofd_core::cli::write_console("VERIFY FAILED: cannot resolve current executable path.");
+            std::process::exit(1);
+        };
+        match ofb_archive::verify_overlay(cur_exe) {
+            Ok(rep) => {
+                let msg = format!(
+                    "OK: OFB1 archive verified (version={}, files={}, chunks={}, bytes={}, elapsed={}ms)",
+                    rep.version, rep.file_count, rep.chunk_count, rep.total_uncompressed_bytes, rep.elapsed_ms
+                );
+                ofd_core::cli::write_console(&msg);
+                write_json_report(
+                    cli.report_json.as_deref(),
+                    "verify",
+                    true,
+                    0,
+                    &rep.version,
+                    &[
+                        ("files", rep.file_count.to_string()),
+                        ("chunks", rep.chunk_count.to_string()),
+                        ("total_bytes", rep.total_uncompressed_bytes.to_string()),
+                        ("elapsed_ms", rep.elapsed_ms.to_string()),
+                    ],
+                    &[],
+                );
+                std::process::exit(0);
+            }
+            Err(e) => {
+                ofd_core::cli::write_console(&format!("VERIFY FAILED: {e}"));
+                write_json_report(cli.report_json.as_deref(), "verify", false, 1, "", &[], &[e]);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let mut pkg_root = resolve_package_root(cli.package_dir.as_deref());
+
+    if (cli.validate_package || cli.dry_run) && ofb_meta.is_some() {
+        let Some(ref cur_exe) = cur_exe_opt else {
+            std::process::exit(1);
+        };
+        let meta_ofb = ofb_meta.as_ref().unwrap();
+        let toc = match ofb_archive::load_toc(cur_exe, meta_ofb) {
+            Ok(t) => t,
+            Err(e) => {
+                ofd_core::cli::write_console(&format!("OFB1 TOC FAILED: {e}"));
+                std::process::exit(1);
+            }
+        };
+        let temp_root = std::env::temp_dir().join(format!("ofd_cli_{}", std::process::id()));
+        ofb_archive::cleanup_partial_unpack_dir(&temp_root);
+        let skip_px = cli.no_physx || cli.uninstall;
+        let skip_vc = cli.no_vcpp || cli.uninstall;
+        if let Err(e) = ofb_archive::extract_all_sync(cur_exe, meta_ofb, &toc, &temp_root, skip_px, skip_vc) {
+            ofb_archive::cleanup_partial_unpack_dir(&temp_root);
+            ofd_core::cli::write_console(&format!("OFB1 EXTRACT FAILED: {e}"));
+            std::process::exit(1);
+        }
+        if cli.validate_package {
+            let code = run_validate_package_mode_with_ops(&LiveWin32Ops, &temp_root, cli.report_json.as_deref());
+            ofb_archive::cleanup_partial_unpack_dir(&temp_root);
+            std::process::exit(code);
+        }
+        pkg_root = temp_root;
+    }
+
     if cli.validate_package {
         let code = run_validate_package_mode_with_ops(&LiveWin32Ops, &pkg_root, cli.report_json.as_deref());
         std::process::exit(code);
@@ -353,7 +462,8 @@ fn main() {
     let is_uninstall = cli.uninstall;
     let is_silent = cli.silent;
 
-    if std::env::var_os("OFD_SFX_PARENT").is_none()
+    if ofb_meta.is_none()
+        && std::env::var_os("OFD_SFX_PARENT").is_none()
         && ofd_core::logging::is_mutex_present(ofd_core::constants::SFX_MUTEX)
     {
         let msg = tr(
@@ -384,7 +494,54 @@ fn main() {
         }
     };
 
-    let is_clean = cli.clean;
+    struct OfbRuntime {
+        exe_path: PathBuf,
+        meta: ofb_archive::OfbOverlayMeta,
+        toc: ofb_archive::OfbToc,
+        shared: std::sync::Arc<ofb_archive::UnpackShared>,
+        created_dirs: std::collections::HashSet<PathBuf>,
+    }
+
+    let mut ofb_rt: Option<OfbRuntime> = None;
+    if !cli.dry_run {
+        if let (Some(ref cur_exe), Some(ref meta_ofb)) = (&cur_exe_opt, &ofb_meta) {
+            pkg_root = meta_ofb.install_dir.clone();
+            let toc = match ofb_archive::load_toc(cur_exe, meta_ofb) {
+                Ok(t) => t,
+                Err(e) => {
+                    win32::log_line(&format!("FATAL OFB1 TOC: {e}"));
+                    write_json_report(cli.report_json.as_deref(), "ofb-error", false, 1, &meta_ofb.version, &[], &[e.clone()]);
+                    if !is_silent {
+                        win32::show_error_box("openfrankendriver", &e);
+                    }
+                    std::process::exit(1);
+                }
+            };
+            let shared = ofb_archive::UnpackShared::from_toc(&toc);
+            let created_dirs = match ofb_archive::extract_bootstrap(cur_exe, meta_ofb, &toc, &pkg_root, &shared) {
+                Ok(d) => d,
+                Err(e) => {
+                    ofb_archive::cleanup_partial_unpack_dir(&pkg_root);
+                    win32::log_line(&format!("FATAL OFB1 BOOTSTRAP: {e}"));
+                    write_json_report(cli.report_json.as_deref(), "ofb-error", false, 1, &meta_ofb.version, &[], &[e.clone()]);
+                    if !is_silent {
+                        win32::show_error_box("openfrankendriver", &e);
+                    }
+                    std::process::exit(1);
+                }
+            };
+            ofb_rt = Some(OfbRuntime {
+                exe_path: cur_exe.clone(),
+                meta: meta_ofb.clone(),
+                toc,
+                shared,
+                created_dirs,
+            });
+        }
+    }
+
+    let is_clean_flag = cli.clean;
+    let no_clean_flag = cli.no_clean;
     let is_nvpi = cli.nvpi;
     let no_nvpi = cli.no_nvpi;
     let allow_wu_drivers = cli.allow_wu_drivers;
@@ -440,16 +597,21 @@ fn main() {
 
     let (os_build, os_disp, sb) = session_ops.read_windows_diag_info();
     let sb_str = sb.map(|v| v.to_string()).unwrap_or_else(|| "?".to_string());
+    let is_clean = resolve_initial_clean_install(is_clean_flag, no_clean_flag, is_uninstall, &sys);
     win32::reset_session_log(&[
-        format!("=== OpenFrankenDriver {} Session (Uninstall={}, Silent={}, DryRun={}, CleanFlag={}) ===", meta.driver_version, is_uninstall, is_silent, is_dry_run, is_clean),
+        format!("=== OpenFrankenDriver {} Session (Uninstall={}, Silent={}, DryRun={}, CleanFlag={}, NoCleanFlag={}, AutoClean={}) ===", meta.driver_version, is_uninstall, is_silent, is_dry_run, is_clean_flag, no_clean_flag, is_clean && !is_clean_flag),
         format!("OS: Windows Build {} ({}) | SecureBoot={} | SafeMode={}", os_build, os_disp, sb_str, session_ops.is_safe_mode()),
         format!("PackageRoot: {}", pkg_root.display()),
         format!("GPUs: {}", if sys.gpu_names.is_empty() { "none".to_string() } else { sys.gpu_names.join(" | ") }),
         format!("HWIDs: {}", if sys.hwids.is_empty() { "none".to_string() } else { sys.hwids.join(", ") }),
-        format!("PrevDriver: {:?} | PrevOFD: {:?} | VC++(x64={}, x86={})", sys.current_driver_version, sys.openfranken_installed_version, sys.vc_x64_ok, sys.vc_x86_ok),
+        format!("PrevDriver: {:?} | PrevOFD: {:?} | ForeignNV={} | VC++(x64={}, x86={})", sys.current_driver_version, sys.openfranken_installed_version, sys.has_foreign_nvidia(), sys.vc_x64_ok, sys.vc_x86_ok),
     ]);
 
-    let avail = ui::ComponentAvailability::detect_with_ops(session_ops, &pkg_root);
+    let avail = if let Some(ref rt) = ofb_rt {
+        ui::ComponentAvailability::detect_with_ofb_toc(&rt.toc)
+    } else {
+        ui::ComponentAvailability::detect_with_ops(session_ops, &pkg_root)
+    };
     let mut opts = InstallOptions::default();
     opts.clean_install = is_clean;
     if no_nvpi { opts.install_nvpi = false; } else if is_nvpi { opts.install_nvpi = true; }
@@ -463,6 +625,16 @@ fn main() {
     opts.install_physx &= avail.physx;
     opts.install_nvpi &= avail.nvpi;
     opts.install_vcpp &= avail.vcpp;
+
+    if let Some(ref rt) = ofb_rt {
+        use std::sync::atomic::Ordering;
+        if is_uninstall || !opts.install_vcpp || (sys.vc_x64_ok && sys.vc_x86_ok) {
+            rt.shared.skip_vcpp.store(true, Ordering::Release);
+        }
+        if is_uninstall || (is_silent && !opts.install_physx) {
+            rt.shared.skip_physx.store(true, Ordering::Release);
+        }
+    }
 
     if let Some(dry) = dry_opt {
         let mut dry_errs = Vec::new();
@@ -503,54 +675,89 @@ fn main() {
             &[("trace_ops", ops_cnt.to_string())],
             &dry_errs,
         );
+        if ofb_meta.is_some() {
+            ofb_archive::cleanup_partial_unpack_dir(&pkg_root);
+        }
         std::process::exit(code);
     }
 
     if is_silent {
-        let mut s_errs = Vec::new();
-        let mut s_details: Vec<(&str, String)> = Vec::new();
-        let code = if is_uninstall {
-            let (code, _reboot_req) = match uninstaller::run_uninstall_with_meta(&meta, |_, msg| win32::log_line(msg)) {
-                Ok(reboot_req) => {
-                    s_details.push(("reboot_required", reboot_req.to_string()));
-                    s_details.push(("log_path", win32::log_file_path().display().to_string()));
-                    // Never schedule MoveFileExW on reboot in --silent mode: caller controls when reboot occurs,
-                    // and a queued deletion could wipe a freshly installed binary before reboot.
-                    uninstaller::schedule_self_cleanup_if_installed(false);
-                    (if reboot_req { 3010 } else { 0 }, reboot_req)
+        let silent_shared = if let Some(rt) = ofb_rt.take() {
+            if !is_uninstall {
+                if let Err(e) = ofb_archive::extract_remaining_groups(
+                    &rt.exe_path,
+                    &rt.meta,
+                    &rt.toc,
+                    &pkg_root,
+                    &rt.shared,
+                    rt.created_dirs,
+                ) {
+                    ofb_archive::cleanup_partial_unpack_dir(&pkg_root);
+                    win32::log_line(&format!("SILENT UNPACK ERROR: {e}"));
+                    write_json_report(cli.report_json.as_deref(), "silent-install", false, 1, &meta.driver_version, &[], &[e]);
+                    std::process::exit(1);
                 }
-                Err(e) => {
-                    win32::log_line(&format!("SILENT UNINSTALL ERROR: {e}"));
-                    s_details.push(("log_path", win32::log_file_path().display().to_string()));
-                    s_errs.push(e);
-                    (1, false)
-                }
-            };
-            if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
-                installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
             }
-            code
+            Some(rt.shared)
         } else {
-            let (code, _reboot_req) = match installer::run_install(&pkg_root, &meta, &sys, &opts, |_, msg| win32::log_line(msg), |_| {}) {
-                Ok(rep) => {
-                    s_details.push(("reboot_required", rep.reboot_required.to_string()));
-                    s_details.push(("installed_components", rep.installed_components.join("; ")));
-                    s_details.push(("warnings", rep.warnings.join("; ")));
-                    s_details.push(("log_path", rep.log_path.display().to_string()));
-                    (if rep.reboot_required { 3010 } else { 0 }, rep.reboot_required)
+            None
+        };
+        let has_self_ofb = silent_shared.is_some();
+        let silent_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut s_errs = Vec::new();
+            let mut s_details: Vec<(&str, String)> = Vec::new();
+            let code = if is_uninstall {
+                match uninstaller::run_uninstall_with_meta(&meta, |_, msg| win32::log_line(msg)) {
+                    Ok(reboot_req) => {
+                        s_details.push(("reboot_required", reboot_req.to_string()));
+                        s_details.push(("log_path", win32::log_file_path().display().to_string()));
+                        // Never schedule MoveFileExW on reboot in --silent mode: caller controls when reboot occurs,
+                        // and a queued deletion could wipe a freshly installed binary before reboot.
+                        uninstaller::schedule_self_cleanup_if_installed(false);
+                        if reboot_req { 3010 } else { 0 }
+                    }
+                    Err(e) => {
+                        win32::log_line(&format!("SILENT UNINSTALL ERROR: {e}"));
+                        s_details.push(("log_path", win32::log_file_path().display().to_string()));
+                        s_errs.push(e);
+                        1
+                    }
                 }
-                Err(e) => {
-                    win32::log_line(&format!("SILENT INSTALL ERROR: {e}"));
-                    s_details.push(("log_path", win32::log_file_path().display().to_string()));
-                    s_errs.push(e);
-                    (1, false)
+            } else {
+                match installer::run_install_with_unpack(&pkg_root, &meta, &sys, &opts, silent_shared, |_, msg| win32::log_line(msg), |_| {}) {
+                    Ok(rep) => {
+                        s_details.push(("reboot_required", rep.reboot_required.to_string()));
+                        s_details.push(("installed_components", rep.installed_components.join("; ")));
+                        s_details.push(("warnings", rep.warnings.join("; ")));
+                        s_details.push(("log_path", rep.log_path.display().to_string()));
+                        if rep.reboot_required { 3010 } else { 0 }
+                    }
+                    Err(e) => {
+                        win32::log_line(&format!("SILENT INSTALL ERROR: {e}"));
+                        s_details.push(("log_path", win32::log_file_path().display().to_string()));
+                        s_errs.push(e);
+                        1
+                    }
                 }
             };
-            if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
-                installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
+            (code, s_details, s_errs)
+        }));
+        let (code, s_details, s_errs) = match silent_res {
+            Ok(v) => v,
+            Err(_) => {
+                win32::log_line("SILENT PANIC: caught unwind during unattended operation.");
+                (
+                    1,
+                    vec![("log_path", win32::log_file_path().display().to_string())],
+                    vec!["Unhandled panic during --silent operation (see setup.log)".to_string()],
+                )
             }
-            code
         };
+        if has_self_ofb {
+            ofb_archive::cleanup_partial_unpack_dir(&pkg_root);
+        } else if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
+            installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
+        }
         write_json_report(
             cli.report_json.as_deref(),
             if is_uninstall { "silent-uninstall" } else { "silent-install" },
@@ -563,9 +770,27 @@ fn main() {
         std::process::exit(code);
     }
 
+    let bg_unpack = ofb_rt.map(|rt| {
+        let shared = rt.shared;
+        let join = if !is_uninstall {
+            let shared_bg = std::sync::Arc::clone(&shared);
+            let exe_bg = rt.exe_path;
+            let meta_bg = rt.meta;
+            let toc_bg = rt.toc;
+            let dir_bg = pkg_root.clone();
+            let created_bg = rt.created_dirs;
+            Some(std::thread::spawn(move || {
+                ofb_archive::extract_remaining_groups(&exe_bg, &meta_bg, &toc_bg, &dir_bg, &shared_bg, created_bg)
+            }))
+        } else {
+            None
+        };
+        ui::OfbBackgroundUnpack { shared, join }
+    });
+
     let seed = win32::tick_count() ^ (std::process::id() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
     let slides = slides::load_from_package(&pkg_root, seed);
-    let code = ui::run_gui(pkg_root, meta, sys, avail, slides, is_uninstall, opts, cli.report_json.as_deref());
+    let code = ui::run_gui(pkg_root, meta, sys, avail, slides, is_uninstall, opts, cli.report_json.as_deref(), bg_unpack);
     std::process::exit(code);
 }
 
@@ -651,5 +876,22 @@ mod tests {
         assert_eq!(run_verify_installed_mode_with_ops(&ops, root, true, None), 1);
         ops.nv_display_oems.borrow_mut().push("oem99.inf".to_string());
         assert_eq!(run_verify_installed_mode_with_ops(&ops, root, true, None), 0);
+    }
+
+    #[test]
+    fn resolve_initial_clean_install_honors_foreign_driver_and_cli_overrides() {
+        let mut sys = gpu::SystemSummary::default();
+        assert!(!resolve_initial_clean_install(false, false, false, &sys));
+        assert!(resolve_initial_clean_install(true, false, false, &sys));
+
+        sys.current_driver_version = Some("617.14".to_string());
+        sys.foreign_nvidia_detected = true;
+        assert!(resolve_initial_clean_install(false, false, false, &sys));
+        assert!(!resolve_initial_clean_install(false, true, false, &sys));
+        assert!(!resolve_initial_clean_install(false, false, true, &sys));
+
+        sys.openfranken_installed_version = Some("621.40".to_string());
+        sys.foreign_nvidia_detected = false;
+        assert!(!resolve_initial_clean_install(false, false, false, &sys));
     }
 }

@@ -1,8 +1,8 @@
 """One-command OpenFrankenDriver v2 release pipeline and manifest emitter.
 
-Runs Rust/Python test suites, runs `build.run_build` in-process, verifies SFX overlay/archive
-integrity (`7z t`, `7z l -slt`, and optional `--full-extract-test`), runs local headless CLI +
-dry-run validation by default (`--no-headless-smoke` to skip), optionally checks/syncs docs
+Runs Rust/Python test suites, runs `build.run_build` in-process, verifies OFB1 overlay/TOC
+integrity (and optional `--full-extract-test`), runs local headless CLI + dry-run validation
+by default (`--no-headless-smoke` to skip), optionally checks/syncs docs
 (`--check-docs` / `--sync-docs`), and writes `<output>.release.json`.
 """
 
@@ -20,6 +20,7 @@ if SCRIPT_DIR not in sys.path:
 
 import build as build_mod  # noqa: E402
 import inf_utils  # noqa: E402
+import ofb_pack  # noqa: E402
 import rust_build  # noqa: E402
 import smoke_check  # noqa: E402
 import sync_release_docs  # noqa: E402
@@ -95,12 +96,15 @@ def run_release(args, repo_dir=REPO_ROOT):
 
     if not args.skip_tests:
         if rust_already_tested:
-            sh, xh = rust_build.get_engine_pair_hashes(repo_dir)
-            print(f"\n==> [1/4] Rust engine unchanged & tested (setup={sh}, sfx={xh}); skipping redundant cargo test")
+            sh = rust_build.get_engine_hash(repo_dir)
+            print(f"\n==> [1/4] Rust engine unchanged & tested (setup={sh}); skipping redundant cargo test")
         else:
+            cargo_cmd = ["cargo", "test", "--manifest-path", cargo_manifest, "--workspace"]
+            if getattr(args, "offline", False):
+                cargo_cmd.append("--offline")
             _run_step(
                 "[1/4] Running Rust workspace unit tests",
-                ["cargo", "test", "--manifest-path", cargo_manifest, "--workspace"],
+                cargo_cmd,
                 cwd=repo_dir,
             )
         _run_step(
@@ -137,24 +141,16 @@ def run_release(args, repo_dir=REPO_ROOT):
     built_ver = build_res["driver_version"]
     pkg_meta = build_res["pkg_meta"]
 
-    print("\n==> [4/4] Verifying SFX overlay, 7z archive integrity & payload index")
+    print("\n==> [4/4] Verifying OFB1 overlay, Brotli TOC integrity & payload index")
     ov = rust_build.verify_sfx_overlay_structure(out_exe)
     print(f"    overlay archive_offset={ov['archive_offset']}")
-    sz = inf_utils.find_seven_zip(getattr(args, "seven_zip", None))
-    if not sz:
-        raise RuntimeError("7z.exe not found for SFX archive verification")
-    subprocess.run([sz, "t", out_exe], capture_output=True, text=True, check=True)
-    lst = subprocess.run([sz, "l", "-slt", out_exe], capture_output=True, text=True, check=True)
-    paths_in_7z = {
-        line.split("=", 1)[1].strip().replace("\\", "/").lower()
-        for line in lst.stdout.splitlines()
-        if line.strip().lower().startswith("path = ")
-    }
+    toc_info = ofb_pack.inspect_ofb(out_exe, offset=ov["archive_offset"])
+    paths_in_ofb = toc_info["paths_lower"]
     disp_inf = str(pkg_meta.get("display_inf", "nv_dispi.inf")).lower()
     cat_file = str(pkg_meta.get("catalog_file", "nv_disp.cat")).lower()
     nvcpl_req = [f"display.nvcpl/{str(fn).lower()}" for fn in pkg_meta.get("nvcpl_required_files", ["nvcplui.exe"])]
     req_entries = [
-        "setup.exe",
+        "uninstaller.exe",
         "showcase/package_meta.json",
         f"display.driver/{disp_inf}",
         f"display.driver/{cat_file}",
@@ -164,24 +160,27 @@ def run_release(args, repo_dir=REPO_ROOT):
     if str(pkg_meta.get("physx_version", "")).strip():
         req_entries.append("physx/physx_manifest.json")
     for req_entry in req_entries:
-        if req_entry not in paths_in_7z:
-            raise RuntimeError(f"7z archive listing missing required entry: {req_entry}")
-    print(f"[+] SFX overlay & archive index check passed for {out_exe}")
+        if req_entry not in paths_in_ofb:
+            raise RuntimeError(f"OFB1 archive TOC missing required entry: {req_entry}")
+    print(f"[+] OFB1 overlay & archive index check passed for {out_exe} ({len(toc_info['files'])} files, {len(toc_info['chunks'])} chunks)")
 
     if getattr(args, "full_extract_test", False):
-        sfx_env = os.environ.copy()
-        sfx_env["OFD_TEST_EXE"] = out_exe
+        ofb_env = os.environ.copy()
+        ofb_env["OFD_TEST_EXE"] = out_exe
+        full_cmd = [
+            "cargo", "test",
+            "--manifest-path", cargo_manifest,
+            "-p", "open_franken_setup",
+            "ofb_archive::tests::verify_real_monolithic_exe_extracts",
+        ]
+        if getattr(args, "offline", False):
+            full_cmd.append("--offline")
+        full_cmd.extend(["--", "--ignored", "--nocapture"])
         _run_step(
-            "[+] Verifying full SFX archive extraction & payload integrity (--full-extract-test)",
-            [
-                "cargo", "test",
-                "--manifest-path", cargo_manifest,
-                "-p", "open_franken_sfx",
-                "tests::verify_real_monolithic_exe_extracts",
-                "--", "--ignored", "--nocapture",
-            ],
+            "[+] Verifying full OFB1 archive extraction & payload integrity (--full-extract-test)",
+            full_cmd,
             cwd=repo_dir,
-            env=sfx_env,
+            env=ofb_env,
         )
 
     if not getattr(args, "no_headless_smoke", False):
@@ -252,12 +251,12 @@ def main(argv=None):
     parser.add_argument("--signtool", help="Path to signtool.exe")
     parser.add_argument("--makecat", help="Path to makecat.exe")
     parser.add_argument("--cache-dir", help="Persistent cache dir for NVPI + compiled Rust engines")
-    parser.add_argument("--prebuilt-engine", help="Directory containing prebuilt setup.exe & unsigned sfx_stub.exe")
+    parser.add_argument("--prebuilt-engine", help="Directory containing prebuilt unsigned setup.exe")
     parser.add_argument("--rebuild-engine", action="store_true", help="Force Cargo recompilation instead of reusing engine cache")
     parser.add_argument("--force-rust-tests", action="store_true", help="Always re-run cargo test even when cached Rust engine hash is already stamped")
     parser.add_argument("--infverif", help="Optional path to WDK infverif.exe")
-    parser.add_argument("--no-headless-smoke", action="store_true", help="Skip default local headless CLI & SFX verification")
-    parser.add_argument("--full-extract-test", action="store_true", help="Run full multi-GB SFX decompression test via sevenz-turbo")
+    parser.add_argument("--no-headless-smoke", action="store_true", help="Skip default local headless CLI & OFB1 verification")
+    parser.add_argument("--full-extract-test", action="store_true", help="Run full multi-GB OFB1 Brotli extraction test")
     parser.add_argument("--skip-tests", action="store_true", help="Skip pre-build unit tests (not recommended for releases)")
     parser.add_argument("--keep-work", action="store_true", help="Preserve build_temp temporary directories on failure/completion")
     args = parser.parse_args(argv)

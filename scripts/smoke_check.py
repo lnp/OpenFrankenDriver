@@ -187,7 +187,7 @@ def ensure_admin_for_headless():
         if not admin:
             raise PermissionError(
                 "Administrator privileges required for headless CLI smoke checks "
-                "(setup.exe and sfx_stub.exe embed requireAdministrator). "
+                "(setup.exe embeds requireAdministrator). "
                 "Run from an elevated terminal or pass --no-headless-smoke."
             )
 
@@ -343,8 +343,14 @@ def run_beta_smoke_check(
                 "(local signing cert is not trusted on build host: 0x800b0109)."
             )
 
-    setup_path = os.path.join(unpack_dir, "setup.exe")
-    verify_signed_with_cer_fallback([signtool, "verify", "/pa", setup_path], "setup.exe signature invalid", setup_path, cer_path)
+    uninst_path = os.path.join(unpack_dir, "uninstaller.exe")
+    setup_path = uninst_path if os.path.isfile(uninst_path) else os.path.join(unpack_dir, "setup.exe")
+    verify_signed_with_cer_fallback(
+        [signtool, "verify", "/pa", setup_path],
+        f"{os.path.basename(setup_path)} signature invalid",
+        setup_path,
+        cer_path,
+    )
 
     pkg_meta_path = os.path.join(unpack_dir, "Showcase", "package_meta.json")
     hda_infs, ppc_infs = inf_utils.discover_component_infs(unpack_dir)
@@ -408,7 +414,7 @@ def run_beta_smoke_check(
 
     prune_cfg = profile.get("prune", {})
     keep_top = {x.lower() for x in prune_cfg.get("keep_top_dirs", [])}
-    keep_top_files = {"setup.exe"}
+    keep_top_files = {"uninstaller.exe", "setup.exe"}
     if keep_top:
         for entry in sorted(os.listdir(unpack_dir)):
             full = os.path.join(unpack_dir, entry)
@@ -443,91 +449,27 @@ def _run_checked_cli(exe_path, args, expected_rc=0, label="CLI"):
     return res.stdout
 
 
-def _verify_real_built_package_headless(built_sfx_exe, seven_zip=None):
-    """Extract control/manifest/INF subset from built SFX EXE and validate real package_meta + dry-run."""
-    sz = inf_utils.find_seven_zip(seven_zip)
-    if not sz:
-        raise RuntimeError("7z.exe not found; cannot run real built-EXE headless validation.")
-
-    _run_checked_cli(built_sfx_exe, ["--verify", "--lang=en"], expected_rc=0, label="built SFX --verify")
-
+def _verify_real_built_package_headless(built_ofb_exe):
+    """Verify monolithic OFB1 overlay integrity, package_meta validation, and dry-run via the built EXE itself."""
+    ver_out = _run_checked_cli(built_ofb_exe, ["--verify", "--lang=en"], expected_rc=0, label="built OFB1 --verify")
     with tempfile.TemporaryDirectory(prefix="ofd_real_pkg_") as real_td:
-        patterns = [
-            "setup.exe",
-            "Showcase\\package_meta.json",
-            "FrankenDriver\\FrankenDriver.cer",
-            "Display.Driver\\*.inf",
-            "Display.Driver\\*.cat",
-            "HDAudio\\*",
-            "PPC\\*",
-            "MSVCRT\\*",
-            "PhysX\\physx_manifest.json",
-            "Display.NVCPL\\*",
-            "NVProfileInspector\\*",
-        ]
-        res = subprocess.run(
-            [sz, "x", built_sfx_exe, f"-o{real_td}", "-y", *patterns],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode != 0:
-            raise RuntimeError(f"7z extract subset from {built_sfx_exe} failed (rc={res.returncode}): {res.stderr or res.stdout}")
-
-        pm_path = os.path.join(real_td, "PhysX", "physx_manifest.json")
-        if os.path.isfile(pm_path):
-            with open(pm_path, "r", encoding="utf-8") as pmf:
-                pm_data = json.load(pmf)
-            src_by_tgt = {
-                cf.get("target", "").replace("/", "\\").lower(): cf.get("source", "")
-                for cf in pm_data.get("copy_files", [])
-                if cf.get("source")
-            }
-            physx_confirm_srcs = [
-                os.path.join("PhysX", src_by_tgt[tgt.replace("/", "\\").lower()].replace("/", "\\"))
-                for tgt in pm_data.get("confirm_files", [])
-                if tgt.replace("/", "\\").lower() in src_by_tgt
-            ]
-            missing_confirm = [
-                p for p in physx_confirm_srcs
-                if not os.path.isfile(os.path.join(real_td, p))
-            ]
-            if missing_confirm:
-                res_px = subprocess.run(
-                    [sz, "x", built_sfx_exe, f"-o{real_td}", "-y", *missing_confirm],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if res_px.returncode != 0:
-                    raise RuntimeError(
-                        f"7z extract PhysX confirm files from {built_sfx_exe} failed: {res_px.stderr or res_px.stdout}"
-                    )
-
-        real_setup = os.path.join(real_td, "setup.exe")
-        meta_path = os.path.join(real_td, "Showcase", "package_meta.json")
-        if not os.path.isfile(real_setup) or not os.path.isfile(meta_path):
-            raise RuntimeError(f"Real SFX package missing setup.exe or Showcase/package_meta.json in {real_td}")
-        with open(meta_path, "r", encoding="utf-8") as mf:
-            pkg_meta = json.load(mf)
-        expected_ver = str(pkg_meta.get("driver_version", "")).strip()
-
         log_path = os.path.join(real_td, "real_headless.log")
         val_rep = os.path.join(real_td, "real_validate.json")
         dry_rep = os.path.join(real_td, "real_dry_run.json")
         _run_checked_cli(
-            real_setup,
-            ["--validate-package", "--log-file", log_path, "--report-json", val_rep],
+            built_ofb_exe,
+            ["--validate-package", "--lang=en", "--log-file", log_path, "--report-json", val_rep],
             expected_rc=0,
             label="real package --validate-package",
         )
         with open(val_rep, "r", encoding="utf-8") as rf:
             vp = json.load(rf)
-        if not vp.get("ok") or (expected_ver and vp.get("driver_version") != expected_ver):
-            raise RuntimeError(f"Real package --validate-package mismatch/fail: {vp}")
+        expected_ver = str(vp.get("driver_version", "")).strip()
+        if not vp.get("ok") or not expected_ver:
+            raise RuntimeError(f"Real package --validate-package failed: {vp}")
 
         _run_checked_cli(
-            real_setup,
+            built_ofb_exe,
             ["--dry-run", "--silent", "--lang=en", "--log-file", log_path, "--report-json", dry_rep],
             expected_rc=0,
             label="real package --dry-run",
@@ -538,7 +480,7 @@ def _verify_real_built_package_headless(built_sfx_exe, seven_zip=None):
             raise RuntimeError(f"Real package --dry-run JSON failed: {dp}")
         dry_clean_rep = os.path.join(real_td, "real_dry_clean.json")
         _run_checked_cli(
-            real_setup,
+            built_ofb_exe,
             ["--dry-run", "--clean", "--silent", "--lang=en", "--log-file", log_path, "--report-json", dry_clean_rep],
             expected_rc=0,
             label="real package --dry-run --clean",
@@ -548,16 +490,19 @@ def _verify_real_built_package_headless(built_sfx_exe, seven_zip=None):
         if not dcp.get("ok"):
             raise RuntimeError(f"Real package --dry-run --clean JSON failed: {dcp}")
         _run_checked_cli(
-            real_setup,
+            built_ofb_exe,
             ["--uninstall", "--dry-run", "--silent", "--lang=en", "--log-file", log_path],
             expected_rc=0,
             label="real package --uninstall --dry-run",
         )
-        print(f"[+] Real built package --validate-package & --dry-run passed (version={expected_ver}, ops={dp.get('details', {}).get('trace_ops', '?')})")
+        print(
+            f"[+] Real built package --verify, --validate-package & --dry-run passed "
+            f"(version={expected_ver}, ops={dp.get('details', {}).get('trace_ops', '?')}, {ver_out.strip()})"
+        )
 
 
-def run_local_headless(setup_exe=None, sfx_stub_exe=None, built_sfx_exe=None, seven_zip=None, cache_dir=None, prebuilt_engine_dir=None, skip_static_cli=False):
-    """Execute headless CLI verification against compiled setup.exe, sfx_stub.exe, and optional built SFX (requires Admin elevation)."""
+def run_local_headless(setup_exe=None, built_sfx_exe=None, seven_zip=None, cache_dir=None, prebuilt_engine_dir=None, skip_static_cli=False):
+    """Execute headless CLI verification against compiled setup.exe and optional monolithic OFB1 EXE (requires Admin)."""
     ensure_admin_for_headless()
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     release_dir = os.path.join(repo_root, "src", "target", "release")
@@ -574,13 +519,10 @@ def run_local_headless(setup_exe=None, sfx_stub_exe=None, built_sfx_exe=None, se
         return os.path.join(release_dir, name)
 
     setup_bin = _pick_bin(setup_exe, "setup.exe", "open_franken_setup")
-    sfx_bin = _pick_bin(sfx_stub_exe, "sfx_stub.exe", "open_franken_sfx")
 
     if not skip_static_cli:
         if not os.path.isfile(setup_bin):
             raise FileNotFoundError(f"setup.exe not found for headless smoke: {setup_bin}")
-        if not os.path.isfile(sfx_bin):
-            raise FileNotFoundError(f"sfx_stub.exe not found for headless smoke: {sfx_bin}")
         help_out = _run_checked_cli(setup_bin, ["--help"], expected_rc=0, label="setup --help")
         if "OpenFrankenDriver Setup Engine" not in help_out:
             raise RuntimeError(f"Unexpected setup --help output: {help_out!r}")
@@ -590,18 +532,10 @@ def run_local_headless(setup_exe=None, sfx_stub_exe=None, built_sfx_exe=None, se
         _run_checked_cli(setup_bin, ["--bogus-invalid-flag"], expected_rc=2, label="setup unknown flag")
         _run_checked_cli(setup_bin, ["--validate-package", "--verify-installed"], expected_rc=2, label="setup conflicting modes")
 
-        sfx_help = _run_checked_cli(sfx_bin, ["--help"], expected_rc=0, label="sfx_stub --help")
-        if "OpenFrankenDriver Monolithic SFX Launcher" not in sfx_help:
-            raise RuntimeError(f"Unexpected sfx_stub --help output: {sfx_help!r}")
-        sfx_ver = _run_checked_cli(sfx_bin, ["--version"], expected_rc=0, label="sfx_stub --version")
-        if "open_franken_sfx" not in sfx_ver:
-            raise RuntimeError(f"Unexpected sfx_stub --version output: {sfx_ver!r}")
-        _run_checked_cli(sfx_bin, ["--bogus-invalid-flag"], expected_rc=2, label="sfx_stub unknown flag")
-
     if built_sfx_exe:
         info = rust_build.verify_sfx_overlay_structure(built_sfx_exe)
-        print(f"[+] Built SFX overlay verified ({built_sfx_exe}): archive_offset={info['archive_offset']}")
-        _verify_real_built_package_headless(built_sfx_exe, seven_zip=seven_zip)
+        print(f"[+] Built OFB1 overlay verified ({built_sfx_exe}): archive_offset={info['archive_offset']}")
+        _verify_real_built_package_headless(built_sfx_exe)
 
-    print(f"[+] Local headless CLI + dry-run verification passed: {setup_bin}, {sfx_bin}")
+    print(f"[+] Local headless CLI + dry-run verification passed: {setup_bin}")
     return True

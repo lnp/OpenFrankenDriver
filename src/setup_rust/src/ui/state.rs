@@ -357,6 +357,31 @@ impl ComponentAvailability {
             vcpp: ops.path_is_dir(&pkg_root.join("MSVCRT")),
         }
     }
+
+    pub(crate) fn detect_with_ofb_toc(toc: &crate::ofb_archive::OfbToc) -> Self {
+        let mut avail = Self {
+            nvcpl: false,
+            hdaudio: false,
+            physx: false,
+            nvpi: false,
+            vcpp: false,
+        };
+        for f in &toc.files {
+            let low = f.rel_path.replace('\\', "/").to_ascii_lowercase();
+            if low.starts_with("display.nvcpl/") {
+                avail.nvcpl = true;
+            } else if low.starts_with("hdaudio/") {
+                avail.hdaudio = true;
+            } else if low == "physx/physx_manifest.json" {
+                avail.physx = true;
+            } else if low == "nvprofileinspector/nvidiaprofileinspector.exe" {
+                avail.nvpi = true;
+            } else if low.starts_with("msvcrt/") {
+                avail.vcpp = true;
+            }
+        }
+        avail
+    }
 }
 
 #[derive(Default)]
@@ -432,6 +457,16 @@ pub(super) struct AppState {
     pub(super) uninstall_reboot: bool,
     pub(super) uninstall_succeeded: bool,
     pub(super) worker: Arc<Mutex<WorkerProgress>>,
+    pub(super) unpack_shared: Option<Arc<crate::ofb_archive::UnpackShared>>,
+    pub(super) had_overlay_unpack: bool,
+    pub(super) unpack_active: bool,
+    pub(super) unpack_all_done: bool,
+    pub(super) unpack_pct: u32,
+    pub(super) unpack_done_bytes: u64,
+    pub(super) unpack_total_bytes: u64,
+    pub(super) unpack_elapsed_ms: u64,
+    pub(super) unpack_error: Option<String>,
+    pub(super) unpack_crt_stage: u8,
     pub(super) window_alive: Arc<AtomicBool>,
     pub(super) should_reboot_on_exit: bool,
     pub(super) started_in_uninstall: bool,
@@ -462,6 +497,87 @@ impl AppState {
         self.morph_start_ms = now_ms;
         // Randomly alternate between #01 (TNT Red Ignition) and #09 (Shrapnel Scatter + Cheek Puff)
         self.stage_fx_variant = if self.cat.next_rand() < 0.5 { 1 } else { 9 };
+    }
+
+    pub(super) fn poll_unpack_state(&mut self, now_ms: u64) -> bool {
+        if !self.had_overlay_unpack {
+            return false;
+        }
+        let Some(ref u) = self.unpack_shared else {
+            return false;
+        };
+        let pct = u.progress_pct();
+        let done_b = u.bytes_done.load(std::sync::atomic::Ordering::Relaxed);
+        let tot_b = u.active_total_bytes();
+        let core_done = u.core_done.load(std::sync::atomic::Ordering::Acquire);
+        let all_done = u.all_done.load(std::sync::atomic::Ordering::Acquire);
+        let err_opt = if (core_done || all_done) && self.unpack_error.is_none() {
+            u.take_error()
+        } else {
+            None
+        };
+        let mut changed = false;
+
+        if pct != self.unpack_pct || done_b != self.unpack_done_bytes || tot_b != self.unpack_total_bytes {
+            self.unpack_pct = pct;
+            self.unpack_done_bytes = done_b;
+            self.unpack_total_bytes = tot_b;
+            changed = true;
+        }
+        if let Some(err) = err_opt {
+            self.unpack_error = Some(err);
+            self.unpack_all_done = false;
+            if self.unpack_active {
+                self.unpack_active = false;
+                if self.screen == Screen::Components {
+                    self.trigger_stage_morph(6, 5, now_ms);
+                }
+            }
+            return true;
+        }
+
+        let finished_stage = if self.screen == Screen::Installing { core_done } else { all_done };
+        if self.unpack_active && finished_stage {
+            self.unpack_active = false;
+            if all_done {
+                self.unpack_pct = 100;
+                self.unpack_done_bytes = self.unpack_total_bytes;
+                self.unpack_elapsed_ms = u.total_ms.load(std::sync::atomic::Ordering::Relaxed);
+                self.unpack_all_done = true;
+            }
+            let target_word = match self.screen {
+                Screen::Installing => 1,
+                Screen::Done => if self.error_text.is_some() { 5 } else { 2 },
+                _ => 0,
+            };
+            self.trigger_stage_morph(6, target_word, now_ms);
+            changed = true;
+        } else if !self.unpack_all_done && all_done && self.unpack_error.is_none() {
+            self.unpack_all_done = true;
+            self.unpack_pct = 100;
+            self.unpack_done_bytes = self.unpack_total_bytes;
+            self.unpack_elapsed_ms = u.total_ms.load(std::sync::atomic::Ordering::Relaxed);
+            changed = true;
+        }
+
+        if matches!(self.screen, Screen::Installing) && self.unpack_error.is_none() {
+            let mut toks = Vec::new();
+            if self.unpack_crt_stage < 1 && core_done {
+                self.unpack_crt_stage = 1;
+                toks.push("OFB1:CORE.OK".to_string());
+            }
+            if self.unpack_crt_stage < 2 && self.unpack_all_done {
+                self.unpack_crt_stage = 2;
+                let sec = (self.unpack_elapsed_ms as f64) / 1000.0;
+                toks.push(format!("OFB1:UNPACK_OK[{sec:.1}s]"));
+            }
+            if !toks.is_empty() {
+                let ph = self.current_crt_phase();
+                self.push_crt_tokens(&toks, ph);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(super) fn current_crt_phase(&self) -> u8 {
@@ -517,6 +633,12 @@ impl AppState {
             let step = (backlog / 35).clamp(3, 10);
             self.crt_revealed_chars = (self.crt_revealed_chars + step).min(total);
         }
+    }
+
+    /// Reveal all buffered CRT characters immediately (used when switching to Done / UninstallDone).
+    pub(super) fn flush_crt_typewriter(&mut self) {
+        self.crt_revealed_chars = self.crt_stream.chars().count();
+        self.crt_wrap_cache_key = (usize::MAX, 0, 0, 0);
     }
 
     pub(super) fn s(&self, px: i32) -> i32 {

@@ -59,6 +59,7 @@ pub(super) struct ShowcaseDibCache {
     base_w: i32,
     base_h: i32,
     base_slide_idx: usize,
+    pub(super) base_anim_ms: u64,
     base_valid: bool,
 }
 
@@ -75,6 +76,7 @@ impl Default for ShowcaseDibCache {
             base_w: 0,
             base_h: 0,
             base_slide_idx: usize::MAX,
+            base_anim_ms: 0,
             base_valid: false,
         }
     }
@@ -105,6 +107,7 @@ impl ShowcaseDibCache {
         self.bits = std::ptr::null_mut();
         self.w = 0;
         self.h = 0;
+        self.base_anim_ms = 0;
         self.base_valid = false;
     }
 
@@ -293,7 +296,7 @@ pub(super) unsafe fn paint_v12_showcase(hdc: HDC, st: &mut AppState, img_box: RE
     let grad_h = st.s(110).min(h);
     let edge_w = st.s(4).max(3);
     let swipe_cue = if st.swipe_active && !st.swipe_switched && st.swipe_dx.abs() > 12.0 {
-        Some((st.swipe_dx, (st.swipe_dx.abs() / 90.0).min(1.0)))
+        Some((st.swipe_dx, (st.swipe_dx.abs() / 55.0).min(1.0)))
     } else {
         None
     };
@@ -304,6 +307,7 @@ pub(super) unsafe fn paint_v12_showcase(hdc: HDC, st: &mut AppState, img_box: RE
         None => return,
     };
     let buf = std::slice::from_raw_parts_mut(buf_ptr, px_len);
+    const BASE_ANIM_TTL_MS: u64 = 25;
     let morphing = frac < 0.9999;
     let dx_px = off_x.round() as i32;
     let dy_px = off_y.round() as i32;
@@ -314,7 +318,8 @@ pub(super) unsafe fn paint_v12_showcase(hdc: HDC, st: &mut AppState, img_box: RE
         && st.showcase_dib.base_w == w
         && st.showcase_dib.base_h == h
         && st.showcase_dib.base_slide_idx == idx_b
-        && st.showcase_dib.base_buf.len() == px_len;
+        && st.showcase_dib.base_buf.len() == px_len
+        && now_ms.saturating_sub(st.showcase_dib.base_anim_ms) < BASE_ANIM_TTL_MS;
 
     if can_reuse_shift {
         blit_shifted_base(buf, &st.showcase_dib.base_buf, w, h, dx_px, dy_px);
@@ -512,14 +517,22 @@ pub(super) unsafe fn paint_v12_showcase(hdc: HDC, st: &mut AppState, img_box: RE
         }
 
         if !morphing {
-            if st.showcase_dib.base_buf.len() != px_len {
-                st.showcase_dib.base_buf.resize(px_len, BG_XRGB);
+            let need_cache = is_shifting
+                || !st.showcase_dib.base_valid
+                || st.showcase_dib.base_w != w
+                || st.showcase_dib.base_h != h
+                || st.showcase_dib.base_slide_idx != idx_b;
+            if need_cache {
+                if st.showcase_dib.base_buf.len() != px_len {
+                    st.showcase_dib.base_buf.resize(px_len, BG_XRGB);
+                }
+                st.showcase_dib.base_buf.copy_from_slice(buf);
+                st.showcase_dib.base_w = w;
+                st.showcase_dib.base_h = h;
+                st.showcase_dib.base_slide_idx = idx_b;
+                st.showcase_dib.base_anim_ms = now_ms;
+                st.showcase_dib.base_valid = true;
             }
-            st.showcase_dib.base_buf.copy_from_slice(buf);
-            st.showcase_dib.base_w = w;
-            st.showcase_dib.base_h = h;
-            st.showcase_dib.base_slide_idx = idx_b;
-            st.showcase_dib.base_valid = true;
             if is_shifting && (dx_px != 0 || dy_px != 0) {
                 blit_shifted_base(buf, &st.showcase_dib.base_buf, w, h, dx_px, dy_px);
             }

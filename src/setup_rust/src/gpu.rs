@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 pub use crate::package_meta::{
     load_package_meta, parse_package_meta_json_str, try_load_package_meta, ComponentSizesMb, PackageMeta,
 };
-use crate::package_meta::{matches_any_marker, DEFAULT_INF_MARKERS_ALL, DEFAULT_INF_MARKERS_DISPLAY};
+use crate::package_meta::{DEFAULT_INF_MARKERS_ALL, DEFAULT_INF_MARKERS_DISPLAY};
 use crate::sys_ops::{LiveWin32Ops, SystemOps};
 use crate::win32::RegView;
 
@@ -19,8 +19,17 @@ pub struct SystemSummary {
     pub has_ppc_hw: bool,
     pub current_driver_version: Option<String>,
     pub openfranken_installed_version: Option<String>,
+    pub foreign_nvidia_detected: bool,
     pub vc_x64_ok: bool,
     pub vc_x86_ok: bool,
+}
+
+impl SystemSummary {
+    /// True when a third-party NVIDIA display driver or official NVIDIA App/NVI2 installation is present without OpenFrankenDriver.
+    pub fn has_foreign_nvidia(&self) -> bool {
+        self.foreign_nvidia_detected
+            || (self.current_driver_version.is_some() && self.openfranken_installed_version.is_none())
+    }
 }
 
 #[cfg(test)]
@@ -74,12 +83,38 @@ pub fn detect_system_summary_with_ops(ops: &dyn SystemOps, meta: &PackageMeta) -
         RegView::Native64,
     );
 
+    let foreign_nvidia_detected = if of_ver.is_some() {
+        false
+    } else if current_ver.is_some() {
+        true
+    } else {
+        let arp_pref_up = meta.official_arp_prefix.to_ascii_uppercase();
+        let has_official_arp = !arp_pref_up.is_empty()
+            && ops
+                .reg_enum_subkeys(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", RegView::Native64)
+                .iter()
+                .any(|k| k.to_ascii_uppercase().starts_with(&arp_pref_up));
+        let pf64_nv = ops.program_files_64().join("NVIDIA Corporation");
+        let pfx86_nv = ops.program_files_x86().join("NVIDIA Corporation");
+        let has_official_dirs = ["Installer2", "NVIDIA App", "NVIDIA GeForce Experience"]
+            .iter()
+            .any(|sub| ops.path_is_dir(&pf64_nv.join(sub)))
+            || ["NVIDIA App", "NVIDIA GeForce Experience"]
+                .iter()
+                .any(|sub| ops.path_is_dir(&pfx86_nv.join(sub)));
+        let has_display_oems = !ops
+            .find_nvidia_display_oem_infs(&ops.windows_inf_dir(), &meta.inf_markers_display)
+            .is_empty();
+        has_official_arp || has_official_dirs || has_display_oems
+    };
+
     SystemSummary {
         gpu_names,
         hwids,
         has_ppc_hw,
         current_driver_version: current_ver,
         openfranken_installed_version: of_ver,
+        foreign_nvidia_detected,
         vc_x64_ok: is_vcpp_installed(ops, r"HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X64", RegView::Native64, meta.vcpp_min_build),
         vc_x86_ok: is_vcpp_installed(ops, r"HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X86", RegView::Wow32, meta.vcpp_min_build),
     }
@@ -122,6 +157,25 @@ pub fn nvidia_versions_match(active: &str, expected: &str) -> bool {
         return a_parts[0] == e_parts[0] && a_parts[1] == e_parts[1];
     }
     false
+}
+
+/// Compare two numeric NVIDIA driver version strings (e.g. `"621.47"` vs `"566.36"`).
+pub(crate) fn compare_nvidia_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let parse = |s: &str| -> Option<Vec<u32>> {
+        let nums: Vec<u32> = s
+            .trim()
+            .split('.')
+            .filter(|p| !p.is_empty())
+            .map(|p| p.parse::<u32>().ok())
+            .collect::<Option<Vec<u32>>>()?;
+        if nums.is_empty() { None } else { Some(nums) }
+    };
+    let mut va = parse(a)?;
+    let mut vb = parse(b)?;
+    let len = va.len().max(vb.len());
+    va.resize(len, 0);
+    vb.resize(len, 0);
+    Some(va.cmp(&vb))
 }
 
 fn is_vcpp_installed(ops: &dyn SystemOps, key: &str, view: RegView, min_build: u32) -> bool {
@@ -428,32 +482,45 @@ fn is_nvidia_inf_with_markers(inf_path: &Path, display_only: bool, markers: &[St
     is_nvidia_inf_bytes(&bytes, display_only, markers)
 }
 
-fn is_nvidia_inf_bytes(bytes: &[u8], display_only: bool, markers: &[String]) -> bool {
+pub(crate) fn is_nvidia_inf_bytes(bytes: &[u8], display_only: bool, markers: &[String]) -> bool {
     let raw_txt = decode_inf_text(bytes).to_ascii_lowercase();
-    // Strip `;` INF comments so third-party Display/Media INFs mentioning NVIDIA in comments are never deleted.
-    let txt: String = raw_txt
-        .lines()
-        .map(ofd_core::text::strip_inf_comment)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let custom_markers: Vec<String> = markers
+        .iter()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty())
+        .collect();
+    let fallback = if display_only { DEFAULT_INF_MARKERS_DISPLAY } else { DEFAULT_INF_MARKERS_ALL };
 
-    let mut is_display_class = txt.contains("{4d36e968-e325-11ce-bfc1-08002be10318}");
-    // Media (HDAudio/NVVAD), USB, UCM/UCSI (nvppc.inf), System, DCH Extension, or SoftwareComponent ClassGUIDs
-    let mut is_aux_nv_class = txt.contains("{4d36e96c-e325-11ce-bfc1-08002be10318}")
-        || txt.contains("{36fc9e60-c465-11cf-8056-444553540000}")
-        || txt.contains("{d48179be-ec20-11d1-b6b8-00c04fa372a7}")
-        || txt.contains("{4d36e97d-e325-11ce-bfc1-08002be10318}")
-        || txt.contains("{e2f84ce7-8efa-411c-aa69-97454ca4cb57}")
-        || txt.contains("{5c4c3332-344d-483c-8739-259e934c9cc8}");
-
+    let mut is_display_class = false;
+    let mut is_aux_nv_class = false;
+    let mut has_marker = false;
     let mut in_strings = false;
     let mut strings_map: Vec<(&str, &str)> = Vec::new();
     let mut provider_vals: Vec<&str> = Vec::new();
 
-    for line in txt.lines() {
-        let trim = line.trim();
+    for raw_line in raw_txt.lines() {
+        let trim = ofd_core::text::strip_inf_comment(raw_line).trim();
         if trim.is_empty() {
             continue;
+        }
+        if !has_marker {
+            has_marker = if !custom_markers.is_empty() {
+                custom_markers.iter().any(|m| trim.contains(m.as_str()))
+            } else {
+                fallback.iter().any(|&m| trim.contains(m))
+            };
+        }
+        if !is_display_class && trim.contains("{4d36e968-e325-11ce-bfc1-08002be10318}") {
+            is_display_class = true;
+        } else if !is_aux_nv_class
+            && (trim.contains("{4d36e96c-e325-11ce-bfc1-08002be10318}")
+                || trim.contains("{36fc9e60-c465-11cf-8056-444553540000}")
+                || trim.contains("{d48179be-ec20-11d1-b6b8-00c04fa372a7}")
+                || trim.contains("{4d36e97d-e325-11ce-bfc1-08002be10318}")
+                || trim.contains("{e2f84ce7-8efa-411c-aa69-97454ca4cb57}")
+                || trim.contains("{5c4c3332-344d-483c-8739-259e934c9cc8}"))
+        {
+            is_aux_nv_class = true;
         }
         if trim.starts_with('[') && trim.ends_with(']') {
             let sec = trim[1..trim.len() - 1].trim();
@@ -514,13 +581,13 @@ fn is_nvidia_inf_bytes(bytes: &[u8], display_only: bool, markers: &[String]) -> 
         if !is_display_class {
             return false;
         }
-        return has_nvidia_provider || matches_any_marker(&txt, markers, DEFAULT_INF_MARKERS_DISPLAY);
+        return has_nvidia_provider || has_marker;
     }
 
     if !(is_display_class || is_aux_nv_class) {
         return false;
     }
-    has_nvidia_provider || matches_any_marker(&txt, markers, DEFAULT_INF_MARKERS_ALL)
+    has_nvidia_provider || has_marker
 }
 
 #[cfg(test)]
@@ -845,8 +912,20 @@ mod tests {
         let sum = detect_system_summary_with_ops(&ops, &meta);
         assert_eq!(sum.gpu_names, vec!["NVIDIA Virtual Mutant".to_string()]);
         assert_eq!(sum.current_driver_version.as_deref(), Some("625.10"));
+        assert!(sum.has_foreign_nvidia(), "3rd-party NVIDIA driver without OpenFranken ARP must set foreign_nvidia_detected");
         assert!(sum.vc_x64_ok);
         assert!(!sum.vc_x86_ok);
+
+        // Once OpenFrankenDriver ARP is present, same system is no longer treated as foreign
+        ops.reg_set_string(ofd_core::constants::ARP_KEY_PATH, "DisplayVersion", "621.40", RegView::Native64).unwrap();
+        let sum_ofd = detect_system_summary_with_ops(&ops, &meta);
+        assert!(!sum_ofd.has_foreign_nvidia());
+
+        // Even with no active display GPU driver, leftover NVIDIA App directory triggers foreign_nvidia_detected
+        let ops_leftover = VirtualOps::new_empty();
+        ops_leftover.seed_dir(&ops_leftover.program_files_64().join("NVIDIA Corporation").join("NVIDIA App"));
+        let sum_leftover = detect_system_summary_with_ops(&ops_leftover, &meta);
+        assert!(sum_leftover.has_foreign_nvidia());
 
         let drv_dir = Path::new(r"C:\VirtPkg\Display.Driver");
         ops.seed_file(

@@ -33,9 +33,9 @@ pub use ffi::{
 #[cfg(test)]
 pub use process::run_hidden_timeout;
 pub use process::{
-    is_service_running, run_hidden_timeout_with_ticks, schedule_dir_delete_on_reboot,
-    schedule_dir_self_cleanup, start_service, stop_service, terminate_processes_by_name,
-    terminate_processes_by_names,
+    delete_service, is_service_running, run_hidden_timeout_with_ticks,
+    schedule_dir_delete_on_reboot, schedule_dir_self_cleanup, start_service, stop_service,
+    terminate_processes_by_name, terminate_processes_by_names,
 };
 pub use registry::{
     reg_delete_tree, reg_delete_value, reg_ensure_key, reg_enum_subkeys, reg_key_exists,
@@ -43,7 +43,7 @@ pub use registry::{
     reg_set_expand_string, reg_set_multi_sz, reg_set_string, reg_value_exists,
 };
 
-pub use ofd_core::gdi_shared::show_error_box;
+pub use ofd_core::gdi_shared::{confirm_yesno_warning_box, show_error_box};
 
 /// Open an external URL without inheriting admin rights directly into a browser child when possible
 /// (Explorer delegates URL launch at desktop user integrity level).
@@ -129,9 +129,21 @@ pub fn program_files_x86() -> PathBuf {
     ofd_core::logging::program_files_x86()
 }
 
-pub fn sh_notify_path(path: &Path) {
+fn sh_notify_event(event_id: i32, path: &Path) {
     let w = to_wide(&path.to_string_lossy());
-    unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, w.as_ptr() as *const c_void, std::ptr::null()) };
+    unsafe { SHChangeNotify(event_id, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, w.as_ptr() as *const c_void, std::ptr::null()) };
+}
+
+pub fn sh_notify_create(path: &Path) {
+    sh_notify_event(SHCNE_CREATE, path);
+}
+
+pub fn sh_notify_delete(path: &Path) {
+    sh_notify_event(SHCNE_DELETE, path);
+}
+
+pub fn sh_notify_updatedir(dir: &Path) {
+    sh_notify_event(SHCNE_UPDATEDIR, dir);
 }
 
 pub fn sh_notify_assoc_changed() {
@@ -156,38 +168,7 @@ pub fn broadcast_env_change() {
 
 /// Enable SE_SHUTDOWN_NAME and trigger clean system reboot.
 pub fn reboot_system_now() -> bool {
-    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
-    const TOKEN_QUERY: u32 = 0x0008;
-    const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
-    const EWX_REBOOT: u32 = 0x0000_0002;
-
-    #[repr(C)]
-    struct LUID_AND_ATTRIBUTES {
-        luid: u64,
-        attributes: u32,
-    }
-    #[repr(C)]
-    struct TOKEN_PRIVILEGES {
-        privilege_count: u32,
-        privileges: [LUID_AND_ATTRIBUTES; 1],
-    }
-
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) != 0 {
-            let mut luid = 0u64;
-            let name = to_wide("SeShutdownPrivilege");
-            if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) != 0 {
-                let tp = TOKEN_PRIVILEGES {
-                    privilege_count: 1,
-                    privileges: [LUID_AND_ATTRIBUTES { luid, attributes: SE_PRIVILEGE_ENABLED }],
-                };
-                AdjustTokenPrivileges(token, 0, &tp as *const _ as *const c_void, 0, std::ptr::null_mut(), std::ptr::null_mut());
-            }
-            CloseHandle(token);
-        }
-        ExitWindowsEx(EWX_REBOOT, 0x0002_0004 /* SHTDN_REASON_MAJOR_SOFTWARE | MINOR_INSTALLATION */) != 0
-    }
+    ofd_core::win_api::reboot_system_now()
 }
 
 fn format_upper_hex(bytes: &[u8]) -> String {

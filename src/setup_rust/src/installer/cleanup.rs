@@ -146,14 +146,90 @@ pub(crate) fn cleanup_nvidia_driver_registry(ops: &dyn SystemOps) {
     reg_delete_key_if_no_subkeys(ops, r"HKCU\SOFTWARE\NVIDIA Corporation", RegView::Native64);
 }
 
-/// Remove driver-created `ProgramData` files/dirs (`NVIDIA`, `Drs`, `GameSessionTelemetry`) and empty root folders
-/// while preserving non-empty user/SDK content (e.g. `CUDA Samples` or files placed by the user in `C:\NVIDIA`).
-pub(crate) fn cleanup_nvidia_uninstall_leftovers(ops: &dyn SystemOps) {
+const PF64_CLEANUP_SUBDIRS: &[&str] = &[
+    "Installer2",
+    "NvContainer",
+    "NVIDIA App",
+    "NVIDIA GeForce Experience",
+    "Control Panel Client",
+    "Profile Inspector",
+    "FrameViewSDK",
+    "NvTelemetry",
+    "ShadowPlay",
+    "DisplayDriverRAS",
+    "NvBackend",
+    "Update Core",
+    "coprocmanager",
+    "nvgsync",
+    "DRS",
+];
+
+const PFX86_CLEANUP_SUBDIRS: &[&str] = &[
+    "NvContainer",
+    "NVIDIA App",
+    "NVIDIA GeForce Experience",
+    "NvTelemetry",
+    "FrameViewSDK",
+    "DisplayDriverRAS",
+    "Update Core",
+    "coprocmanager",
+    "nvgsync",
+];
+
+const PD_NV_CORP_CLEANUP_SUBDIRS: &[&str] = &[
+    "Drs",
+    "GameSessionTelemetry",
+    "NV_Cache",
+    "Downloader",
+    "NvTelemetry",
+    "FrameViewSDK",
+    "NVIDIA App",
+    "NvProfileUpdaterPlugin",
+    "NvVAD",
+    "ShadowPlay",
+    "nvtopps",
+    "umdlogs",
+];
+
+const EXTRA_NON_DISPLAY_SERVICES: &[&str] = &[
+    "NvContainerLocalSystem",
+    "NvContainerNetworkService",
+    "NvContainerUser",
+    "NvContainerSession",
+    "NvTelemetryContainer",
+    "FvSvc",
+    "nvsvc",
+];
+
+/// Remove lingering non-display NVIDIA/App/Telemetry SCM service registrations while keeping `NVDisplay.ContainerLocalSystem`.
+pub(crate) fn delete_non_display_nvidia_services(ops: &dyn SystemOps, meta: &PackageMeta) {
+    let mut seen: Vec<String> = Vec::new();
+    for svc in meta
+        .clean_services
+        .iter()
+        .map(String::as_str)
+        .chain(EXTRA_NON_DISPLAY_SERVICES.iter().copied())
+    {
+        if svc.eq_ignore_ascii_case("NVDisplay.ContainerLocalSystem")
+            || seen.iter().any(|s| s.eq_ignore_ascii_case(svc))
+        {
+            continue;
+        }
+        seen.push(svc.to_string());
+        if ops.delete_service(svc) {
+            ops.log_line(&format!("Removed leftover SCM service: {svc}"));
+        }
+    }
+}
+
+fn cleanup_common_nvidia_dirs(ops: &dyn SystemOps, remove_ngx_tree: bool) {
     let common_app = ops.program_data_dir();
     let pd_nv = common_app.join("NVIDIA");
-    for sub in ["NGX", "NvContainer", "NvTelemetry", "Downloader", "NV_Cache"] {
-        let _ = ops.remove_dir_all(&pd_nv.join(sub));
+    let mut pd_nv_subs = vec!["NvContainer", "NvTelemetry", "Downloader", "NV_Cache"];
+    if remove_ngx_tree {
+        pd_nv_subs.push("NGX");
     }
+    remove_subdirs(ops, &pd_nv, &pd_nv_subs);
     for entry in ops.list_dir_paths(&pd_nv) {
         if ops.path_is_file(&entry) {
             let name_low = entry.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -162,23 +238,27 @@ pub(crate) fn cleanup_nvidia_uninstall_leftovers(ops: &dyn SystemOps) {
             }
         }
     }
-    let _ = ops.remove_dir(&pd_nv);
 
     let pd_nv_corp = common_app.join("NVIDIA Corporation");
-    for sub in ["Drs", "GameSessionTelemetry", "NV_Cache", "Downloader", "NvTelemetry", "FrameViewSDK"] {
-        let _ = ops.remove_dir_all(&pd_nv_corp.join(sub));
-    }
-    let _ = ops.remove_dir(&pd_nv_corp);
+    remove_subdirs(ops, &pd_nv_corp, PD_NV_CORP_CLEANUP_SUBDIRS);
 
     let pf64_nv = ops.program_files_64().join("NVIDIA Corporation");
-    remove_subdirs(ops, &pf64_nv, &["NvContainer", "NVIDIA App", "coprocmanager", "nvgsync", "DRS", "FrameViewSDK"]);
-    let _ = ops.remove_dir(&pf64_nv);
+    remove_subdirs(ops, &pf64_nv, PF64_CLEANUP_SUBDIRS);
 
     let pfx86_nv = ops.program_files_x86().join("NVIDIA Corporation");
-    for sub in ["NvContainer", "coprocmanager", "nvgsync"] {
-        let _ = ops.remove_dir_all(&pfx86_nv.join(sub));
-    }
-    let _ = ops.remove_dir(&pfx86_nv);
+    remove_subdirs(ops, &pfx86_nv, PFX86_CLEANUP_SUBDIRS);
+}
+
+/// Remove driver-created `ProgramData` files/dirs (`NVIDIA`, `Drs`, `GameSessionTelemetry`) and empty root folders
+/// while preserving non-empty user/SDK content (e.g. `CUDA Samples` or files placed by the user in `C:\NVIDIA`).
+pub(crate) fn cleanup_nvidia_uninstall_leftovers(ops: &dyn SystemOps) {
+    cleanup_common_nvidia_dirs(ops, true);
+
+    let common_app = ops.program_data_dir();
+    let _ = ops.remove_dir(&common_app.join("NVIDIA"));
+    let _ = ops.remove_dir(&common_app.join("NVIDIA Corporation"));
+    let _ = ops.remove_dir(&ops.program_files_64().join("NVIDIA Corporation"));
+    let _ = ops.remove_dir(&ops.program_files_x86().join("NVIDIA Corporation"));
 
     if let Some(sys_drive) = ops.system_directory().parent().and_then(|w| w.parent()) {
         let nv_unpack_root = sys_drive.join("NVIDIA");
@@ -193,38 +273,95 @@ pub(super) fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(
     meta: &PackageMeta,
     on_crt: &mut G,
 ) {
-    ops.log_line("Clean Install (post-stage): purging old PhysX, NVCPL, shortcuts, ARP, and NVIDIA registry...");
+    ops.log_line("Clean Install (post-stage): purging old PhysX, NVCPL, shortcuts, ARP, services, and NVIDIA leftovers...");
     on_crt("Clean: removing old PhysX/NVCPL");
+    // Re-stop services/processes in case PnP auto-started NVDisplay.Container during Step 5 OEM replacement.
+    stop_services_and_processes_from_meta(ops, meta);
     physx_manifest::uninstall_with_ops(ops, Some(pkg_root));
+    delete_non_display_nvidia_services(ops, meta);
+    cleanup_common_nvidia_dirs(ops, false);
+    let _ = ops.remove_dir(&ops.program_files_x86().join("NVIDIA Corporation"));
 
-    let pf64 = ops.program_files_64();
-    let pfx86 = ops.program_files_x86();
-    let common_app = ops.program_data_dir();
-    remove_subdirs(
-        ops,
-        &pf64.join("NVIDIA Corporation"),
-        &[
-            "Installer2",
-            "NvContainer",
-            "NVIDIA App",
-            "Control Panel Client",
-            "Profile Inspector",
-            "FrameViewSDK",
-        ],
-    );
-    let _ = ops.remove_dir_all(&pfx86.join("NVIDIA Corporation").join("NvContainer"));
-    remove_subdirs(ops, &common_app.join("NVIDIA Corporation"), &["Downloader", "NvTelemetry"]);
-
-    if let Some(desktop) = ops.sh_folder_path(win32::CSIDL_COMMON_DESKTOPDIRECTORY) {
-        ops.remove_matching_shortcuts(&desktop);
+    for csidl in [win32::CSIDL_COMMON_DESKTOPDIRECTORY, win32::CSIDL_DESKTOPDIRECTORY] {
+        if let Some(desktop) = ops.sh_folder_path(csidl) {
+            ops.remove_matching_shortcuts(&desktop);
+        }
     }
-    if let Some(programs) = ops.sh_folder_path(win32::CSIDL_COMMON_PROGRAMS) {
-        let nv_dir = programs.join("NVIDIA Corporation");
-        ops.remove_matching_shortcuts(&nv_dir);
+    for csidl in [win32::CSIDL_COMMON_PROGRAMS, win32::CSIDL_PROGRAMS] {
+        if let Some(programs) = ops.sh_folder_path(csidl) {
+            let nv_dir = programs.join("NVIDIA Corporation");
+            ops.remove_matching_shortcuts(&nv_dir);
+            let _ = ops.remove_dir(&nv_dir);
+        }
     }
 
     let _ = cleanup_official_arp_entries(ops, meta, true);
     cleanup_nvidia_driver_registry(ops);
+}
+
+/// Run `pnputil.exe` with periodic CRT heartbeats (every 2s) and disk log heartbeats (every 12s).
+pub(super) fn run_pnputil_with_ticks<G: FnMut(&str)>(
+    ops: &dyn SystemOps,
+    pnputil: &Path,
+    args: &[&str],
+    timeout_ms: u32,
+    crt_prefix: &str,
+    log_label: &str,
+    on_crt: &mut G,
+) -> Result<(i32, String, bool), String> {
+    let mut next_tick_ms = 2_000u64;
+    let mut next_disk_log_ms = 12_000u64;
+    let mut tick_fn = |elapsed_ms: u64| {
+        if elapsed_ms >= next_tick_ms {
+            let secs = elapsed_ms / 1000;
+            on_crt(&format!("{crt_prefix}[{secs}s]"));
+            next_tick_ms += 2_000;
+        }
+        if elapsed_ms >= next_disk_log_ms {
+            ops.log_line(&format!("{log_label} heartbeat [{}s] still running...", elapsed_ms / 1000));
+            next_disk_log_ms += 12_000;
+        }
+    };
+    ops.run_hidden_timeout_with_ticks(pnputil, args, timeout_ms, &mut tick_fn)
+}
+
+pub(super) fn purge_nvidia_oem_list<G: FnMut(&str)>(
+    ops: &dyn SystemOps,
+    pnputil: &Path,
+    old_oems: &[String],
+    keep_new_oems: &[String],
+    on_crt: &mut G,
+) -> bool {
+    let mut needs_reboot = false;
+    for oem in old_oems {
+        if keep_new_oems.iter().any(|k| k.eq_ignore_ascii_case(oem)) {
+            continue;
+        }
+        on_crt(&format!("PNP.DEL:{oem}"));
+        match run_pnputil_with_ticks(
+            ops,
+            pnputil,
+            &["/delete-driver", oem, "/uninstall", "/force"],
+            120_000,
+            "PNP.DEL_WAIT",
+            "pnputil /delete-driver",
+            on_crt,
+        ) {
+            Ok((3010, _, false)) => {
+                ops.log_line(&format!("pnputil /delete-driver {oem} returned 3010 (reboot required)."));
+                needs_reboot = true;
+            }
+            Ok((rc, out, false)) if rc != 0 => {
+                ops.log_line(&format!("Warning: pnputil /delete-driver {oem} returned {rc}: {}", out.trim()));
+            }
+            Ok((_, _, true)) => {
+                ops.log_line(&format!("Warning: pnputil /delete-driver {oem} timed out 120s"));
+            }
+            Err(e) => ops.log_line(&format!("Warning: pnputil /delete-driver {oem}: {e}")),
+            _ => {}
+        }
+    }
+    needs_reboot
 }
 
 pub(super) fn purge_old_nvidia_oems<G: FnMut(&str)>(
@@ -241,28 +378,7 @@ pub(super) fn purge_old_nvidia_oems<G: FnMut(&str)>(
     } else {
         ops.find_nvidia_oem_infs(windows_inf_dir, inf_markers)
     };
-    let mut needs_reboot = false;
-    for oem in old_oems {
-        if keep_new_oems.iter().any(|k| k.eq_ignore_ascii_case(&oem)) {
-            continue;
-        }
-        on_crt(&format!("PNP.DEL:{oem}"));
-        match ops.run_hidden_timeout(pnputil, &["/delete-driver", &oem, "/uninstall", "/force"], 120_000) {
-            Ok((3010, _, false)) => {
-                ops.log_line(&format!("pnputil /delete-driver {oem} returned 3010 (reboot required)."));
-                needs_reboot = true;
-            }
-            Ok((rc, out, false)) if rc != 0 => {
-                ops.log_line(&format!("Warning: pnputil /delete-driver {oem} returned {rc}: {}", out.trim()));
-            }
-            Ok((_, _, true)) => {
-                ops.log_line(&format!("Warning: pnputil /delete-driver {oem} timed out 120s"));
-            }
-            Err(e) => ops.log_line(&format!("Warning: pnputil /delete-driver {oem}: {e}")),
-            _ => {}
-        }
-    }
-    needs_reboot
+    purge_nvidia_oem_list(ops, pnputil, &old_oems, keep_new_oems, on_crt)
 }
 
 pub(super) fn apply_wu_policy_snapshot(ops: &dyn SystemOps, prev_excl: Option<u32>, prev_search: Option<u32>) {

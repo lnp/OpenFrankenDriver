@@ -1,4 +1,4 @@
-//! Shared primitives for `open_franken_setup` and `open_franken_sfx`:
+//! Shared primitives for `open_franken_setup`:
 //! IPC contracts, CLI flags, EN/RU localization, Win32 FFI structs, logging, GDI helpers, and AV lock retry.
 
 #![allow(non_camel_case_types, non_snake_case, clippy::upper_case_acronyms)]
@@ -111,6 +111,7 @@ pub mod cli {
         pub silent: bool,
         pub uninstall: bool,
         pub clean: bool,
+        pub no_clean: bool,
         pub nvpi: bool,
         pub no_nvpi: bool,
         pub allow_wu_drivers: bool,
@@ -233,6 +234,7 @@ pub mod cli {
                 "--silent" | "-silent" | "-s" | "/s" | "/silent" | "/q" => out.silent = true,
                 "--uninstall" | "-uninstall" | "/uninstall" => out.uninstall = true,
                 "--clean" | "-clean" | "/clean" => out.clean = true,
+                "--no-clean" | "--upgrade" | "/no-clean" | "/upgrade" => out.no_clean = true,
                 "--nvpi" | "-nvpi" | "/nvpi" => out.nvpi = true,
                 "--no-nvpi" | "/no-nvpi" => out.no_nvpi = true,
                 "--no-wu-block" | "--allow-wu-drivers" | "/no-wu-block" => out.allow_wu_drivers = true,
@@ -259,7 +261,8 @@ pub mod cli {
             || (cli.validate_package && (cli.verify_installed || cli.uninstall || cli.dry_run))
             || (cli.verify_installed && (cli.uninstall || cli.dry_run))
             || (cli.nvpi && cli.no_nvpi)
-            || (cli.clean && cli.uninstall)
+            || (cli.clean && cli.no_clean)
+            || ((cli.clean || cli.no_clean) && cli.uninstall)
     }
 
     /// Resolve relative `--log-file` and `--report-json` arguments against `base_dir` before forwarding to another working directory.
@@ -702,8 +705,24 @@ pub mod gdi_shared {
         }
     }
 
+    pub fn confirm_yesno_warning_box(hwnd: HWND, title: &str, msg: &str) -> bool {
+        const MB_YESNO: u32 = 0x0000_0004;
+        const MB_ICONWARNING: u32 = 0x0000_0030;
+        const MB_DEFBUTTON2: u32 = 0x0000_0100;
+        const IDYES: i32 = 6;
+        unsafe {
+            MessageBoxW(
+                hwnd,
+                to_wide(msg).as_ptr(),
+                to_wide(title).as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) == IDYES
+        }
+    }
+
     /// Reusable offscreen GDI bitmap backbuffer shared by setup and SFX windows.
     pub struct BackBuffer {
+        mem_dc: HDC,
         bmp: HBITMAP,
         w: i32,
         h: i32,
@@ -712,6 +731,7 @@ pub mod gdi_shared {
     impl Default for BackBuffer {
         fn default() -> Self {
             Self {
+                mem_dc: std::ptr::null_mut(),
                 bmp: std::ptr::null_mut(),
                 w: 0,
                 h: 0,
@@ -725,6 +745,10 @@ pub mod gdi_shared {
                 DeleteObject(self.bmp as HGDIOBJ);
                 self.bmp = std::ptr::null_mut();
             }
+            if !self.mem_dc.is_null() {
+                DeleteDC(self.mem_dc);
+                self.mem_dc = std::ptr::null_mut();
+            }
             self.w = 0;
             self.h = 0;
         }
@@ -733,27 +757,31 @@ pub mod gdi_shared {
         where
             F: FnOnce(HDC),
         {
-            let mem = CreateCompatibleDC(hdc_screen);
-            if mem.is_null() {
-                return false;
+            if self.mem_dc.is_null() {
+                let dc = CreateCompatibleDC(hdc_screen);
+                if dc.is_null() {
+                    return false;
+                }
+                self.mem_dc = dc;
             }
             if self.bmp.is_null() || self.w != cw || self.h != ch {
-                self.clear();
+                if !self.bmp.is_null() {
+                    DeleteObject(self.bmp as HGDIOBJ);
+                    self.bmp = std::ptr::null_mut();
+                }
                 let fresh = CreateCompatibleBitmap(hdc_screen, cw, ch);
                 if fresh.is_null() {
-                    DeleteDC(mem);
                     return false;
                 }
                 self.bmp = fresh;
                 self.w = cw;
                 self.h = ch;
             }
-            let old_bmp = SelectObject(mem, self.bmp as HGDIOBJ);
-            SetBkMode(mem, 1 /* TRANSPARENT */);
-            draw(mem);
-            BitBlt(hdc_screen, 0, 0, cw, ch, mem, 0, 0, 0x00CC_0020 /* SRCCOPY */);
-            SelectObject(mem, old_bmp);
-            DeleteDC(mem);
+            let old_bmp = SelectObject(self.mem_dc, self.bmp as HGDIOBJ);
+            SetBkMode(self.mem_dc, 1 /* TRANSPARENT */);
+            draw(self.mem_dc);
+            BitBlt(hdc_screen, 0, 0, cw, ch, self.mem_dc, 0, 0, 0x00CC_0020 /* SRCCOPY */);
+            SelectObject(self.mem_dc, old_bmp);
             true
         }
     }
@@ -764,6 +792,24 @@ pub mod gdi_shared {
                 self.clear();
             }
         }
+    }
+
+    /// Returns `true` when `WM_SETTINGCHANGE` carries `lParam == "Environment"` (no work-area change).
+    pub unsafe fn is_wm_settingchange_env(wparam: usize, lparam: isize) -> bool {
+        if wparam != 0 || lparam == 0 {
+            return false;
+        }
+        const ENV_W: [u16; 11] = [
+            b'E' as u16, b'n' as u16, b'v' as u16, b'i' as u16, b'r' as u16, b'o' as u16,
+            b'n' as u16, b'm' as u16, b'e' as u16, b'n' as u16, b't' as u16,
+        ];
+        let ptr = lparam as *const u16;
+        for (i, &ch) in ENV_W.iter().enumerate() {
+            if (*ptr.add(i) | 0x20) != (ch | 0x20) {
+                return false;
+            }
+        }
+        *ptr.add(ENV_W.len()) == 0
     }
 
     #[repr(C)]
@@ -1162,6 +1208,29 @@ pub mod fs_win {
         all_ok
     }
 
+    /// Clear ReadOnly and remove a file or NTFS junction/reparse point (without following targets) with sharing-violation retry.
+    pub fn remove_file_clearing_readonly(path: &Path) -> std::io::Result<()> {
+        if is_reparse_point(path) {
+            return retry_io(|| fs::remove_dir(path).or_else(|_| fs::remove_file(path)));
+        }
+        clear_readonly_if_exists(path);
+        retry_io(|| fs::remove_file(path))
+    }
+
+    /// Safely remove a file, directory tree, or NTFS reparse point while clearing ReadOnly attributes and retrying transient locks.
+    pub fn remove_dir_all_clearing_readonly(path: &Path) -> std::io::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        if is_reparse_point(path) {
+            return retry_io(|| fs::remove_dir(path).or_else(|_| fs::remove_file(path)));
+        }
+        if !meta.is_dir() {
+            return remove_file_clearing_readonly(path);
+        }
+        clear_readonly_if_exists(path);
+        let _ = remove_dir_tree_clearing_readonly(path, None);
+        retry_io(|| fs::remove_dir(path))
+    }
+
     pub fn nvidia_root_grandparent(parent: &Path) -> Option<&Path> {
         parent.parent().filter(|g| {
             g.file_name()
@@ -1258,7 +1327,7 @@ pub mod fs_win {
     }
 }
 
-/// Shared Win32 window, GDI, DWM, and registry FFI helpers used by both `setup_rust` and `sfx_rust`.
+/// Shared Win32 window, GDI, DWM, and registry FFI helpers used by `setup_rust`.
 pub mod win_api {
     use std::ffi::c_void;
 
@@ -1296,6 +1365,7 @@ pub mod win_api {
         pub fn PostMessageW(hWnd: HWND, Msg: u32, wParam: usize, lParam: isize) -> i32;
         pub fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
         pub fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
+        fn ExitWindowsEx(uFlags: u32, dwReason: u32) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -1316,6 +1386,8 @@ pub mod win_api {
     extern "system" {
         pub fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
         pub fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> HANDLE;
+        fn GetCurrentProcess() -> HANDLE;
+        fn CloseHandle(hObject: HANDLE) -> i32;
     }
 
     #[link(name = "dwmapi")]
@@ -1325,6 +1397,16 @@ pub mod win_api {
 
     #[link(name = "advapi32")]
     extern "system" {
+        fn OpenProcessToken(ProcessHandle: HANDLE, DesiredAccess: u32, TokenHandle: *mut HANDLE) -> i32;
+        fn LookupPrivilegeValueW(lpSystemName: *const u16, lpName: *const u16, lpLuid: *mut u64) -> i32;
+        fn AdjustTokenPrivileges(
+            TokenHandle: HANDLE,
+            DisableAllPrivileges: i32,
+            NewState: *const c_void,
+            BufferLength: u32,
+            PreviousState: *mut c_void,
+            ReturnLength: *mut u32,
+        ) -> i32;
         fn RegOpenKeyExW(
             hKey: *mut c_void, lpSubKey: *const u16, ulOptions: u32,
             samDesired: u32, phkResult: *mut *mut c_void,
@@ -1368,6 +1450,52 @@ pub mod win_api {
         }
         let s = from_wide(&buf).trim().to_string();
         (!s.is_empty()).then_some(s)
+    }
+
+    /// Enable `SeShutdownPrivilege` and initiate a clean Windows reboot (`EWX_REBOOT`).
+    pub fn reboot_system_now() -> bool {
+        const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+        const TOKEN_QUERY: u32 = 0x0008;
+        const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+        const EWX_REBOOT: u32 = 0x0000_0002;
+
+        #[repr(C)]
+        struct LuidAndAttributes {
+            luid: u64,
+            attributes: u32,
+        }
+        #[repr(C)]
+        struct TokenPrivileges {
+            privilege_count: u32,
+            privileges: [LuidAndAttributes; 1],
+        }
+
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) != 0 {
+                let mut luid = 0u64;
+                let name = to_wide("SeShutdownPrivilege");
+                if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) != 0 {
+                    let tp = TokenPrivileges {
+                        privilege_count: 1,
+                        privileges: [LuidAndAttributes {
+                            luid,
+                            attributes: SE_PRIVILEGE_ENABLED,
+                        }],
+                    };
+                    AdjustTokenPrivileges(
+                        token,
+                        0,
+                        &tp as *const _ as *const c_void,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                }
+                CloseHandle(token);
+            }
+            ExitWindowsEx(EWX_REBOOT, 0x0002_0004 /* SHTDN_REASON_MAJOR_SOFTWARE | MINOR_INSTALLATION */) != 0
+        }
     }
 }
 
@@ -1457,6 +1585,9 @@ mod tests {
     fn cli_conflict_and_path_resolution_work_consistently() {
         for bad in [
             vec!["--clean".to_string(), "--uninstall".to_string()],
+            vec!["--no-clean".to_string(), "--uninstall".to_string()],
+            vec!["--clean".to_string(), "--no-clean".to_string()],
+            vec!["--clean".to_string(), "--upgrade".to_string()],
             vec!["--verify-installed".to_string(), "--uninstall".to_string()],
             vec!["--nvpi".to_string(), "--no-nvpi".to_string()],
             vec!["--validate-package".to_string(), "--dry-run".to_string()],
@@ -1466,6 +1597,11 @@ mod tests {
         }
         let ok = crate::cli::parse_cli_args(&["--silent".into(), "--clean".into(), "--nvpi".into()], true);
         assert!(!crate::cli::cli_has_conflict(&ok));
+        let upg = crate::cli::parse_cli_args(&["--silent".into(), "--no-clean".into()], true);
+        assert!(upg.no_clean && !upg.clean && upg.unknown.is_empty());
+        assert!(!crate::cli::cli_has_conflict(&upg));
+        let upg2 = crate::cli::parse_cli_args(&["--upgrade".into()], false);
+        assert!(upg2.no_clean && upg2.unknown.is_empty());
 
         let base = std::path::Path::new(r"C:\CallerWork");
         let resolved = crate::cli::resolve_forwarded_cli_paths(
@@ -1503,5 +1639,21 @@ mod tests {
             Some(std::path::PathBuf::from(r"C:\Program Files\VulkanRT\UninstallVulkanRT.exe"))
         );
         assert_eq!(crate::text::parse_exe_path_from_cmd("   "), None);
+    }
+
+    #[test]
+    fn fs_win_safe_remove_clears_readonly_without_error() {
+        let dir = std::env::temp_dir().join(format!("ofd_fswin_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ro_file = sub.join("readonly.txt");
+        std::fs::write(&ro_file, b"ro").unwrap();
+        let mut perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_file, perms).unwrap();
+
+        super::fs_win::remove_dir_all_clearing_readonly(&dir).unwrap();
+        assert!(!dir.exists(), "ReadOnly tree must be removed cleanly");
     }
 }

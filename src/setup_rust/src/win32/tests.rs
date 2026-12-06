@@ -46,6 +46,51 @@ fn dir_self_cleanup_removes_nested_dir_even_when_cwd_inside() {
     let still_there = target.exists() || parent.exists();
     let _ = fs::remove_dir_all(&parent);
     assert!(!still_there, "expected target and empty parent to be deleted cleanly");
+
+    // Verify `.ofd_sfx_unpack` marker is deleted cleanly when all siblings are gone
+    let parent2 = std::env::temp_dir().join(format!("ofd_marker_cleanup_{}", std::process::id()));
+    let target2 = parent2.join("621.47");
+    let _ = fs::remove_dir_all(&parent2);
+    fs::create_dir_all(&target2).unwrap();
+    fs::write(target2.join(".ofd_sfx_unpack"), b"1\n").unwrap();
+    fs::write(target2.join("sibling.tmp"), b"sib").unwrap();
+    schedule_dir_self_cleanup(&target2, true);
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while parent2.exists() && std::time::Instant::now() < deadline2 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let rem2 = parent2.exists();
+    let _ = fs::remove_dir_all(&parent2);
+    assert!(!rem2, "expected marker-last cleanup to remove marker and parent when unlocked");
+
+    // Verify `.ofd_sfx_unpack` stays on disk if a sibling file is still locked (cannot be wiped before sibling unlocks)
+    let parent3 = std::env::temp_dir().join(format!("ofd_marker_locked_{}", std::process::id()));
+    let target3 = parent3.join("621.47");
+    let _ = fs::remove_dir_all(&parent3);
+    fs::create_dir_all(&target3).unwrap();
+    fs::write(target3.join(".ofd_sfx_unpack"), b"1\n").unwrap();
+    let lock_path = target3.join("locked.tmp");
+    let lock_handle = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .share_mode(0) // Exclusive lock so cmd.exe cannot delete locked.tmp until handle drops
+            .open(&lock_path)
+            .unwrap()
+    };
+    schedule_dir_self_cleanup(&target3, true);
+    std::thread::sleep(std::time::Duration::from_millis(1600));
+    let marker_while_locked = target3.join(".ofd_sfx_unpack").is_file();
+    drop(lock_handle);
+    let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(7);
+    while parent3.exists() && std::time::Instant::now() < deadline3 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let rem3 = parent3.exists();
+    let _ = fs::remove_dir_all(&parent3);
+    assert!(marker_while_locked, "marker .ofd_sfx_unpack must remain while sibling file is still locked");
+    assert!(!rem3, "expected target3 + marker to finish cleanup once sibling unlocks");
 }
 
 #[test]

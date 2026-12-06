@@ -212,8 +212,14 @@ pub fn remove_phantom_nvidia_devices() -> usize {
 /// Remove dangling ROOT\NVMODULETRACKER or ROOT\NVVHCI virtual devices if present.
 pub fn remove_dangling_root_devices(prefixes: &[&str]) -> usize {
     let mut removed = 0usize;
+    let only_root_prefixes = !prefixes.is_empty()
+        && prefixes
+            .iter()
+            .all(|p| p.trim().to_ascii_uppercase().starts_with("ROOT\\"));
+    let root_w = only_root_prefixes.then(|| to_wide("ROOT"));
+    let enumerator_ptr = root_w.as_ref().map(|w| w.as_ptr()).unwrap_or(std::ptr::null());
     unsafe {
-        let devs = SetupDiGetClassDevsW(std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), DIGCF_ALLCLASSES);
+        let devs = SetupDiGetClassDevsW(std::ptr::null(), enumerator_ptr, std::ptr::null_mut(), DIGCF_ALLCLASSES);
         if devs.is_null() || devs as isize == -1 {
             return 0;
         }

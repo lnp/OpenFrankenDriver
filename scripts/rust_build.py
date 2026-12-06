@@ -1,4 +1,4 @@
-"""Rust binary compilation & content-hash engine caching (`setup.exe`, `sfx_stub.exe`)."""
+"""Rust binary compilation & content-hash engine caching (unified `setup.exe` + `uninstaller.exe`)."""
 
 import hashlib
 import os
@@ -39,13 +39,7 @@ def compute_engine_source_hash(repo_dir, package="open_franken_setup"):
         if os.path.isfile(p):
             files.append(p)
 
-    if pkg == "open_franken_sfx":
-        scan_dirs = [
-            os.path.join(ws_root, ".cargo"),
-            os.path.join(ws_root, "crates", "ofd_core"),
-            os.path.join(ws_root, "sfx_rust"),
-        ]
-    elif pkg == "open_franken_setup":
+    if pkg == "open_franken_setup":
         scan_dirs = [
             os.path.join(ws_root, ".cargo"),
             os.path.join(ws_root, "crates", "ofd_core"),
@@ -62,10 +56,9 @@ def compute_engine_source_hash(repo_dir, package="open_franken_setup"):
                     if fn.lower().endswith(_HASH_EXTS):
                         files.append(os.path.join(root, fn))
 
-    if pkg != "open_franken_sfx":
-        v12_pack = os.path.join(repo_dir, "data", "showcase_v12.bin")
-        if os.path.isfile(v12_pack):
-            files.append(v12_pack)
+    v12_pack = os.path.join(repo_dir, "data", "showcase_v12.bin")
+    if os.path.isfile(v12_pack):
+        files.append(v12_pack)
 
     for path in sorted(set(files)):
         rel = os.path.relpath(path, repo_dir).replace("\\", "/")
@@ -77,36 +70,28 @@ def compute_engine_source_hash(repo_dir, package="open_franken_setup"):
     return h.hexdigest()[:16]
 
 
-def get_engine_pair_hashes(repo_dir):
-    """Return `(setup_hash, sfx_hash)` for the current workspace."""
-    return (
-        compute_engine_source_hash(repo_dir, "open_franken_setup"),
-        compute_engine_source_hash(repo_dir, "open_franken_sfx"),
-    )
+def get_engine_hash(repo_dir):
+    """Return content hash for the unified `open_franken_setup` engine."""
+    return compute_engine_source_hash(repo_dir, "open_franken_setup")
 
 
 def _engine_tested_stamp_path(repo_dir, cache_dir=None):
     resolved_cache = os.path.abspath(cache_dir) if cache_dir else os.path.join(repo_dir, "build_cache")
-    sh, xh = get_engine_pair_hashes(repo_dir)
-    return os.path.join(resolved_cache, "engine", f".tested_{sh}_{xh}.stamp"), sh, xh
+    sh = get_engine_hash(repo_dir)
+    return os.path.join(resolved_cache, "engine", f".tested_{sh}.stamp"), sh
 
 
 def are_engines_cached_and_tested(repo_dir, cache_dir=None):
-    """Return True when both setup.exe and sfx_stub.exe are cached and tested for current sources."""
+    """Return True when setup.exe is cached and tested for current sources."""
     resolved_cache = os.path.abspath(cache_dir) if cache_dir else os.path.join(repo_dir, "build_cache")
-    stamp_path, sh, xh = _engine_tested_stamp_path(repo_dir, resolved_cache)
+    stamp_path, sh = _engine_tested_stamp_path(repo_dir, resolved_cache)
     setup_bin = os.path.join(resolved_cache, "engine", sh, "setup.exe")
-    sfx_bin = os.path.join(resolved_cache, "engine", xh, "sfx_stub.exe")
-    return (
-        os.path.isfile(stamp_path)
-        and os.path.isfile(setup_bin) and os.path.getsize(setup_bin) > 0
-        and os.path.isfile(sfx_bin) and os.path.getsize(sfx_bin) > 0
-    )
+    return os.path.isfile(stamp_path) and os.path.isfile(setup_bin) and os.path.getsize(setup_bin) > 0
 
 
 def mark_engines_tested(repo_dir, cache_dir=None):
-    """Write tested stamp for current `(setup_hash, sfx_hash)` pair inside engine cache."""
-    stamp_path, _, _ = _engine_tested_stamp_path(repo_dir, cache_dir)
+    """Write tested stamp for current setup engine hash inside engine cache."""
+    stamp_path, _ = _engine_tested_stamp_path(repo_dir, cache_dir)
     os.makedirs(os.path.dirname(stamp_path), exist_ok=True)
     with open(stamp_path, "w", encoding="utf-8") as f:
         f.write("ok\n")
@@ -215,7 +200,7 @@ def resolve_rust_binary(
         tmp = f"{cache_path}.{os.getpid()}.tmp"
         shutil.copy2(built, tmp)
         os.replace(tmp, cache_path)
-        _prune_old_engine_caches(cache_dir, set(get_engine_pair_hashes(repo_dir)))
+        _prune_old_engine_caches(cache_dir, get_engine_hash(repo_dir))
     return built
 
 
@@ -231,7 +216,7 @@ def build_and_install_rust_setup(
     prebuilt_engine_dir=None,
     rebuild_engine=False,
 ):
-    """Resolve/compile setup.exe, sign it, and place it into unpack_dir."""
+    """Resolve/compile clean setup.exe, sign it, and place it into unpack_dir/uninstaller.exe."""
     built_exe = resolve_rust_binary(
         repo_dir,
         "open_franken_setup",
@@ -242,10 +227,10 @@ def build_and_install_rust_setup(
         prebuilt_engine_dir=prebuilt_engine_dir,
         rebuild_engine=rebuild_engine,
     )
-    dst_exe = os.path.join(unpack_dir, "setup.exe")
+    dst_exe = os.path.join(unpack_dir, "uninstaller.exe")
     shutil.copy2(built_exe, dst_exe)
 
-    print("[*] Signing native setup.exe..." if offline else "[*] Signing native setup.exe with RFC3161 timestamp...")
+    print("[*] Signing clean native uninstaller.exe..." if offline else "[*] Signing clean native uninstaller.exe with RFC3161 timestamp...")
     signing.sign_with_timestamp(signtool, pfx_path, pfx_pass, dst_exe, timestamp_url, offline=offline)
 
 
@@ -267,7 +252,7 @@ def _pe_has_authenticode_sig(pe_bytes):
     return sec_rva != 0 or sec_sz != 0
 
 
-def build_rust_sfx_stub(
+def build_rust_ofb_stub(
     repo_dir,
     ver_str,
     offline=False,
@@ -275,12 +260,12 @@ def build_rust_sfx_stub(
     prebuilt_engine_dir=None,
     rebuild_engine=False,
 ):
-    """Resolve/compile open_franken_sfx in release mode and append OFD metadata."""
+    """Resolve unsigned setup.exe in release mode and append OFD ;!@OFD@!1 metadata."""
     built_exe = resolve_rust_binary(
         repo_dir,
-        "open_franken_sfx",
-        "sfx_stub.exe",
-        "sfx_rust",
+        "open_franken_setup",
+        "setup.exe",
+        "setup_rust",
         cache_dir=cache_dir,
         offline=offline,
         prebuilt_engine_dir=prebuilt_engine_dir,
@@ -290,8 +275,8 @@ def build_rust_sfx_stub(
         clean_pe = f.read()
     if _pe_has_authenticode_sig(clean_pe):
         raise RuntimeError(
-            f"sfx_stub.exe already contains an Authenticode signature ({built_exe}); "
-            "pass an unsigned sfx_stub.exe before attaching the 7z SFX overlay."
+            f"setup.exe already contains an Authenticode signature ({built_exe}); "
+            "pass an unsigned setup.exe before attaching the OFB1 overlay."
         )
 
     cfg = (
@@ -300,7 +285,7 @@ def build_rust_sfx_stub(
         f"install_dir=%SystemDrive%\\NVIDIA\\OpenFrankenDriver\\{ver_str}\r\n"
         ";!@OFD_END@!\r\n"
     ).encode("utf-8")
-    print(f"[+] Pure Rust SFX stub ready: PE={len(clean_pe)} bytes, Config={len(cfg)} bytes")
+    print(f"[+] Unified setup.exe PE base ready: PE={len(clean_pe)} bytes, Config={len(cfg)} bytes")
     return clean_pe + cfg
 
 
@@ -327,7 +312,7 @@ def _find_pe_end(head):
 
 
 def verify_sfx_overlay_structure(exe_path):
-    """Pure-Python PE-overlay structural verification of ;!@OFD@!1 block + 7z header (ignores .rdata)."""
+    """Pure-Python PE-overlay structural verification of ;!@OFD@!1 block + OFB1 header (ignores .rdata)."""
     head_limit = 16 * 1024 * 1024
     with open(exe_path, "rb") as f:
         data = f.read(head_limit)
@@ -340,7 +325,7 @@ def verify_sfx_overlay_structure(exe_path):
     meta_txt = overlay[start:end].decode("utf-8", errors="replace")
     if "version=" not in meta_txt or "install_dir=" not in meta_txt:
         raise RuntimeError(f"Incomplete ;!@OFD@!1 overlay metadata in {exe_path}: {meta_txt!r}")
-    seven_rel = overlay.find(b"7z\xbc\xaf'\x1c", end)
-    if seven_rel < 0:
-        raise RuntimeError(f"Missing 7z signature after ;!@OFD_END@! in {exe_path}")
-    return {"meta": meta_txt, "pe_end": pe_end, "archive_offset": pe_end + seven_rel}
+    ofb_rel = overlay.find(b"OFB1", end)
+    if ofb_rel < 0:
+        raise RuntimeError(f"Missing OFB1 magic after ;!@OFD_END@! in {exe_path}")
+    return {"meta": meta_txt, "pe_end": pe_end, "archive_offset": pe_end + ofb_rel}

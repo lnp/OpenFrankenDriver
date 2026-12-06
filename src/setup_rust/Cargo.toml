@@ -9,3 +9,5 @@ path = "src/main.rs"
 
 [dependencies]
 ofd_core = { path = "../crates/ofd_core" }
+brotli-decompressor = "5.0"
+crc32fast = "1.5"

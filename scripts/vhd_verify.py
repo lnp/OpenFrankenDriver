@@ -372,12 +372,11 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
     target_choices = [*sorted(VHD_PRESETS), "all"]
 
-    p_loc = sub.add_parser("local-headless", help="Run headless CLI + dry-run checks on setup.exe & sfx_stub.exe (requires Admin)")
+    p_loc = sub.add_parser("local-headless", help="Run headless CLI + dry-run checks on setup.exe and monolithic OFB1 EXE (requires Admin)")
     p_loc.add_argument("--setup-exe", help="Path to setup.exe")
-    p_loc.add_argument("--sfx-stub-exe", help="Path to sfx_stub.exe")
     p_loc.add_argument("--sfx-exe", help="Optional built monolithic OpenFrankenDriver*.exe to verify")
     p_loc.add_argument("--cache-dir", help="Persistent cache dir containing engine/<hash> builds")
-    p_loc.add_argument("--prebuilt-engine", help="Directory containing prebuilt setup.exe & sfx_stub.exe")
+    p_loc.add_argument("--prebuilt-engine", help="Directory containing prebuilt setup.exe")
 
     p_prep = sub.add_parser("prepare", help="Rollback delta VHD(s), stage installer + RunOnce in one step (requires Admin)")
     p_prep.add_argument("--target", choices=target_choices, default="win11")
@@ -409,7 +408,6 @@ def main(argv=None):
     if args.cmd == "local-headless":
         headless_kwargs = {
             "setup_exe": args.setup_exe,
-            "sfx_stub_exe": args.sfx_stub_exe,
             "built_sfx_exe": args.sfx_exe,
         }
         if args.cache_dir:

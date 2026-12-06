@@ -74,6 +74,16 @@ fn make_test_app_state(
             install_res: None,
             uninstall_res: None,
         })),
+        unpack_shared: None,
+        had_overlay_unpack: false,
+        unpack_active: false,
+        unpack_all_done: false,
+        unpack_pct: 0,
+        unpack_done_bytes: 0,
+        unpack_total_bytes: 0,
+        unpack_elapsed_ms: 0,
+        unpack_error: None,
+        unpack_crt_stage: 0,
         window_alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         should_reboot_on_exit: false,
         started_in_uninstall: false,
@@ -101,12 +111,16 @@ fn make_test_app_state(
 #[test]
 fn bold_stage_words_fit_60_cols_and_anvil_settles() {
     for word in [
-        "ЭТАП", "КОМПОНЕНТЫ", "УСТАНОВКА", "ГОТОВО", "ПОДГОТОВКА", "УДАЛЕНИЕ", "ОШИБКА",
-        "STAGE", "COMPONENTS", "INSTALLING", "COMPLETE", "PREPARING", "UNINSTALL", "ERROR",
+        "ЭТАП", "КОМПОНЕНТЫ", "УСТАНОВКА", "ГОТОВО", "ПОДГОТОВКА", "УДАЛЕНИЕ", "ОШИБКА", "РАСПАКОВКА",
+        "STAGE", "COMPONENTS", "INSTALLING", "COMPLETE", "PREPARING", "UNINSTALL", "ERROR", "UNPACKING",
     ] {
+        for ch in word.chars() {
+            assert!(bold_glyph_rows(ch).is_some(), "missing bold glyph for '{ch}' in '{word}'");
+        }
         let g = rasterize_bold_word(word);
         assert!(g.w > 0 && g.w <= MAX_STAGE_WORD_COLS, "{word} width {} exceeds 60", g.w);
     }
+    assert_eq!(screen_phase_mode(6), 1);
     assert_eq!(eval_anvil_impact(1.0, 11.0), 0);
     assert!(eval_anvil_impact(0.30, 11.0) > 8);
 }
@@ -576,6 +590,27 @@ fn component_availability_detects_missing_optional_dirs() {
 }
 
 #[test]
+fn component_availability_detects_from_ofb_toc() {
+    use crate::ofb_archive::{OfbFileEntry, OfbToc, GROUP_BOOTSTRAP, GROUP_CORE, GROUP_PHYSX, GROUP_VCPP};
+    let toc = OfbToc {
+        dirs: vec![],
+        files: vec![
+            OfbFileEntry { rel_path: "PhysX/physx_manifest.json".to_string(), size: 10, group: GROUP_BOOTSTRAP },
+            OfbFileEntry { rel_path: "Display.NVCPL/nvcplui.exe".to_string(), size: 100, group: GROUP_CORE },
+            OfbFileEntry { rel_path: "PhysX/PhysXCore.dll".to_string(), size: 200, group: GROUP_PHYSX },
+            OfbFileEntry { rel_path: "MSVCRT/vc_redist.x64.exe".to_string(), size: 300, group: GROUP_VCPP },
+        ],
+        chunks: vec![],
+    };
+    let avail = ComponentAvailability::detect_with_ofb_toc(&toc);
+    assert!(avail.nvcpl);
+    assert!(avail.physx);
+    assert!(avail.vcpp);
+    assert!(!avail.hdaudio);
+    assert!(!avail.nvpi);
+}
+
+#[test]
 fn current_crt_phase_tracks_nvcpl_and_step9_cleanly() {
     let meta = gpu::PackageMeta::default();
     let sys = gpu::detect_system_summary(&meta);
@@ -827,4 +862,220 @@ fn compute_window_pos_recenters_after_resolution_growth_unless_user_moved() {
     assert!(!super::should_skip_mid_install_display_bounce(false, false, Screen::Installing, 0));
     assert!(super::should_skip_mid_install_display_bounce(false, true, Screen::Installing, 0));
     assert!(!super::should_skip_mid_install_display_bounce(true, true, Screen::Installing, 0));
+}
+
+#[test]
+fn clean_checkbox_colors_and_foreign_warning_follow_state() {
+    let (border_ok, fill_ok, _, title_ok, sub_ok) = checkbox_row_colors(false, true, false, RowTone::CleanSafe);
+    assert_eq!(border_ok, COL_GREEN_DARK);
+    assert_eq!(fill_ok, COL_GREEN);
+    assert_eq!(title_ok, COL_TEXT);
+    assert_eq!(sub_ok, COL_MUTED);
+    let (border_ok_hov, _, _, _, _) = checkbox_row_colors(true, true, false, RowTone::CleanSafe);
+    assert_eq!(border_ok_hov, COL_GREEN);
+
+    let (border_bad, _, box_bad, title_bad, sub_bad) =
+        checkbox_row_colors(false, false, false, RowTone::DangerUnchecked);
+    assert_eq!(border_bad, COL_RED_HOVER);
+    assert_eq!(box_bad, COL_RED_HOVER);
+    assert_ne!(title_bad, COL_TEXT);
+    assert_ne!(sub_bad, COL_MUTED);
+
+    let mut sys = gpu::SystemSummary::default();
+    assert!(super::foreign_clean_warning_message(&sys).is_none());
+
+    sys.current_driver_version = Some("617.14".to_string());
+    sys.foreign_nvidia_detected = true;
+    let msg_ver = super::foreign_clean_warning_message(&sys).expect("warning expected for foreign driver");
+    assert!(msg_ver.contains("617.14"), "{msg_ver}");
+
+    sys.current_driver_version = None;
+    let msg_app = super::foreign_clean_warning_message(&sys).expect("warning expected for leftover NVIDIA App");
+    assert!(!msg_app.contains("None"), "{msg_app}");
+
+    sys.foreign_nvidia_detected = false;
+    sys.openfranken_installed_version = Some("621.47".to_string());
+    assert!(super::foreign_clean_warning_message(&sys).is_none());
+}
+
+#[test]
+fn crt_typewriter_flush_and_full_width_bottom_rows() {
+    extern "system" {
+        fn GetDC(hwnd: HWND) -> HDC;
+        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+    }
+
+    let meta = gpu::PackageMeta::default();
+    let sys = gpu::SystemSummary::default();
+    let now_ms = win32::tick_count();
+    let mut st = make_test_app_state(
+        PathBuf::from("."),
+        meta,
+        sys,
+        ComponentAvailability::default(),
+        Vec::new(),
+        now_ms,
+    );
+    st.crt_tab = 1;
+    st.screen = Screen::Done;
+    st.progress = 100;
+    let long_tokens: Vec<String> = (0..30).map(|i| format!("TOKEN_{i:02}_ABCDEFGH")).collect();
+    st.push_crt_tokens(&long_tokens, 5);
+    assert_eq!(st.crt_revealed_chars, 0);
+    st.flush_crt_typewriter();
+    assert_eq!(st.crt_revealed_chars, st.crt_stream.chars().count());
+
+    unsafe {
+        let scr_dc = GetDC(std::ptr::null_mut());
+        let mem = CreateCompatibleDC(scr_dc);
+        let bmp = CreateCompatibleBitmap(scr_dc, 284, 580);
+        let old = SelectObject(mem, bmp as HGDIOBJ);
+        SetBkMode(mem, TRANSPARENT);
+        paint_sidebar(mem, &mut st, 284, 580);
+        SelectObject(mem, old);
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), scr_dc);
+    }
+
+    assert!(st.crt_wrap_cache.len() >= 10, "expected multi-row wrapped log");
+    let top_row_len = st.crt_wrap_cache[0].len();
+    let near_bottom_len = st.crt_wrap_cache[st.crt_wrap_cache.len() - 2].len();
+    assert_eq!(
+        near_bottom_len, top_row_len,
+        "bottom CRT rows must wrap at full width without ghost-cat notch (top={top_row_len}, bottom={near_bottom_len})"
+    );
+}
+
+#[test]
+fn showcase_drag_cache_expires_for_live_animation() {
+    extern "system" {
+        fn GetDC(hwnd: HWND) -> HDC;
+        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+    }
+
+    let meta = gpu::PackageMeta::default();
+    let sys = gpu::SystemSummary::default();
+    let now_ms = win32::tick_count();
+    let slides = crate::slides::load_from_package(&PathBuf::from("."), 1);
+    if slides.is_empty() {
+        return;
+    }
+    let mut st = make_test_app_state(
+        PathBuf::from("."),
+        meta,
+        sys,
+        ComponentAvailability::default(),
+        slides,
+        now_ms.saturating_sub(5000),
+    );
+    st.screen = Screen::Installing;
+    st.swipe_active = true;
+    st.card_x = 24.0;
+    st.card_y = -12.0;
+
+    let img_box = RECT { left: 300, top: 46, right: 878, bottom: 494 };
+    unsafe {
+        let scr_dc = GetDC(std::ptr::null_mut());
+        let mem = CreateCompatibleDC(scr_dc);
+        let bmp = CreateCompatibleBitmap(scr_dc, 900, 580);
+        let old = SelectObject(mem, bmp as HGDIOBJ);
+        SetBkMode(mem, TRANSPARENT);
+
+        super::showcase_v12::paint_v12_showcase(mem, &mut st, img_box);
+        let t1 = st.showcase_dib.base_anim_ms;
+        assert!(t1 > 0, "expected initial base_anim_ms stamp while dragging");
+
+        // Simulating expired TTL (>= 25ms) forces re-render of live animated base frame even while dragging
+        st.showcase_dib.base_anim_ms = win32::tick_count().saturating_sub(40);
+        super::showcase_v12::paint_v12_showcase(mem, &mut st, img_box);
+        let t2 = st.showcase_dib.base_anim_ms;
+        assert!(t2 > t1.saturating_sub(40), "expected base_anim_ms refresh after TTL expiry during drag");
+
+        SelectObject(mem, old);
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), scr_dc);
+    }
+}
+
+#[test]
+fn unpack_stage_word_morphs_and_renders_sidebar_cleanly() {
+    use crate::ofb_archive::{OfbFileEntry, OfbToc, UnpackShared, GROUP_CORE, GROUP_PHYSX};
+    use std::sync::atomic::Ordering;
+
+    extern "system" {
+        fn GetDC(hwnd: HWND) -> HDC;
+        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+    }
+
+    let toc = OfbToc {
+        dirs: vec![],
+        files: vec![
+            OfbFileEntry { rel_path: "Display.Driver/nv_dispi.inf".into(), size: 1000, group: GROUP_CORE },
+            OfbFileEntry { rel_path: "PhysX/PhysXCore.dll".into(), size: 500, group: GROUP_PHYSX },
+        ],
+        chunks: vec![],
+    };
+    let shared = UnpackShared::from_toc(&toc);
+
+    let mut st = make_test_app_state(
+        PathBuf::from("."),
+        gpu::PackageMeta::default(),
+        gpu::SystemSummary::default(),
+        ComponentAvailability::default(),
+        Vec::new(),
+        1000,
+    );
+    st.unpack_shared = Some(Arc::clone(&shared));
+    st.had_overlay_unpack = true;
+    st.unpack_active = true;
+    st.unpack_total_bytes = shared.active_total_bytes();
+
+    // 1. Mid-unpack stays on Components with stage 6 active
+    shared.bytes_done.store(750, Ordering::Relaxed);
+    assert!(st.poll_unpack_state(1200));
+    assert!(st.unpack_active);
+    assert_eq!(st.unpack_pct, 50);
+
+    // 2. Render both CRT tabs while actively unpacking
+    unsafe {
+        let scr_dc = GetDC(std::ptr::null_mut());
+        let mem = CreateCompatibleDC(scr_dc);
+        let bmp = CreateCompatibleBitmap(scr_dc, 284, 580);
+        let old = SelectObject(mem, bmp as HGDIOBJ);
+        SetBkMode(mem, TRANSPARENT);
+        st.crt_tab = 0;
+        paint_sidebar(mem, &mut st, 284, 580);
+        st.screen = Screen::Installing;
+        st.crt_tab = 1;
+        paint_sidebar(mem, &mut st, 284, 580);
+        SelectObject(mem, old);
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), scr_dc);
+    }
+
+    // 3. On Installing, finishing Core morphs stage 6 -> 1 even before PhysX completes
+    shared.bytes_done.store(1000, Ordering::Relaxed);
+    shared.core_done.store(true, Ordering::Release);
+    assert!(st.poll_unpack_state(1400));
+    assert!(!st.unpack_active);
+    assert!(!st.unpack_all_done);
+    assert_eq!(st.morph_from_idx, 6);
+    assert_eq!(st.morph_to_idx, 1);
+    assert!(st.crt_stream.contains("OFB1:CORE.OK"), "got: {}", st.crt_stream);
+
+    // 4. Finishing all_done sets unpack_all_done + logs CRT token without duplicating CORE.OK
+    shared.bytes_done.store(1500, Ordering::Relaxed);
+    shared.total_ms.store(2100, Ordering::Relaxed);
+    shared.all_done.store(true, Ordering::Release);
+    assert!(st.poll_unpack_state(1600));
+    assert!(st.unpack_all_done);
+    assert_eq!(st.unpack_elapsed_ms, 2100);
+    assert!(st.crt_stream.contains("OFB1:UNPACK_OK[2.1s]"), "got: {}", st.crt_stream);
+    assert_eq!(st.crt_stream.matches("OFB1:CORE.OK").count(), 1);
 }

@@ -45,7 +45,7 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     let gap = st.s(4);
 
     draw_checkbox_row(
-        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::None, true, true, false,
+        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::None, true, true, RowTone::Normal,
         tr("Видеодрайвер NVIDIA (Display.Driver)", "NVIDIA Display Driver (Display.Driver)"),
         tr("Обязательный компонент: видеодрайвер, CUDA, Vulkan, DLSS, мутанты и Error 43", "Required: Display driver, CUDA, Vulkan, DLSS, mutants & Code 43 bypass"),
         f_row_t, f_row_s,
@@ -55,7 +55,7 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     let missing_msg = tr("Компонент отсутствует в этом пакете", "Component is not present in this package");
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkNvcpl,
-        st.avail.nvcpl && st.opts.install_nvcpl, !st.avail.nvcpl, false,
+        st.avail.nvcpl && st.opts.install_nvcpl, !st.avail.nvcpl, RowTone::Normal,
         tr("Классическая Панель управления (nvcplui.exe)", "Classic NVIDIA Control Panel (nvcplui.exe)"),
         if st.avail.nvcpl {
             tr("Автономная Win32-панель без Microsoft Store + ярлыки и контекстное меню", "Standalone Win32 panel without Microsoft Store + shortcuts & context menu")
@@ -78,7 +78,7 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     };
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkHdaudio,
-        st.avail.hdaudio && st.opts.install_hdaudio, !st.avail.hdaudio, false,
+        st.avail.hdaudio && st.opts.install_hdaudio, !st.avail.hdaudio, RowTone::Normal,
         &format!("{} ({})", tr("Аудиодрайвер NVIDIA HD Audio", "NVIDIA HD Audio Driver"), st.meta.hdaudio_version),
         &hda_sub,
         f_row_t, f_row_s,
@@ -87,7 +87,7 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
 
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkPhysx,
-        st.avail.physx && st.opts.install_physx, !st.avail.physx, false,
+        st.avail.physx && st.opts.install_physx, !st.avail.physx, RowTone::Normal,
         &format!("NVIDIA PhysX ({})", st.meta.physx_version),
         if st.avail.physx {
             tr("Игровой физический движок (32+64 реестр, снос старого MSI)", "Physics engine runtime (x86+x64 registry, cleans legacy MSI)")
@@ -109,7 +109,7 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     };
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkVcpp,
-        st.avail.vcpp && (vc_already_ok || st.opts.install_vcpp), vc_disabled, false,
+        st.avail.vcpp && (vc_already_ok || st.opts.install_vcpp), vc_disabled, RowTone::Normal,
         &format!("Visual C++ Runtime 2015–2022 ({})", st.meta.vcpp_version),
         vc_sub,
         f_row_t, f_row_s,
@@ -118,7 +118,7 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
 
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkNvpi,
-        st.avail.nvpi && st.opts.install_nvpi, !st.avail.nvpi, false,
+        st.avail.nvpi && st.opts.install_nvpi, !st.avail.nvpi, RowTone::Normal,
         &format!("NVIDIA Profile Inspector (v{})", st.meta.nvpi_version),
         if st.avail.nvpi {
             tr("Продвинутая настройка профилей игр и скрытых флагов (ярлык в Пуск -> NVIDIA)", "Advanced per-game profiles & hidden flags (Start Menu -> NVIDIA)")
@@ -131,16 +131,50 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
 
     fill_rect(hdc, RECT { left, top: y - st.s(6), right, bottom: y - st.s(5) }, COL_BORDER);
 
+    let foreign_nv = st.sys.has_foreign_nvidia();
+    let clean_tone = if st.opts.clean_install {
+        RowTone::CleanSafe
+    } else if foreign_nv {
+        RowTone::DangerUnchecked
+    } else {
+        RowTone::Normal
+    };
+    let clean_sub = if !st.opts.clean_install && foreign_nv {
+        match st.sys.current_driver_version.as_deref() {
+            Some(ver) => format!(
+                "{} ({ver}) — {}",
+                tr("Внимание: обнаружен сторонний драйвер NVIDIA", "Warning: third-party NVIDIA driver detected"),
+                tr("без очистки возможны конфликты служб!", "upgrading without Clean Install may leave conflicts!")
+            ),
+            None => tr(
+                "Внимание: найдены компоненты NVIDIA App / NVI2 — рекомендуется чистая установка!",
+                "Warning: NVIDIA App / NVI2 leftovers detected — Clean Install strongly recommended!",
+            )
+            .to_string(),
+        }
+    } else if st.opts.clean_install && foreign_nv {
+        tr(
+            "Рекомендуется при переходе со стороннего драйвера: удалит старые службы, ярлыки и кэши",
+            "Recommended when migrating from a 3rd-party driver: purges old services, shortcuts & caches",
+        )
+        .to_string()
+    } else {
+        tr(
+            "Полностью удалить прежний драйвер NVIDIA (в т.ч. официальный) и кэши",
+            "Purge previous NVIDIA driver packages (incl. official) and shader caches",
+        )
+        .to_string()
+    };
     draw_checkbox_row(
-        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkClean, st.opts.clean_install, false, true,
+        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkClean, st.opts.clean_install, false, clean_tone,
         tr("Чистая установка", "Clean Install"),
-        tr("Полностью удалить прежний драйвер NVIDIA (в т.ч. официальный) и кэши", "Purge previous NVIDIA driver packages (incl. official) and shader caches"),
+        &clean_sub,
         f_row_t, f_row_s,
     );
     y += rh + gap;
 
     draw_checkbox_row(
-        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkBlockWu, st.opts.block_wu, false, false,
+        hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkBlockWu, st.opts.block_wu, false, RowTone::Normal,
         tr("Запретить перезапись через Windows Update", "Block Windows Update Driver Overwrites"),
         tr("Блокирует автообновление драйвера Windows (наши сборки ставятся штатно)", "Stops Windows Update from overwriting mutant drivers (manual updates work)"),
         f_row_t, f_row_s,
