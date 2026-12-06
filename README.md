@@ -159,7 +159,8 @@
 
 ## Содействие проекту и обратная связь
 
-Если вашей видеокарты ещё нет в списке [поддерживаемых устройств](docs/SUPPORTED_DEVICES.md), откройте [Issue](https://github.com/lnp/OpenFrankenDriver/issues), приложите Hardware ID из Диспетчера устройств и скриншот GPU-Z — добавим поддержку в базу.
+- **Если вашей видеокарты ещё нет в [списке поддерживаемых](docs/SUPPORTED_DEVICES.md):** откройте [Issue](https://github.com/lnp/OpenFrankenDriver/issues), приложите скриншот **GPU-Z** и точный **Hardware ID** — его можно в один клик скопировать кнопкой **`Копировать лог`** в шапке установщика (строка `HWIDs: ...`) или взять из Диспетчера устройств.
+- **Если возникла ошибка при установке или в работе драйвера:** откройте [Issue](https://github.com/lnp/OpenFrankenDriver/issues) и вставьте лог из буфера обмена по кнопке **`Копировать лог`** в окне установщика *(или приложите файл `%ProgramData%\OpenFrankenDriver\setup.log`)*. Подробнее — в [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ---
 

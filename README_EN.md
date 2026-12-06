@@ -159,7 +159,8 @@ For a full release run (rebuilding Rust binaries without `--prebuilt-engine`, sy
 
 ## Contributing & Hardware Submissions
 
-If your mutant card is missing from [Supported Hardware](docs/SUPPORTED_DEVICES.md), open an [Issue](https://github.com/lnp/OpenFrankenDriver/issues) with its Hardware ID (from Device Manager) and a GPU-Z screenshot.
+- **If your mutant card is missing from [Supported Hardware](docs/SUPPORTED_DEVICES.md):** open an [Issue](https://github.com/lnp/OpenFrankenDriver/issues) with a **GPU-Z** screenshot and your exact **Hardware ID** — you can copy it in one click using the **`Copy log`** button in the installer header (`HWIDs: ...` line) or from Device Manager.
+- **If you encounter an install error or driver issue:** open an [Issue](https://github.com/lnp/OpenFrankenDriver/issues) and paste the log copied via the **`Copy log`** button in the installer window *(or attach `%ProgramData%\OpenFrankenDriver\setup.log`)*. See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) *(documentation in `docs/` is currently in Russian)*.
 
 ---
 
