@@ -1,11 +1,10 @@
 <div align="center">
 
+<a href="https://github.com/lnp/OpenFrankenDriver"><img src="assets/header.svg" alt="OpenFrankenDriver" width="100%"></a>
+
 [![Русский](https://img.shields.io/badge/Язык-Русский-1f883d?style=for-the-badge)](#)
 [![English](https://img.shields.io/badge/Language-English-0969da?style=for-the-badge)](README_EN.md)
 
-<br>
-
-<a href="https://github.com/lnp/OpenFrankenDriver"><img src="assets/header.svg" alt="OpenFrankenDriver" width="100%"></a>
 <br>
 
 **Открытый нативный драйвер NVIDIA с установщиком на Rust для мобильно-десктопных видеокарт-мутантов**  

@@ -1,11 +1,10 @@
 <div align="center">
 
+<a href="https://github.com/lnp/OpenFrankenDriver"><img src="assets/header.svg" alt="OpenFrankenDriver" width="100%"></a>
+
 [![Русский](https://img.shields.io/badge/Язык-Русский-1f883d?style=for-the-badge)](README.md)
 [![English](https://img.shields.io/badge/Language-English-0969da?style=for-the-badge)](#)
 
-<br>
-
-<a href="https://github.com/lnp/OpenFrankenDriver"><img src="assets/header.svg" alt="OpenFrankenDriver" width="100%"></a>
 <br>
 
 **Open-source native NVIDIA driver & pure-Rust installer for mobile-on-desktop mutant GPUs**  
