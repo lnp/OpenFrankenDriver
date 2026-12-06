@@ -64,8 +64,8 @@
 5. Через **~1.5 минуты** видеокарта заработает без Ошибки 43, а классическая **Панель управления NVIDIA** появится в контекстном меню рабочего стола, на рабочем столе и в меню «Пуск». Временная папка распаковки удаляется автоматически после завершения установки.
 
 > **CLI и логи:**
-> - Тихая установка: `OpenFrankenDriver_v2_Beta_621.47.exe --silent` (также `/s`, `/q`, `--clean`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=ru|en`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>`; возвращает код `3010`, если требуется перезагрузка).
-> - Проверка и автоматизация (`setup.exe`): `--dry-run` (симуляция в виртуальной ФС/реестре без изменений ОС), `--validate-package`, `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
+> - Тихая установка: `OpenFrankenDriver_v2_Beta_621.47.exe --silent` (также `-s`, `/s`, `/q`, `--clean`, `--no-clean` / `--upgrade`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=ru|en`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>`; возвращает код `3010`, если требуется перезагрузка).
+> - Проверка и автоматизация (единый `.exe` или распакованный `setup.exe`): `--verify` (проверка CRC32 оверлея `OFB1`), `--dry-run` (симуляция в виртуальной ФС/реестре без изменений ОС), `--validate-package`, `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
 > - Удаление: **Параметры -> Установленные приложения -> OpenFrankenDriver** или `"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` для тихого удаления).
 > - Лог установки: `%ProgramData%\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`, либо кнопка **`Копировать лог`** в окне установщика). Подробнее — в [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
@@ -134,7 +134,7 @@
 
 ### Способ 2: Полный релиз и ручная сборка
 
-Для полного релизного прогона (пересборка бинарников без `--prebuilt-engine`, обновление документации/SVG и проверка пакета) используйте [`scripts/release.py`](scripts/release.py), а пошаговые команды каждого этапа (`inject.py`, `makecat`, `signtool`, сборка Rust и упаковка `OFB1`) вынесены в единый справочник [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) и [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Для полного релизного прогона (пересборка бинарников без `--prebuilt-engine`, обновление документации/SVG и проверка пакета) используйте [`scripts/release.py`](scripts/release.py), а пошаговые команды ручной сборки (`inject.py`, `makecat`, `signtool`, `cargo build` и упаковка `OFB1` через `ofb_pack.py`) вынесены в единый справочник [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) и [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 

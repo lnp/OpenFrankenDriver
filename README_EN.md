@@ -64,8 +64,8 @@ NVIDIA's stock installer carries a 2000s-era COM legacy stack bundled with moder
 5. In **~1.5 minutes**, your mutant GPU initializes without Error 43, with the classic **NVIDIA Control Panel** added to your desktop context menu, Desktop, and Start Menu. The temporary unpack directory is removed automatically when setup exits (or on reboot via `MoveFileExW`).
 
 > **CLI & Logs:**
-> - Unattended install: `OpenFrankenDriver_v2_Beta_621.47.exe --silent` (`/s`, `/q`, `--clean`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=en|ru`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>` are also supported; exits with `3010` when a reboot is required).
-> - Diagnostics & automation (`setup.exe`): `--dry-run` (full virtual simulation with zero OS mutations), `--validate-package`, `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
+> - Unattended install: `OpenFrankenDriver_v2_Beta_621.47.exe --silent` (`-s`, `/s`, `/q`, `--clean`, `--no-clean` / `--upgrade`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=en|ru`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>` are also supported; exits with `3010` when a reboot is required).
+> - Diagnostics & automation (unified `.exe` or extracted `setup.exe`): `--verify` (`OFB1` CRC32 overlay check), `--dry-run` (full virtual simulation with zero OS mutations), `--validate-package`, `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
 > - Uninstall: **Settings -> Installed apps -> OpenFrankenDriver**, or `"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` for silent uninstall).
 > - Installer logs: `%ProgramData%\OpenFrankenDriver\setup.log` (fallback `%TEMP%\OpenFrankenDriver_setup.log`, or the **`Copy log`** button in setup UI). See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) *(documentation in `docs/` is currently in Russian)*.
 
@@ -134,7 +134,7 @@ You can build OpenFrankenDriver v2 cleanly from any official NVIDIA DCH WHQL ins
 
 ### Method 2: Full Release Pipeline & Manual Steps
 
-For a full release run (rebuilding Rust binaries without `--prebuilt-engine`, syncing docs/SVGs, and validating the package), use [`scripts/release.py`](scripts/release.py). Step-by-step manual commands (`inject.py`, `makecat`, `signtool`, Rust build, and `OFB1` packing) live in a single source of truth at [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) and [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For a full release run (rebuilding Rust binaries without `--prebuilt-engine`, syncing docs/SVGs, and validating the package), use [`scripts/release.py`](scripts/release.py). Step-by-step manual CLI commands (`inject.py`, `makecat`, `signtool`, `cargo build`, and `ofb_pack.py` for `OFB1`) live in a single source of truth at [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) and [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
