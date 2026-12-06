@@ -27,7 +27,7 @@
 [![NVIDIA Driver Version](https://img.shields.io/badge/NVIDIA-621.47%20WHQL-76B900?logo=nvidia)](https://www.nvidia.com)
 [![Anti-Cheat Ready](https://img.shields.io/badge/Anti--Cheat-EAC%20%7C%20BattlEye%20%7C%20Vanguard%20%7C%20VAC-success)](docs/ARCHITECTURE.md)
 [![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6?logo=windows)](docs/SUPPORTED_DEVICES.md)
-[![Linux](https://img.shields.io/badge/Linux-Ubuntu%2026.10%2B%20%7C%20RM1457588-E95420?logo=ubuntu&logoColor=white)](#linux)
+[![Linux](https://img.shields.io/badge/Linux-Ubuntu%2026.10%2B-E95420?logo=ubuntu&logoColor=white)](#linux)
 
 <br>
 
@@ -94,7 +94,7 @@ NVIDIA's stock installer carries a 2000s-era COM legacy stack bundled with moder
 ### Step-by-Step Setup (Ubuntu 26.10 & General Linux)
 
 1. **Install the official proprietary NVIDIA driver** via your distro's standard method (e.g. *Software & Updates -> Additional Drivers* or `ubuntu-drivers` on **Ubuntu 26.10**). **Do NOT reboot yet!**
-2. **Before rebooting**, create `/etc/modprobe.d/99-frankendriver.conf` and regenerate initramfs (the command automatically picks `dracut` on **Ubuntu 26.10** / Fedora or `update-initramfs` on older Ubuntu / Debian releases):
+2. **Before rebooting**, create `/etc/modprobe.d/99-frankendriver.conf` and regenerate initramfs (the command automatically picks `dracut` on **Ubuntu 26.10+** or `update-initramfs` on older Ubuntu / Debian releases):
    ```bash
    printf 'options nvidia_drm modeset=1\noptions nvidia_drm fbdev=1\noptions nvidia NVreg_PreserveVideoMemoryAllocations=1\noptions nvidia NVreg_RegistryDwords="RM1457588=1;"\n' | sudo tee /etc/modprobe.d/99-frankendriver.conf && if command -v dracut >/dev/null; then sudo dracut -f --regenerate-all; else sudo update-initramfs -u; fi
    ```

@@ -27,7 +27,7 @@
 [![NVIDIA Driver Version](https://img.shields.io/badge/NVIDIA-621.47%20WHQL-76B900?logo=nvidia)](https://www.nvidia.com)
 [![Anti-Cheat Ready](https://img.shields.io/badge/Anti--Cheat-EAC%20%7C%20BattlEye%20%7C%20Vanguard%20%7C%20VAC-success)](docs/ARCHITECTURE.md)
 [![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011%20(64--bit)-0078D6?logo=windows)](docs/SUPPORTED_DEVICES.md)
-[![Linux](https://img.shields.io/badge/Linux-Ubuntu%2026.10%2B%20%7C%20RM1457588-E95420?logo=ubuntu&logoColor=white)](#linux)
+[![Linux](https://img.shields.io/badge/Linux-Ubuntu%2026.10%2B-E95420?logo=ubuntu&logoColor=white)](#linux)
 
 <br>
 
@@ -94,7 +94,7 @@
 ### Пошаговая настройка (на примере Ubuntu 26.10)
 
 1. **Установите официальный проприетарный драйвер NVIDIA** стандартными средствами системы (*Программы и обновления -> Дополнительные драйверы* или `ubuntu-drivers`). **Сразу компьютер НЕ перезагружайте!**
-2. **Не перезагружая ПК**, откройте терминал, запишите конфиг `/etc/modprobe.d/99-frankendriver.conf` и пересоберите `initramfs` (одна команда автоматически выберет `dracut` для **Ubuntu 26.10** / Fedora либо `update-initramfs` для классических сборок Ubuntu / Debian):
+2. **Не перезагружая ПК**, откройте терминал, запишите конфиг `/etc/modprobe.d/99-frankendriver.conf` и пересоберите `initramfs` (одна команда автоматически выберет `dracut` для **Ubuntu 26.10+** либо `update-initramfs` для более ранних сборок Ubuntu / Debian):
    ```bash
    printf 'options nvidia_drm modeset=1\noptions nvidia_drm fbdev=1\noptions nvidia NVreg_PreserveVideoMemoryAllocations=1\noptions nvidia NVreg_RegistryDwords="RM1457588=1;"\n' | sudo tee /etc/modprobe.d/99-frankendriver.conf && if command -v dracut >/dev/null; then sudo dracut -f --regenerate-all; else sudo update-initramfs -u; fi
    ```
