@@ -148,18 +148,22 @@ fn nt_to_system_time(nt: NtTime) -> Option<std::time::SystemTime> {
     Some(std::time::SystemTime::from(nt))
 }
 
-fn apply_entry_times(file: &File, entry: &ArchiveEntry) {
+fn build_entry_times(entry: &ArchiveEntry) -> Option<FileTimes> {
     let mut file_times = FileTimes::new();
+    let mut any = false;
     if let Some(time) = nt_to_system_time(entry.access_date()) {
         file_times = file_times.set_accessed(time);
+        any = true;
     }
     if let Some(time) = nt_to_system_time(entry.last_modified_date()) {
         file_times = file_times.set_modified(time);
+        any = true;
     }
     if let Some(time) = nt_to_system_time(entry.creation_date()) {
         file_times = file_times.set_created(time);
+        any = true;
     }
-    let _ = file.set_times(file_times);
+    any.then_some(file_times)
 }
 
 fn check_free_disk_space(target_dir: &Path, required_bytes: u64) -> Result<(), String> {
@@ -272,10 +276,30 @@ pub fn extract_archive(
 
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     created_dirs.insert(meta.install_dir.clone());
-    let mut copy_buf = vec![0u8; 256 * 1024];
+    let mut copy_buf = vec![0u8; 1024 * 1024];
+    let mut prev_name = String::new();
     let mut cancelled = false;
 
-    ar.for_each_entries(|entry, reader| {
+    let (close_tx, close_rx) = std::sync::mpsc::sync_channel::<(File, Option<FileTimes>)>(64);
+    let close_rx = Arc::new(Mutex::new(close_rx));
+    let closer_count = (threads as usize).clamp(2, 8);
+    let mut closer_handles = Vec::with_capacity(closer_count);
+    for _ in 0..closer_count {
+        let rx = Arc::clone(&close_rx);
+        closer_handles.push(std::thread::spawn(move || loop {
+            let item = {
+                let Ok(guard) = rx.lock() else { break };
+                guard.recv()
+            };
+            let Ok((file, maybe_times)) = item else { break };
+            if let Some(times) = maybe_times {
+                let _ = file.set_times(times);
+            }
+            drop(file);
+        }));
+    }
+
+    let extract_res = ar.for_each_entries(|entry, reader| {
         if shared.cancel.load(Ordering::Relaxed) {
             cancelled = true;
             return Ok(false);
@@ -297,23 +321,20 @@ pub fn extract_archive(
         }
 
         let norm_name = entry.name().replace('/', "\\");
-        let prev_name = shared.current_file.lock().ok().map(|mut g| {
-            let prev = g.clone();
-            *g = norm_name.clone();
-            prev
-        });
-        if let Some(prev) = prev_name {
-            if !prev.is_empty() && prev != norm_name {
-                if let Ok(mut rec) = shared.recent_files.lock() {
-                    if rec.back().map(|s| s != &prev).unwrap_or(true) {
-                        rec.push_back(prev);
-                        while rec.len() > 2 {
-                            rec.pop_front();
-                        }
+        if !prev_name.is_empty() && prev_name != norm_name {
+            if let Ok(mut rec) = shared.recent_files.lock() {
+                if rec.back().map(|s| s != &prev_name).unwrap_or(true) {
+                    rec.push_back(std::mem::take(&mut prev_name));
+                    while rec.len() > 2 {
+                        rec.pop_front();
                     }
                 }
             }
         }
+        if let Ok(mut g) = shared.current_file.lock() {
+            *g = norm_name.clone();
+        }
+        prev_name = norm_name;
         if let Some(parent) = dest_path.parent() {
             if created_dirs.insert(parent.to_path_buf()) {
                 ensure_safe_subdir(parent).map_err(|msg| sevenz_turbo::Error::Other(msg.into()))?;
@@ -346,11 +367,20 @@ pub fn extract_archive(
             write_all_retry(&mut out, &copy_buf[..n])?;
             shared.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
         }
-        out.flush()?;
-        apply_entry_times(&out, entry);
+        let maybe_times = build_entry_times(entry);
+        if let Err(std::sync::mpsc::SendError((file, mt))) = close_tx.send((out, maybe_times)) {
+            if let Some(times) = mt {
+                let _ = file.set_times(times);
+            }
+        }
         Ok(true)
-    })
-    .map_err(|e| format!("{}: {e}", tr("Ошибка распаковки", "Extraction error")))?;
+    });
+
+    drop(close_tx);
+    for h in closer_handles {
+        let _ = h.join();
+    }
+    extract_res.map_err(|e| format!("{}: {e}", tr("Ошибка распаковки", "Extraction error")))?;
 
     if cancelled || shared.cancel.load(Ordering::Relaxed) {
         return Err(tr("Распаковка отменена пользователем.", "Extraction cancelled by user.").to_string());

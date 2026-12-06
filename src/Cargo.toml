@@ -19,3 +19,12 @@ strip = "symbols"
 
 [profile.release.package.open_franken_sfx]
 opt-level = 3
+
+[profile.release.package.sevenz-turbo]
+opt-level = 3
+
+[profile.release.package.lzma-turbo]
+opt-level = 3
+
+[profile.release.package.crc-turbo]
+opt-level = 3
