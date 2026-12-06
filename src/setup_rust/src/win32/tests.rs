@@ -86,3 +86,12 @@ fn devinstall_params_w_matches_win64_abi_size() {
         assert_eq!(std::mem::size_of::<super::ffi::SP_DEVINSTALL_PARAMS_W>(), 584);
     }
 }
+
+#[test]
+fn native_cert_store_error_and_missing_store_delete_are_safe() {
+    assert_eq!(delete_cert_from_machine_store("NonExistentStore_OFD_Test", "AABBCC"), Ok(0));
+    assert_eq!(delete_cert_from_machine_store("Root", "   "), Ok(0));
+    let err = import_cert_to_machine_store("Root", Path::new(r"C:\__ofd_nonexistent_cert__.cer"))
+        .expect_err("missing .cer must return Err");
+    assert!(err.contains("X.509"), "{err}");
+}

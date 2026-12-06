@@ -35,6 +35,7 @@ pub use process::run_hidden_timeout;
 pub use process::{
     is_service_running, run_hidden_timeout_with_ticks, schedule_dir_delete_on_reboot,
     schedule_dir_self_cleanup, start_service, stop_service, terminate_processes_by_name,
+    terminate_processes_by_names,
 };
 pub use registry::{
     reg_delete_tree, reg_delete_value, reg_ensure_key, reg_enum_subkeys, reg_key_exists,
@@ -214,7 +215,29 @@ unsafe fn cert_context_sha1(ctx: *const c_void) -> Option<String> {
     Some(format_upper_hex(&buf[..len as usize]))
 }
 
-fn read_cer_sha1_thumbprint(cer_path: &Path) -> Result<String, String> {
+struct CerFileHandles {
+    store: HANDLE,
+    msg: HANDLE,
+    ctx: *const c_void,
+}
+
+impl Drop for CerFileHandles {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ctx.is_null() {
+                CertFreeCertificateContext(self.ctx);
+            }
+            if !self.store.is_null() {
+                CertCloseStore(self.store, 0);
+            }
+            if !self.msg.is_null() {
+                CryptMsgClose(self.msg);
+            }
+        }
+    }
+}
+
+fn query_cer_file(cer_path: &Path) -> Result<CerFileHandles, String> {
     const CERT_QUERY_OBJECT_FILE: u32 = 1;
     const CERT_QUERY_CONTENT_FLAG_CERT: u32 = 1 << 1;
     const CERT_QUERY_FORMAT_FLAG_ALL: u32 = 0xE;
@@ -241,22 +264,143 @@ fn read_cer_sha1_thumbprint(cer_path: &Path) -> Result<String, String> {
             &mut ctx,
         )
     };
-    if ok == 0 {
+    let handles = CerFileHandles { store, msg, ctx };
+    if ok == 0 || handles.ctx.is_null() {
         return Err(format!("Invalid X.509 certificate file: {}", cer_path.display()));
     }
-    let hash = unsafe { cert_context_sha1(ctx) };
+    Ok(handles)
+}
+
+fn read_cer_sha1_thumbprint(cer_path: &Path) -> Result<String, String> {
+    let handles = query_cer_file(cer_path)?;
+    let hash = unsafe { cert_context_sha1(handles.ctx) };
+    hash.ok_or_else(|| format!("Failed reading SHA-1 thumbprint from {}", cer_path.display()))
+}
+
+const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10usize as *const c_void;
+const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 0x0002_0000;
+const CERT_STORE_OPEN_EXISTING_FLAG: u32 = 0x0000_4000;
+const CERT_STORE_ADD_REPLACE_EXISTING: u32 = 3;
+
+/// Import an X.509 certificate file into a LocalMachine certificate store (`Root`, `CA`, `TrustedPublisher`)
+/// natively via `crypt32.dll`. Returns `Ok(true)` if newly added or `Ok(false)` if an identical thumbprint
+/// was already present in that store (still refreshed with `CERT_STORE_ADD_REPLACE_EXISTING`).
+pub fn import_cert_to_machine_store(store_name: &str, cer_path: &Path) -> Result<bool, String> {
+    let handles = query_cer_file(cer_path)?;
+    let target_sha1 = unsafe { cert_context_sha1(handles.ctx) }
+        .ok_or_else(|| format!("Failed reading SHA-1 thumbprint from {}", cer_path.display()))?;
+
+    let w_store = to_wide(store_name);
+    let h_store = unsafe {
+        CertOpenStore(
+            CERT_STORE_PROV_SYSTEM_W,
+            0,
+            0,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE,
+            w_store.as_ptr() as *const c_void,
+        )
+    };
+    if h_store.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!("CertOpenStore(LocalMachine\\{store_name}) failed err={err}"));
+    }
+
+    let mut already_present = false;
     unsafe {
-        if !ctx.is_null() {
-            CertFreeCertificateContext(ctx);
-        }
-        if !store.is_null() {
-            CertCloseStore(store, 0);
-        }
-        if !msg.is_null() {
-            CryptMsgClose(msg);
+        let mut prev: *const c_void = std::ptr::null();
+        loop {
+            let cur = CertEnumCertificatesInStore(h_store, prev);
+            if cur.is_null() {
+                break;
+            }
+            if cert_context_sha1(cur).is_some_and(|h| h.eq_ignore_ascii_case(&target_sha1)) {
+                already_present = true;
+                CertFreeCertificateContext(cur);
+                break;
+            }
+            prev = cur;
         }
     }
-    hash.ok_or_else(|| format!("Failed reading SHA-1 thumbprint from {}", cer_path.display()))
+
+    let ok = unsafe {
+        CertAddCertificateContextToStore(
+            h_store,
+            handles.ctx,
+            CERT_STORE_ADD_REPLACE_EXISTING,
+            std::ptr::null_mut(),
+        )
+    };
+    let add_err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+    unsafe { CertCloseStore(h_store, 0); }
+    if ok == 0 {
+        return Err(format!("CertAddCertificateContextToStore(LocalMachine\\{store_name}) failed err={add_err}"));
+    }
+    log_line(&format!(
+        "CERT_STORE({store_name}): sha1={target_sha1} already_present={already_present} imported ok"
+    ));
+    Ok(!already_present)
+}
+
+/// Delete all certificates matching SHA-1 `thumbprint` from a LocalMachine certificate store via `crypt32.dll`.
+pub fn delete_cert_from_machine_store(store_name: &str, thumbprint: &str) -> Result<usize, String> {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let thumb = thumbprint.trim();
+    if thumb.is_empty() {
+        return Ok(0);
+    }
+    let w_store = to_wide(store_name);
+    let h_store = unsafe {
+        CertOpenStore(
+            CERT_STORE_PROV_SYSTEM_W,
+            0,
+            0,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_OPEN_EXISTING_FLAG,
+            w_store.as_ptr() as *const c_void,
+        )
+    };
+    if h_store.is_null() {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FILE_NOT_FOUND {
+            return Ok(0);
+        }
+        return Err(format!("CertOpenStore(LocalMachine\\{store_name}) failed err={err}"));
+    }
+
+    let mut deleted = 0usize;
+    'outer: loop {
+        let mut prev: *const c_void = std::ptr::null();
+        loop {
+            let cur = unsafe { CertEnumCertificatesInStore(h_store, prev) };
+            if cur.is_null() {
+                break 'outer;
+            }
+            let matched = unsafe { cert_context_sha1(cur) }
+                .is_some_and(|h| h.eq_ignore_ascii_case(thumb));
+            if matched {
+                let dup = unsafe { CertDuplicateCertificateContext(cur) };
+                unsafe { CertFreeCertificateContext(cur); }
+                if dup.is_null() {
+                    let err = unsafe { GetLastError() };
+                    unsafe { CertCloseStore(h_store, 0); }
+                    return Err(format!("CertDuplicateCertificateContext({store_name}) failed err={err}"));
+                }
+                if unsafe { CertDeleteCertificateFromStore(dup) } == 0 {
+                    let err = unsafe { GetLastError() };
+                    unsafe { CertCloseStore(h_store, 0); }
+                    return Err(format!("CertDeleteCertificateFromStore({store_name}) failed err={err}"));
+                }
+                deleted += 1;
+                // Restart store enumeration from NULL so deletion cannot invalidate iterator state.
+                continue 'outer;
+            }
+            prev = cur;
+        }
+    }
+    unsafe { CertCloseStore(h_store, 0); }
+    if deleted > 0 {
+        log_line(&format!("CERT_STORE({store_name}): deleted {deleted} cert(s) matching {thumb}"));
+    }
+    Ok(deleted)
 }
 
 fn collect_pkcs7_cert_sha1s(signed_file: &Path) -> Option<Vec<String>> {

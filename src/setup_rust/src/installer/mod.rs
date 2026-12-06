@@ -54,7 +54,6 @@ pub struct InstallReport {
 
 enum UndoOp {
     DeleteCert {
-        certutil: PathBuf,
         store: String,
         thumbprint: String,
     },
@@ -181,8 +180,8 @@ impl InstallTxn {
         ops.log_line("=== Transaction Rollback Started ===");
         while let Some(op) = self.undo_ops.pop() {
             match op {
-                UndoOp::DeleteCert { certutil, store, thumbprint } => {
-                    let _ = ops.run_hidden_timeout(&certutil, &["-delstore", &store, &thumbprint], 15_000);
+                UndoOp::DeleteCert { store, thumbprint } => {
+                    let _ = ops.delete_cert_from_store(&store, &thumbprint);
                 }
                 UndoOp::RestoreWuPolicySnapshot { prev_excl, prev_search } => {
                     cleanup::apply_wu_policy_snapshot(ops, Some(prev_excl), Some(prev_search));
@@ -312,29 +311,31 @@ fn push_dir_backup_undo(
     true
 }
 
-fn rollback_with_ngx<G: FnMut(&str)>(
+fn rollback_with_bg<G: FnMut(&str)>(
     ops: &dyn SystemOps,
     pnputil: &Path,
     txn: &mut InstallTxn,
     ngx_bg_task: &mut Option<crate::sys_ops::BgCmd>,
+    vcpp_bg_task: &mut Option<post_install::VcppBgTask>,
+    warnings: &mut Vec<String>,
     on_crt: &mut G,
 ) {
+    let _ = post_install::finish_vcpp_runtime_bg(vcpp_bg_task.take(), warnings);
     post_install::finish_ngx_update_bg(ops, ngx_bg_task.take(), on_crt);
     txn.rollback(ops, pnputil);
 }
 
-fn cleanup_rotated_certs(ops: &dyn SystemOps, certutil: &Path, old_thumb: &str, old_mask: u32) {
+fn cleanup_rotated_certs(ops: &dyn SystemOps, old_thumb: &str, old_mask: u32) {
     for (idx, store) in ["Root", "CA", "TrustedPublisher"].iter().enumerate() {
         if (old_mask & (1u32 << idx)) != 0 {
-            let _ = ops.run_hidden_timeout(certutil, &["-delstore", store, old_thumb], 15_000);
+            let _ = ops.delete_cert_from_store(store, old_thumb);
         }
     }
 }
 
 fn import_package_certs(
     ops: &dyn SystemOps,
-    certutil: &Path,
-    cer_str: &str,
+    cer_path: &Path,
     thumb_opt: Option<&str>,
     txn: &mut InstallTxn,
     pnputil: &Path,
@@ -345,48 +346,25 @@ fn import_package_certs(
     for (idx, store) in ["Root", "CA", "TrustedPublisher"].iter().enumerate() {
         let store = *store;
         let required = store != "CA";
-        let already_present = match thumb_opt {
-            Some(thumb) => matches!(
-                ops.run_hidden_timeout(certutil, &["-verifystore", store, thumb], 10_000),
-                Ok((0, _, false))
-            ),
-            None => true,
-        };
-        match ops.run_hidden_timeout(certutil, &["-addstore", "-f", store, cer_str], 15_000) {
-            Ok((0, _, false)) => {
+        match ops.import_cert_to_store(store, cer_path, thumb_opt) {
+            Ok(newly_added) => {
                 on_crt(&format!("CERT[{store}]=0x0"));
-                if !already_present {
+                if newly_added {
                     cert_added_mask |= 1u32 << idx;
                     if let Some(thumb) = thumb_opt {
                         txn.undo_ops.push(UndoOp::DeleteCert {
-                            certutil: certutil.to_path_buf(),
                             store: store.to_string(),
                             thumbprint: thumb.to_string(),
                         });
                     }
                 }
             }
-            Ok((_, _, true)) => {
-                on_crt(&format!("CERT[{store}]=TIMEOUT"));
-                let msg = format!("{}: certutil ({store}) timeout 15s", tr("Не удалось импортировать сертификат", "Certificate import failed"));
-                if required {
-                    txn.rollback(ops, pnputil);
-                    return Err(msg);
-                }
-                warnings.push(msg);
-            }
-            Ok((rc, out, false)) => {
-                on_crt(&format!("CERT[{store}]=ERR({rc})"));
-                let msg = format!("{} ({store}, rc={rc}): {}", tr("Не удалось импортировать сертификат", "Certificate import failed"), out.trim());
-                if required {
-                    txn.rollback(ops, pnputil);
-                    return Err(msg);
-                }
-                warnings.push(msg);
-            }
             Err(e) => {
-                on_crt(&format!("CERT[{store}]=FAIL"));
-                let msg = format!("certutil ({store}): {e}");
+                on_crt(&format!("CERT[{store}]=ERR"));
+                let msg = format!(
+                    "{} ({store}): {e}",
+                    tr("Не удалось импортировать сертификат", "Certificate import failed")
+                );
                 if required {
                     txn.rollback(ops, pnputil);
                     return Err(msg);
@@ -561,15 +539,12 @@ where
     on_progress(5, tr("[1/10] Подготовка системы и остановка служб...", "[1/10] Preparing system & stopping active services..."));
     cleanup::stop_processes_and_services_pre_stage(ops, meta, opts.clean_install, &mut on_crt);
 
-    // Step 2: Import validated FrankenDriver.cer into Root, CA, TrustedPublisher
+    // Step 2: Import validated FrankenDriver.cer natively via crypt32 into Root, CA, TrustedPublisher
     on_progress(12, tr("[2/10] Импорт сертификата подписи каталога...", "[2/10] Importing catalog signing certificate..."));
-    let certutil = sys32.join("certutil.exe");
-    let cer_str = cer.to_string_lossy().into_owned();
     let thumb_opt = cert_thumbprint.as_deref().filter(|t| !t.is_empty());
     let cert_added_mask = import_package_certs(
         ops,
-        &certutil,
-        &cer_str,
+        &cer,
         thumb_opt,
         &mut txn,
         &pnputil,
@@ -928,13 +903,14 @@ where
     }
 
     // Step 8: NVIDIA PhysX (files + WOW6432Node & Native64 registry + PATH)
+    let mut vcpp_bg_task: Option<post_install::VcppBgTask> = None;
     if opts.install_physx && ops.path_is_file(&pkg_root.join("PhysX").join("physx_manifest.json")) {
         on_progress(75, tr("[8/10] Установка NVIDIA PhysX (32+64 реестр)...", "[8/10] Installing NVIDIA PhysX (x86+x64 registry)..."));
         on_crt("PHX.UNINST:OLD_MSI");
         let (phx_cnt, phx_msi_reboot) = match physx_manifest::install_with_ops(ops, pkg_root) {
             Ok(c) => c,
             Err(e) => {
-                rollback_with_ngx(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut on_crt);
+                rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
                 return Err(e);
             }
         };
@@ -947,28 +923,23 @@ where
         on_crt(&format!("PHX.REG:x86+x64+PATH[{}]", meta.physx_version));
     }
 
+    // Overlap VC++ x64 install (post-PhysX so it never collides with PhysX MSI uninstall) with NVPI + WU policy.
+    // Await VC++ x64 before Display.NVCPL starts NVDisplay.ContainerLocalSystem, then overlap VC++ x86 with NVCPL + ARP.
+    if opts.install_vcpp {
+        on_crt(&format!("VC++.CHK:{}", meta.vcpp_version));
+        vcpp_bg_task = post_install::spawn_vcpp_runtime_bg(ops, pkg_root, &meta.vcpp_x64_exe, sys.vc_x64_ok, meta);
+    }
+
     // Optional: NVIDIA Profile Inspector + Start Menu shortcut under NVIDIA Corporation
     if opts.install_nvpi && ops.path_is_file(&pkg_root.join("NVProfileInspector").join("nvidiaProfileInspector.exe")) {
         on_progress(83, tr("Установка NVIDIA Profile Inspector...", "Installing NVIDIA Profile Inspector..."));
         let nvpi_dst = ops.program_files_64().join("NVIDIA Corporation").join("Profile Inspector");
         push_dir_backup_undo(ops, &nvpi_dst, "nvidiaProfileInspector.exe", "ofd_nvpi_bak", &mut txn);
         if let Err(e) = install_nvpi_tool_with_ops(ops, pkg_root, meta, &mut on_crt) {
-            rollback_with_ngx(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut on_crt);
+            rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
             return Err(e);
         }
         installed.push(format!("NVIDIA Profile Inspector v{}", meta.nvpi_version));
-    }
-
-    // Step 9: Visual C++ Runtime + Windows Update driver policy + ARP registration
-    if opts.install_vcpp && (!sys.vc_x64_ok || !sys.vc_x86_ok) {
-        on_progress(86, tr("[9/10] Установка Visual C++ Runtime...", "[9/10] Installing Visual C++ Runtime..."));
-    }
-    if opts.install_vcpp {
-        on_crt(&format!("VC++.CHK:{}", meta.vcpp_version));
-        if post_install::install_vcpp_runtimes(ops, pkg_root, meta, sys, &mut warnings) {
-            reboot_required = true;
-        }
-        on_crt("VC++.DONE[OK]");
     }
 
     let app_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);
@@ -1021,13 +992,23 @@ where
         on_crt("POLICY:WU_DRV_BLOCK=0");
     }
 
-    // Step 9: Deploy Classic Win32 NVIDIA Control Panel strictly before finalizing ARP / uninstaller.exe
-    // so an NVCPL failure rolls back cleanly without clobbering an existing installation's uninstaller/ARP.
+    // Step 9: Finish VC++ x64 before NVCPL/Container, overlap VC++ x86 (serializing Burn/MSI mutex after x64),
+    // then deploy Classic Win32 NVIDIA Control Panel strictly before finalizing ARP / uninstaller.exe.
+    if opts.install_vcpp && (vcpp_bg_task.is_some() || !sys.vc_x86_ok) {
+        on_progress(86, tr("[9/10] Установка Visual C++ Runtime...", "[9/10] Installing Visual C++ Runtime..."));
+    }
+    if post_install::finish_vcpp_runtime_bg(vcpp_bg_task.take(), &mut warnings) {
+        reboot_required = true;
+    }
+    if opts.install_vcpp {
+        vcpp_bg_task = post_install::spawn_vcpp_runtime_bg(ops, pkg_root, &meta.vcpp_x86_exe, sys.vc_x86_ok, meta);
+    }
+
     if opts.install_nvcpl && ops.path_is_dir(&pkg_root.join("Display.NVCPL")) {
         on_progress(90, tr("[9/10] Установка классической Панели управления NVIDIA...", "[9/10] Installing classic NVIDIA Control Panel..."));
         let nvcpl_src = pkg_root.join("Display.NVCPL");
         if let Err(e) = validate_nvcpl_required_files(ops, &nvcpl_src, meta) {
-            rollback_with_ngx(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut on_crt);
+            rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
             return Err(e);
         }
         let nvcpl_dst = ops.program_files_64().join("NVIDIA Corporation").join("Control Panel Client");
@@ -1042,7 +1023,7 @@ where
             ));
         }
         if let Err(e) = install_win32_nvcpl_with_ops(ops, pkg_root, meta, &mut on_crt) {
-            rollback_with_ngx(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut on_crt);
+            rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
             return Err(e);
         }
         installed.push(tr("Панель управления NVIDIA (Win32)", "NVIDIA Control Panel (Win32)").to_string());
@@ -1069,18 +1050,24 @@ where
         cert_thumbprint.as_deref(),
         Some(effective_cert_mask),
     ) {
-        rollback_with_ngx(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut on_crt);
+        rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
         return Err(e);
     }
     on_crt("UNINST.COPY:uninstaller.exe");
     on_crt("ARP.REG:OpenFrankenDriver");
 
+    if post_install::finish_vcpp_runtime_bg(vcpp_bg_task.take(), &mut warnings) {
+        reboot_required = true;
+    }
+    if opts.install_vcpp {
+        on_crt("VC++.DONE[OK]");
+    }
     post_install::finish_ngx_update_bg(ops, ngx_bg_task.take(), &mut on_crt);
     txn.commit(ops);
     if had_existing_ofd {
         if let (Some(pt), Some(pm)) = (prev_cert_thumb.as_deref(), prev_cert_mask) {
             if pm != 0 && !pt.is_empty() && !cert_thumbprint.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(pt)) {
-                cleanup_rotated_certs(ops, &certutil, pt, pm);
+                cleanup_rotated_certs(ops, pt, pm);
             }
         }
     }

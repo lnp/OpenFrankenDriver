@@ -40,9 +40,7 @@ pub(crate) fn remove_subdirs(ops: &dyn SystemOps, base: &Path, subs: &[&str]) {
 }
 
 pub(crate) fn stop_nv_user_tools(ops: &dyn SystemOps) {
-    ops.terminate_processes_by_name("nvcplui.exe");
-    ops.terminate_processes_by_name("NvGpuUtilization.exe");
-    ops.terminate_processes_by_name("nvidiaProfileInspector.exe");
+    ops.terminate_processes_by_names(&["nvcplui.exe", "NvGpuUtilization.exe", "nvidiaProfileInspector.exe"]);
 }
 
 pub(crate) fn stop_nv_cpl_and_container_services(ops: &dyn SystemOps) {
@@ -68,14 +66,13 @@ pub(crate) fn stop_services_and_processes_from_meta(ops: &dyn SystemOps, meta: &
         }
     }
     if meta.clean_processes.is_empty() {
-        ops.terminate_processes_by_name("nvcontainer.exe");
+        ops.terminate_processes_by_names(&["nvcontainer.exe"]);
     } else {
-        for proc_name in &meta.clean_processes {
-            ops.terminate_processes_by_name(proc_name);
+        let mut procs: Vec<&str> = meta.clean_processes.iter().map(String::as_str).collect();
+        if !procs.iter().any(|p| p.eq_ignore_ascii_case("nvcontainer.exe")) {
+            procs.push("nvcontainer.exe");
         }
-        if !meta.clean_processes.iter().any(|p| p.eq_ignore_ascii_case("nvcontainer.exe")) {
-            ops.terminate_processes_by_name("nvcontainer.exe");
-        }
+        ops.terminate_processes_by_names(&procs);
     }
 }
 

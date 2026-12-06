@@ -373,4 +373,19 @@ extern "system" {
     ) -> i32;
     pub(super) fn CertCloseStore(hCertStore: HANDLE, dwFlags: u32) -> i32;
     pub(super) fn CryptMsgClose(hCryptMsg: HANDLE) -> i32;
+    pub(super) fn CertOpenStore(
+        lpszStoreProvider: *const c_void,
+        dwEncodingType: u32,
+        hCryptProv: usize,
+        dwFlags: u32,
+        pvPara: *const c_void,
+    ) -> HANDLE;
+    pub(super) fn CertAddCertificateContextToStore(
+        hCertStore: HANDLE,
+        pCertContext: *const c_void,
+        dwAddDisposition: u32,
+        ppStoreContext: *mut *const c_void,
+    ) -> i32;
+    pub(super) fn CertDuplicateCertificateContext(pCertContext: *const c_void) -> *const c_void;
+    pub(super) fn CertDeleteCertificateFromStore(pCertContext: *const c_void) -> i32;
 }

@@ -279,7 +279,7 @@ pub fn stop_service(name: &str, timeout_ms: u64) {
                             log_line(&format!("Warning: stop_service({name}) timed out after {timeout_ms}ms (state={state})"));
                             break;
                         }
-                        _ => std::thread::sleep(std::time::Duration::from_millis(150)),
+                        _ => std::thread::sleep(std::time::Duration::from_millis(50)),
                     }
                 }
             }
@@ -339,7 +339,7 @@ pub fn start_service(name: &str, timeout_ms: u64) -> bool {
                     log_line(&format!("Warning: start_service({name}) timed out after {timeout_ms}ms (last_err={last_err})"));
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::thread::sleep(std::time::Duration::from_millis(80));
             }
             CloseServiceHandle(svc);
         } else {
@@ -380,7 +380,11 @@ pub fn is_service_running(name: &str) -> bool {
     }
 }
 
-pub fn terminate_processes_by_name(exe_name: &str) {
+/// Terminate all running processes whose executable filename matches any entry in `exe_names` in one snapshot pass.
+pub fn terminate_processes_by_names(exe_names: &[&str]) {
+    if exe_names.is_empty() {
+        return;
+    }
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap.is_null() || snap as isize == -1 {
@@ -391,7 +395,7 @@ pub fn terminate_processes_by_name(exe_name: &str) {
         if Process32FirstW(snap, &mut pe) != 0 {
             loop {
                 let name = from_wide(&pe.sz_exe_file);
-                if name.eq_ignore_ascii_case(exe_name) {
+                if exe_names.iter().any(|target| name.eq_ignore_ascii_case(target)) {
                     let hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pe.th32_process_id);
                     if !hp.is_null() {
                         TerminateProcess(hp, 0);
@@ -406,6 +410,10 @@ pub fn terminate_processes_by_name(exe_name: &str) {
         }
         CloseHandle(snap);
     }
+}
+
+pub fn terminate_processes_by_name(exe_name: &str) {
+    terminate_processes_by_names(&[exe_name]);
 }
 
 /// Best-effort immediate removal of everything inside `dir` (except locked running EXE),

@@ -44,18 +44,13 @@ fn aborts_in_safe_mode_without_side_effects() {
 }
 
 #[test]
-fn certutil_root_failure_aborts_before_stage() {
+fn native_cert_root_failure_aborts_before_stage() {
     let ops = VirtualOps::new_empty();
     let (root, meta, sys) = make_pkg(&ops);
-    *ops.cmd_hook.borrow_mut() = Box::new(|exe, args, _| {
-        if exe.to_string_lossy().ends_with("certutil.exe") && args.contains(&"Root") {
-            return Ok((5, "Denied".to_string(), false));
-        }
-        Ok((0, String::new(), false))
-    });
+    *ops.cert_fail_store.borrow_mut() = Some(("Root".to_string(), "CertOpenStore failed err=5".to_string()));
     let err = run_install_with_ops(&ops, &root, &meta, &sys, &InstallOptions::default(), |_, _| {}, |_| {})
-        .expect_err("certutil failure must abort");
-    assert!(err.contains("rc=5"));
+        .expect_err("Root cert import failure must abort");
+    assert!(err.contains("err=5"));
     assert!(!ops.reg_key_exists(ARP_KEY_PATH, RegView::Native64));
 }
 
@@ -500,14 +495,12 @@ fn disabled_secondary_gpu_code_22_does_not_fail_install() {
 
 #[test]
 fn rollback_deletes_newly_imported_cert_preserves_upgrade_nvcpl_and_clean_preserves_cuda() {
-    // 1. Newly imported cert is deleted via certutil -delstore when Step 4 staging fails
+    // 1. Newly imported cert is deleted natively when Step 4 staging fails
     let ops = VirtualOps::new_empty();
+    ops.cert_preexisting.set(false);
     let (root, meta, sys) = make_pkg(&ops);
     *ops.cmd_hook.borrow_mut() = Box::new(|exe, args, _| {
         let name = exe.to_string_lossy().to_ascii_lowercase();
-        if name.ends_with("certutil.exe") && args.first() == Some(&"-verifystore") {
-            return Ok((1, "not found".to_string(), false));
-        }
         if name.ends_with("pnputil.exe") && args.contains(&"/add-driver") {
             return Ok((2, "stage failure".to_string(), false));
         }
@@ -516,8 +509,9 @@ fn rollback_deletes_newly_imported_cert_preserves_upgrade_nvcpl_and_clean_preser
     let _ = run_install_with_ops(&ops, &root, &meta, &sys, &InstallOptions::default(), |_, _| {}, |_| {})
         .expect_err("Step 4 stage failure must trigger rollback");
     let tr = ops.trace.borrow().join("\n");
-    assert!(tr.contains(r#""-delstore", "Root""#), "{tr}");
-    assert!(tr.contains(r#""-delstore", "TrustedPublisher""#), "{tr}");
+    assert!(tr.contains("CERT_DEL Root 0000000000000000000000000000000000000000"), "{tr}");
+    assert!(tr.contains("CERT_DEL TrustedPublisher 0000000000000000000000000000000000000000"), "{tr}");
+    assert!(ops.cert_stores.borrow().is_empty());
 
     // 2. Late Step 9 NVCPL failure on upgrade preserves existing Control Panel Client and ARP Prev* WU snapshot
     let ops_upg = VirtualOps::new_empty();
@@ -1181,9 +1175,9 @@ fn stage1_clean_ordering_purge3010_259_and_upgrade_nvpi_cert_rotation() {
     opts4.install_hdaudio = false;
     run_install_with_ops(&ops4, &root4, &meta4, &sys4, &opts4, |_, _| {}, |_| {}).unwrap();
     let tr4 = ops4.trace.borrow();
-    assert!(tr4.iter().any(|t| t.contains("-delstore") && t.contains("Root") && t.contains("OLDTHUMB123")));
-    assert!(tr4.iter().any(|t| t.contains("-delstore") && t.contains("TrustedPublisher") && t.contains("OLDTHUMB123")));
-    assert!(!tr4.iter().any(|t| t.contains("-delstore") && t.contains("CA") && t.contains("OLDTHUMB123")));
+    assert!(tr4.iter().any(|t| t == "CERT_DEL Root OLDTHUMB123"));
+    assert!(tr4.iter().any(|t| t == "CERT_DEL TrustedPublisher OLDTHUMB123"));
+    assert!(!tr4.iter().any(|t| t.contains("CERT_DEL CA OLDTHUMB123")));
 }
 
 #[test]
@@ -1271,4 +1265,47 @@ fn upgrade_prevalidates_nvcpl_before_svc_stop_and_creates_nested_subdirs() {
         .expect("Upgrade install with nested NVCPL/NVPI paths should succeed");
     assert!(ops2.path_is_file(Path::new(r"C:\Program Files\NVIDIA Corporation\Control Panel Client\en-US\nvcplui.exe.mui")));
     assert!(ops2.path_is_file(Path::new(r"C:\Program Files\NVIDIA Corporation\Profile Inspector\profiles\Default.nip")));
+}
+
+#[test]
+fn vcpp_overlap_runs_x64_before_nvcpl_x86_and_computes_partial_cert_mask() {
+    let ops = VirtualOps::new_empty();
+    ops.cert_preexisting.set(false);
+    ops.cert_stores
+        .borrow_mut()
+        .insert(("root".to_string(), "0000000000000000000000000000000000000000".to_string()));
+    let (root, mut meta, mut sys) = make_pkg(&ops);
+    meta.vcpp_x64_exe = "VC_redist.x64.exe".to_string();
+    meta.vcpp_x86_exe = "VC_redist.x86.exe".to_string();
+    sys.vc_x64_ok = false;
+    sys.vc_x86_ok = false;
+    ops.seed_file(&root.join("MSVCRT").join(&meta.vcpp_x64_exe), b"MZ");
+    ops.seed_file(&root.join("MSVCRT").join(&meta.vcpp_x86_exe), b"MZ");
+    for f in &meta.display_verify_files {
+        ops.seed_file(&ops.system_directory().join(f), b"verified");
+    }
+
+    *ops.cmd_hook.borrow_mut() = Box::new(|exe, _args, _| {
+        let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.eq_ignore_ascii_case("VC_redist.x86.exe") {
+            return Ok((3010, String::new(), false));
+        }
+        Ok((0, String::new(), false))
+    });
+
+    let mut opts = InstallOptions::default();
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    let rep = run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect("install with missing VC++ x64 & x86 should succeed");
+    assert!(rep.reboot_required, "x86 rc=3010 must propagate reboot_required");
+    // Root was already present -> CertAddedMask keeps CA (bit 1) | TrustedPublisher (bit 2) = 0b110 (6)
+    assert_eq!(ops.reg_read_dword(ARP_KEY_PATH, "CertAddedMask", RegView::Native64), Some(6));
+
+    let tr = ops.trace.borrow();
+    let idx_x64 = tr.iter().position(|t| t.contains("VC_redist.x64.exe")).expect("x64 ran");
+    let idx_nvcpl = tr.iter().position(|t| t.contains("Control Panel Client\\nvcplui.exe")).expect("nvcpl copied");
+    let idx_x86 = tr.iter().position(|t| t.contains("VC_redist.x86.exe")).expect("x86 ran");
+    assert!(idx_x64 < idx_nvcpl, "VC++ x64 must spawn/complete before NVCPL starts container");
+    assert!(idx_x64 < idx_x86, "VC++ x64 must finish before VC++ x86 spawns");
 }

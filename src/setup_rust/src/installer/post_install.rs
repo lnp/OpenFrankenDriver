@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::gpu::{PackageMeta, SystemSummary};
+use crate::gpu::PackageMeta;
 use crate::i18n::tr;
 use crate::sys_ops::{ARP_KEY_PATH, SystemOps};
 use crate::win32::{self, RegView};
@@ -67,7 +67,7 @@ pub(super) fn configure_ngx_core<G: FnMut(&str)>(
 
     let updater = dir.join("nvngx_update.exe");
     let bg_task = if ops.path_is_file(&updater) {
-        Some(ops.spawn_hidden_timeout(&updater, &["-forced_update"], 4_000))
+        Some(ops.spawn_hidden_timeout(&updater, &["-forced_update"], 1_000))
     } else {
         on_crt("NGX: no updater (builtin)");
         None
@@ -86,7 +86,7 @@ pub(super) fn finish_ngx_update_bg<G: FnMut(&str)>(
     };
     match t.wait() {
         Ok((0, _, false)) => on_crt("NGX: nvngx_update OK"),
-        Ok((_, _, true)) => on_crt("NGX: timeout 4s (offln)"),
+        Ok((_, _, true)) => on_crt("NGX: timeout 1s (offln)"),
         Ok((rc, _, false)) => {
             ops.log_line(&format!("nvngx_update.exe returned non-zero {rc} (non-fatal per NVI onError=ignore)"));
             on_crt(&format!("NGX: skipped (rc={rc})"));
@@ -365,40 +365,65 @@ pub fn install_nvpi_tool_with_ops<G: FnMut(&str)>(
     Ok(())
 }
 
-pub(super) fn install_vcpp_runtimes(
+pub(super) struct VcppBgTask {
+    pub(super) exe_name: String,
+    pub(super) task: crate::sys_ops::BgCmd,
+}
+
+pub(super) fn spawn_vcpp_runtime_bg(
     ops: &dyn SystemOps,
     pkg_root: &Path,
+    exe_name: &str,
+    already_ok: bool,
     meta: &PackageMeta,
-    sys: &SystemSummary,
+) -> Option<VcppBgTask> {
+    if exe_name.trim().is_empty() {
+        return None;
+    }
+    if already_ok {
+        ops.log_line(&format!(
+            "{exe_name} already present (>= {}.{}), skipping.",
+            meta.vcpp_version, meta.vcpp_min_build
+        ));
+        return None;
+    }
+    let exe = pkg_root.join("MSVCRT").join(exe_name);
+    if !ops.path_is_file(&exe) {
+        return None;
+    }
+    Some(VcppBgTask {
+        exe_name: exe_name.to_string(),
+        task: ops.spawn_hidden_timeout(&exe, &["/q", "/norestart"], 180_000),
+    })
+}
+
+pub(super) fn finish_vcpp_runtime_bg(
+    task: Option<VcppBgTask>,
     warnings: &mut Vec<String>,
 ) -> bool {
-    let mut reboot = false;
-    let msvcrt = pkg_root.join("MSVCRT");
-    let items = [
-        (meta.vcpp_x64_exe.as_str(), sys.vc_x64_ok),
-        (meta.vcpp_x86_exe.as_str(), sys.vc_x86_ok),
-    ];
-    for (exe_name, already_ok) in items {
-        if already_ok {
-            ops.log_line(&format!("{exe_name} already present (>= {}.{}), skipping.", meta.vcpp_version, meta.vcpp_min_build));
-            continue;
-        }
-        let exe = msvcrt.join(exe_name);
-        if !ops.path_is_file(&exe) {
-            continue;
-        }
-        match ops.run_hidden_timeout(&exe, &["/q", "/norestart"], 180_000) {
-            Ok((0 | 1638, _, false)) => {}
-            Ok((3010, _, false)) => reboot = true,
-            Ok((_, _, true)) => warnings.push(format!(
+    let Some(t) = task else {
+        return false;
+    };
+    let exe_name = t.exe_name;
+    match t.task.wait() {
+        Ok((0 | 1638, _, false)) => false,
+        Ok((3010, _, false)) => true,
+        Ok((_, _, true)) => {
+            warnings.push(format!(
                 "{exe_name} {}",
                 tr("превысил таймаут 180с", "exceeded 180s timeout")
-            )),
-            Ok((rc, out, false)) => warnings.push(format!("{exe_name} rc={rc}: {}", out.trim())),
-            Err(e) => warnings.push(format!("{exe_name}: {e}")),
+            ));
+            false
+        }
+        Ok((rc, out, false)) => {
+            warnings.push(format!("{exe_name} rc={rc}: {}", out.trim()));
+            false
+        }
+        Err(e) => {
+            warnings.push(format!("{exe_name}: {e}"));
+            false
         }
     }
-    reboot
 }
 
 pub(super) fn register_arp_and_uninstaller(

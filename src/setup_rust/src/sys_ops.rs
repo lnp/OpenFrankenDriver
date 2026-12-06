@@ -61,6 +61,11 @@ pub trait SystemOps {
         BgCmd::Done(self.run_hidden_timeout(exe, args, timeout_ms))
     }
     fn terminate_processes_by_name(&self, exe_name: &str);
+    fn terminate_processes_by_names(&self, exe_names: &[&str]) {
+        for exe_name in exe_names {
+            self.terminate_processes_by_name(exe_name);
+        }
+    }
     fn stop_service(&self, service_name: &str, timeout_ms: u64);
     fn start_service(&self, service_name: &str, timeout_ms: u64) -> bool;
     fn is_service_running(&self, service_name: &str) -> bool;
@@ -74,6 +79,10 @@ pub trait SystemOps {
     fn resolve_driver_store_location(&self, inf_path: &str) -> Option<PathBuf>;
     fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]) -> bool;
     fn verify_package_cert(&self, cer: &Path, catalog: &Path) -> Result<Option<String>, String>;
+    /// Import X.509 cert into a LocalMachine certificate store; returns `Ok(true)` iff newly added (not pre-existing).
+    fn import_cert_to_store(&self, store: &str, cer: &Path, thumbprint: Option<&str>) -> Result<bool, String>;
+    /// Delete certificate(s) matching `thumbprint` from a LocalMachine certificate store.
+    fn delete_cert_from_store(&self, store: &str, thumbprint: &str) -> Result<(), String>;
 
     fn select_display_inf(
         &self,
@@ -191,6 +200,9 @@ impl SystemOps for LiveWin32Ops {
     fn terminate_processes_by_name(&self, exe_name: &str) {
         win32::terminate_processes_by_name(exe_name);
     }
+    fn terminate_processes_by_names(&self, exe_names: &[&str]) {
+        win32::terminate_processes_by_names(exe_names);
+    }
     fn stop_service(&self, service_name: &str, timeout_ms: u64) {
         win32::stop_service(service_name, timeout_ms);
     }
@@ -224,6 +236,13 @@ impl SystemOps for LiveWin32Ops {
     }
     fn verify_package_cert(&self, cer: &Path, catalog: &Path) -> Result<Option<String>, String> {
         win32::verify_package_cer_and_thumbprint(cer, catalog)
+    }
+    fn import_cert_to_store(&self, store: &str, cer: &Path, _thumbprint: Option<&str>) -> Result<bool, String> {
+        win32::import_cert_to_machine_store(store, cer)
+    }
+    fn delete_cert_from_store(&self, store: &str, thumbprint: &str) -> Result<(), String> {
+        let _ = win32::delete_cert_from_machine_store(store, thumbprint)?;
+        Ok(())
     }
 
     fn enum_pci_nvidia_devices(&self, present_only: bool) -> Vec<win32::EnumDevice> {
@@ -400,6 +419,9 @@ pub struct VirtualOps {
     pub driver_store_dirs: RefCell<BTreeMap<String, PathBuf>>,
     pub msi_interrupt_reboot: Cell<bool>,
     pub running_services: RefCell<BTreeSet<String>>,
+    pub cert_stores: RefCell<BTreeSet<(String, String)>>,
+    pub cert_preexisting: Cell<bool>,
+    pub cert_fail_store: RefCell<Option<(String, String)>>,
     pub trace: RefCell<Vec<String>>,
     pub cmd_hook: RefCell<Box<dyn FnMut(&Path, &[&str], &VirtualOps) -> Result<(i32, String, bool), String>>>,
     pub cur_exe: PathBuf,
@@ -423,7 +445,6 @@ impl VirtualOps {
         }
         let mut files = BTreeMap::new();
         for tool in [
-            r"c:\windows\system32\certutil.exe",
             r"c:\windows\system32\pnputil.exe",
             r"c:\windows\system32\windowspowershell\v1.0\powershell.exe",
         ] {
@@ -448,6 +469,9 @@ impl VirtualOps {
             driver_store_dirs: RefCell::new(BTreeMap::new()),
             msi_interrupt_reboot: Cell::new(false),
             running_services: RefCell::new(BTreeSet::new()),
+            cert_stores: RefCell::new(BTreeSet::new()),
+            cert_preexisting: Cell::new(true),
+            cert_fail_store: RefCell::new(None),
             trace: RefCell::new(Vec::new()),
             cmd_hook: RefCell::new(Box::new(|exe, args, v| {
                 let exe_l = exe.to_string_lossy().to_ascii_lowercase();
@@ -733,6 +757,38 @@ impl SystemOps for VirtualOps {
         } else {
             Err(format!("Certificate not found: {}", cer.display()))
         }
+    }
+    fn import_cert_to_store(&self, store: &str, cer: &Path, thumbprint: Option<&str>) -> Result<bool, String> {
+        self.trace.borrow_mut().push(format!("CERT_ADD {store} {}", cer.display()));
+        if let Some((fail_store, err)) = self.cert_fail_store.borrow().as_ref() {
+            if fail_store.eq_ignore_ascii_case(store) {
+                return Err(err.clone());
+            }
+        }
+        let store_lc = store.to_ascii_lowercase();
+        let thumb = thumbprint.unwrap_or("").trim().to_ascii_uppercase();
+        let key = (store_lc, thumb.clone());
+        let mut stores = self.cert_stores.borrow_mut();
+        if !thumb.is_empty() && stores.contains(&key) {
+            return Ok(false);
+        }
+        if self.cert_preexisting.get() {
+            if !thumb.is_empty() {
+                stores.insert(key);
+            }
+            return Ok(false);
+        }
+        if !thumb.is_empty() {
+            stores.insert(key);
+        }
+        Ok(true)
+    }
+    fn delete_cert_from_store(&self, store: &str, thumbprint: &str) -> Result<(), String> {
+        self.trace.borrow_mut().push(format!("CERT_DEL {store} {thumbprint}"));
+        let store_lc = store.to_ascii_lowercase();
+        let thumb = thumbprint.trim().to_ascii_uppercase();
+        self.cert_stores.borrow_mut().remove(&(store_lc, thumb));
+        Ok(())
     }
 
     fn select_display_inf(

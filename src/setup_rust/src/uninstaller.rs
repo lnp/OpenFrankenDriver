@@ -130,10 +130,9 @@ where
             let mask = ops
                 .reg_read_dword(ARP_KEY_PATH, "CertAddedMask", RegView::Native64)
                 .unwrap_or(0b111);
-            let certutil = sys32.join("certutil.exe");
             for (idx, store) in ["Root", "CA", "TrustedPublisher"].iter().enumerate() {
                 if (mask & (1u32 << idx)) != 0 {
-                    let _ = ops.run_hidden_timeout(&certutil, &["-delstore", store, thumb], 15_000);
+                    let _ = ops.delete_cert_from_store(store, thumb);
                 }
             }
             if mask != 0 {
@@ -370,7 +369,7 @@ mod tests {
             .unwrap();
         run_uninstall_with_ops(&ops, |_, _| {}).expect("uninstall should succeed");
         assert!(
-            !ops.trace.borrow().iter().any(|t| t.contains("-delstore")),
+            !ops.trace.borrow().iter().any(|t| t.starts_with("CERT_DEL ")),
             "pre-existing cert (CertAddedMask=0) must NOT be deleted on uninstall"
         );
     }
