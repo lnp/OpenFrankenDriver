@@ -47,10 +47,8 @@
 
 <a id="openfrankendriver-v2--инженерная-сводка"></a>
 
-## OpenFrankenDriver v2 — ключевые преимущества
-
 <p align="center">
-  <img src="assets/hero_benefits_ru.svg" alt="OpenFrankenDriver v2 — 6 ключевых преимуществ" width="100%">
+  <img src="assets/hero_benefits_ru.svg" alt="OpenFrankenDriver v2 Beta — 6 ключевых преимуществ" width="100%">
 </p>
 
 ### Почему мы отказались от официального установщика NVIDIA (`NVI2`)

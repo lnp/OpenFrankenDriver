@@ -47,10 +47,8 @@
 
 <a id="openfrankendriver-v2--engineering-blueprint"></a>
 
-## OpenFrankenDriver v2 — Key Advantages
-
 <p align="center">
-  <img src="assets/hero_benefits_en.svg" alt="OpenFrankenDriver v2 — 6 Key Advantages" width="100%">
+  <img src="assets/hero_benefits_en.svg" alt="OpenFrankenDriver v2 Beta — 6 Key Advantages" width="100%">
 </p>
 
 ### Why We Replaced NVIDIA's Official Installer (`NVI2`)
