@@ -64,13 +64,14 @@ class TestSyncReleaseDocs(unittest.TestCase):
                 rd_en = f.read()
             self.assertIn("OpenFrankenDriver_v2_Beta_621.40.exe".replace("621.40", "625.10"), rd_en)
             self.assertIn("**10 mutant GPU entries**", rd_en)
-            self.assertIn("<!--OFD:OTHER_GPUS-->and 4 other<!--/OFD:OTHER_GPUS-->", rd_en)
+            self.assertIn("Supports **10 configurations**", rd_en)
+            self.assertIn("GPU 10", rd_en)
             self.assertIn("~610–640 MiB", rd_en)
             self.assertNotIn("17 games", rd_en)
 
-            # Marker sync works even when surrounding prose (e.g., chip list) changes
+            # Marker sync works even when surrounding prose changes
             with open(os.path.join(td, "README_EN.md"), "w", encoding="utf-8") as f:
-                f.write(rd_en.replace("GB20x/AD106/GA104/GA106/TU106", "GB30x/GB20x/AD106"))
+                f.write(rd_en.replace("Open-source native NVIDIA driver", "Custom native NVIDIA driver"))
             ch_prose, _ = sync_release_docs.sync_all(repo_dir=td, version="625.10", size_bytes=850 * 1024 * 1024, check=True)
             self.assertNotIn("README_EN.md", ch_prose)
 

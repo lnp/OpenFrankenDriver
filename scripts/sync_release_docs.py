@@ -257,6 +257,93 @@ def _update_readme_v1_block(text, is_ru, driver_ver=None, release_ver=None, v1_u
     return out
 
 
+def _render_gpu_list_html(devices, is_ru):
+    """Render concise grouped list of unique supported GPU models from SSOT devices list."""
+    seen = []
+    for dev in devices:
+        raw = str(dev.get("name", "")).strip()
+        short = re.sub(r"\s+Generation Laptop GPU$", "", raw)
+        short = re.sub(r"\s+Laptop GPU$", "", short)
+        short = re.sub(r"^NVIDIA\s+(?:GeForce\s+)?", "", short).strip()
+        if short and short not in seen:
+            seen.append(short)
+
+    rtx50 = sorted([n for n in seen if re.match(r"^RTX 50\d{2}", n) and "Ada" not in n], reverse=True)
+    rtx40 = sorted([n for n in seen if re.match(r"^RTX 40\d{2}", n) and "Ada" not in n], reverse=True)
+    rtx30 = sorted(
+        [n for n in seen if re.match(r"^RTX 30\d{2}", n) and "Ada" not in n],
+        key=lambda s: (int(re.search(r"30(\d{2})", s).group(1)), "SUPER" in s or "Ti" in s),
+        reverse=True,
+    )
+    rtx20_gtx = sorted(
+        [n for n in seen if re.match(r"^(?:RTX 20\d{2}|GTX 16\d{2})", n) and "Ada" not in n],
+        key=lambda s: (
+            2 if s.startswith("RTX") else 1,
+            int(re.search(r"(\d{4})", s).group(1)),
+            "Super" in s,
+            "m" not in s.lower(),
+        ),
+        reverse=True,
+    )
+    pro_bl = [n for n in seen if "Blackwell" in n]
+    ada_ws = sorted([n for n in seen if re.match(r"^RTX \d{4} Ada$", n)], reverse=True)
+    a_ws = sorted([n for n in seen if re.match(r"^RTX A\d{4}", n)], reverse=True)
+    quadro = [n for n in seen if n.startswith("Quadro ")]
+    used = set(rtx50 + rtx40 + rtx30 + rtx20_gtx + pro_bl + ada_ws + a_ws + quadro)
+    other = [n for n in seen if n not in used]
+
+    def _strip_group(items, prefix):
+        out = []
+        for idx, name in enumerate(items):
+            if idx == 0:
+                out.append(name)
+            elif name.startswith(prefix):
+                out.append(name[len(prefix):])
+            else:
+                out.append(name)
+        return " / ".join(out)
+
+    line1_parts = []
+    if rtx50:
+        line1_parts.append(f"**{_strip_group(rtx50, 'RTX ')}**")
+    if rtx40:
+        line1_parts.append(f"**{_strip_group(rtx40, 'RTX ')}**")
+    if rtx30:
+        line1_parts.append(f"**{_strip_group(rtx30, 'RTX ')}**")
+
+    rtx20_only = [n for n in rtx20_gtx if n.startswith("RTX 20")]
+    gtx16_only = [n for n in rtx20_gtx if n.startswith("GTX 16")]
+    line2_parts = []
+    if rtx20_only:
+        line2_parts.append(f"**{_strip_group(rtx20_only, 'RTX ')}**")
+    if gtx16_only:
+        line2_parts.append(f"**{' / '.join(gtx16_only)}**")
+
+    line3_parts = []
+    if pro_bl:
+        line3_parts.append(f"**{' / '.join(pro_bl)}**")
+    if ada_ws:
+        ada_nums = [re.sub(r"^RTX\s+|\s+Ada$", "", n) for n in ada_ws]
+        line3_parts.append(f"**RTX {' / '.join(ada_nums)} Ada**")
+    if a_ws:
+        line3_parts.append(f"**{_strip_group(a_ws, 'RTX ')}**")
+    if quadro:
+        line3_parts.append(f"**{' / '.join(quadro)}**")
+    if other:
+        line3_parts.append(f"**{' / '.join(other)}**")
+
+    lines = [" · ".join(p) for p in (line1_parts, line2_parts, line3_parts) if p]
+    n = len(devices)
+    if is_ru:
+        w = _ru_plural(n, "конфигурация", "конфигурации", "конфигураций")
+        hdr = f"Поддерживается **{n} {w}** ([таблица Hardware ID](docs/SUPPORTED_DEVICES.md)):"
+    else:
+        w = "configuration" if n == 1 else "configurations"
+        hdr = f"Supports **{n} {w}** ([Hardware ID table](docs/SUPPORTED_DEVICES.md)):"
+    body = "<br>".join(lines)
+    return f"<sub>*{hdr}*<br>{body}</sub>"
+
+
 def _replace_marker(text, marker_name, value, fallback_rx=None):
     """Replace content inside `<!--OFD:NAME-->...<!--/OFD:NAME-->` markers (with optional regex fallback)."""
     pattern = re.compile(rf"(<!--OFD:{re.escape(marker_name)}-->).*?(<!--/OFD:{re.escape(marker_name)}-->)", re.DOTALL)
@@ -285,6 +372,8 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
     if is_ru:
         other_w = _ru_plural(other, "конфигурация", "конфигурации", "конфигураций")
         out = _replace_marker(out, "OTHER_GPUS", f"и ещё {other} {other_w}", r"и ещё \d+ конфигураци(?:я|и|й)")
+        if ssot.get("devices"):
+            out = _replace_marker(out, "GPU_LIST_RU", _render_gpu_list_html(ssot["devices"], is_ru=True))
         out = re.sub(r"\((?:Google Drive|Яндекс Диск), ~\d+ МиБ\)", f"(Google Drive, ~{mib} МиБ)", out)
         out = re.sub(r"~\d+ МиБ / \d+ МБ", f"~{mib} МиБ / {mb} МБ", out)
         out = re.sub(r'alt="~(?:77–86|75–85)[sс], ~\d+ (?:MiB|МиБ), \d+ GPU"', f'alt="~75–85s, ~{mib} MiB, {gpus} GPU"', out)
@@ -307,6 +396,8 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
             f"and {other} other",
             r"and \d+ other",
         )
+        if ssot.get("devices"):
+            out = _replace_marker(out, "GPU_LIST_EN", _render_gpu_list_html(ssot["devices"], is_ru=False))
         out = re.sub(r"\((?:Google Drive|Yandex Disk), ~\d+ MiB\)", f"(Google Drive, ~{mib} MiB)", out)
         out = re.sub(r"~\d+ MiB / \d+ MB", f"~{mib} MiB / {mb} MB", out)
         out = re.sub(r'alt="~(?:77–86|75–85)[sс], ~\d+ (?:MiB|МиБ), \d+ GPU"', f'alt="~75–85s, ~{mib} MiB, {gpus} GPU"', out)
