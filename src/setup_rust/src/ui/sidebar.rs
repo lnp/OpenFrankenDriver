@@ -807,13 +807,102 @@ pub(super) unsafe fn paint_sidebar(hdc: HDC, st: &mut AppState, sb_w: i32, ch: i
     draw_calico_cat_gdip(hdc, st, ch, t);
 
     if st.cat.boosty_banner_t > 0.0 {
-        let bx = st.s(22);
-        let by = ch - st.s(86);
-        let bw = sb_w - st.s(44);
-        let bh = st.s(22);
-        draw_square_box(hdc, RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, rgb(241, 95, 44), COL_TEXT);
-        let f_egg = make_font(st, 11, FW_BOLD, false);
-        draw_text(hdc, "♥ BOOSTY: boosty.to/defrag!", RECT { left: bx, top: by, right: bx + bw, bottom: by + bh }, f_egg, COL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        let bt = st.cat.boosty_banner_t;
+        let fade_in = ((4.5 - bt) / 0.16).clamp(0.0, 1.0);
+        let fade_out = (bt / 0.45).clamp(0.0, 1.0);
+        let vis = fade_in.min(fade_out);
+        let f_egg = make_mono_font(st, 10, FW_BOLD);
+        let h_px = st.s(2).max(1);
+        let txt_w = text_width(hdc, f_egg, "boosty.to/defrag");
+        let bw = (st.s(10) + h_px * 8 + st.s(7) + txt_w + st.s(11)).min(sb_w - st.s(44));
+        let bh = st.s(24);
+        let min_x = st.s(22);
+        let max_x = (sb_w - st.s(22) - bw).max(min_x);
+        let bx = ((st.cat.x.round() as i32) - bw / 2).clamp(min_x, max_x);
+        let head_top = (st.cat.y + st.cat.jump_y).round() as i32 - st.s(38);
+        let by = (head_top - bh - st.s(9)).clamp(st.s(236), ch - st.s(64) - bh);
+        let hovered = st.hover == HitId::BtnBoosty;
+
+        let mut gfx: *mut std::ffi::c_void = std::ptr::null_mut();
+        if GdipCreateFromHDC(hdc, &mut gfx) == 0 && !gfx.is_null() {
+            let _ = GdipSetSmoothingMode(gfx, 4);
+            let sc = (st.dpi as f32) / 96.0;
+            let r = 4.0 * sc;
+            let x0 = bx as f32;
+            let y0 = by as f32;
+            let x1 = (bx + bw) as f32;
+            let y1 = (by + bh) as f32;
+            let tx = (st.cat.x as f32 + (st.cat.dir as f32) * 5.0 * sc).clamp(x0 + r + 8.0 * sc, x1 - r - 8.0 * sc);
+            let poly = [
+                POINTF { x: x0 + r, y: y0 },
+                POINTF { x: x1 - r, y: y0 },
+                POINTF { x: x1, y: y0 + r },
+                POINTF { x: x1, y: y1 - r },
+                POINTF { x: x1 - r, y: y1 },
+                POINTF { x: tx + 5.0 * sc, y: y1 },
+                POINTF { x: tx, y: y1 + 6.0 * sc },
+                POINTF { x: tx - 5.0 * sc, y: y1 },
+                POINTF { x: x0 + r, y: y1 },
+                POINTF { x: x0, y: y1 - r },
+                POINTF { x: x0, y: y0 + r },
+            ];
+            let mut br_bg: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut p_bd: *mut std::ffi::c_void = std::ptr::null_mut();
+            let a_bg = ((if hovered { 248.0 } else { 242.0 }) * vis).round() as u8;
+            let a_bd = (255.0 * vis).round() as u8;
+            let bg_argb = if hovered { argb(a_bg, 16, 30, 20) } else { argb(a_bg, 11, 20, 14) };
+            let bd_argb = if hovered { argb(a_bd, 204, 255, 84) } else { argb(a_bd, 118, 185, 0) };
+            let _ = GdipCreateSolidFill(bg_argb, &mut br_bg);
+            let _ = GdipCreatePen1(bd_argb, (1.2 * sc).max(1.0), 2, &mut p_bd);
+            if !br_bg.is_null() {
+                let _ = GdipFillPolygon(gfx, br_bg, poly.as_ptr(), poly.len() as i32, 0);
+                let _ = GdipDeleteBrush(br_bg);
+            }
+            if !p_bd.is_null() {
+                let _ = GdipDrawPolygon(gfx, p_bd, poly.as_ptr(), poly.len() as i32);
+                let _ = GdipDeletePen(p_bd);
+            }
+            let _ = GdipDeleteGraphics(gfx);
+        }
+
+        if vis > 0.25 {
+            let mix = |base: f64, dst: f64| -> u8 { (base + (dst - base) * vis).round().clamp(0.0, 255.0) as u8 };
+            let hx0 = bx + st.s(10);
+            let hy0 = by + (bh - h_px * 6) / 2;
+            const HEART_BITS: [u8; 6] = [0b01100110, 0b11111111, 0b11111111, 0b01111110, 0b00111100, 0b00011000];
+            for (ri, &row_bits) in HEART_BITS.iter().enumerate() {
+                for ci in 0..8 {
+                    if ((row_bits >> (7 - ci)) & 1) != 0 {
+                        let col = if ri == 1 && (ci == 1 || ci == 2) {
+                            rgb(mix(11.0, 255.0), mix(20.0, 205.0), mix(14.0, 135.0))
+                        } else {
+                            rgb(mix(11.0, 226.0), mix(20.0, 136.0), mix(14.0, 62.0))
+                        };
+                        let rx = hx0 + (ci as i32) * h_px;
+                        let ry = hy0 + (ri as i32) * h_px;
+                        fill_rect(hdc, RECT { left: rx, top: ry, right: rx + h_px, bottom: ry + h_px }, col);
+                    }
+                }
+            }
+
+            let link_col = if hovered {
+                rgb(mix(11.0, 204.0), mix(20.0, 255.0), mix(14.0, 84.0))
+            } else {
+                rgb(mix(11.0, 141.0), mix(20.0, 248.0), mix(14.0, 128.0))
+            };
+            draw_text(
+                hdc,
+                "boosty.to/defrag",
+                RECT { left: hx0 + h_px * 8 + st.s(7), top: by, right: bx + bw - st.s(8), bottom: by + bh },
+                f_egg,
+                link_col,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        st.hits.push(HitRect {
+            id: HitId::BtnBoosty,
+            rect: RECT { left: bx, top: by, right: bx + bw, bottom: by + bh + st.s(6) },
+        });
     }
 }
 

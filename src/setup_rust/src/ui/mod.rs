@@ -105,6 +105,7 @@ pub fn run_gui(
             last_paint_ms: init_ms,
             showcase_dib: showcase_v12::ShowcaseDibCache::default(),
             backbuf: ofd_core::gdi_shared::BackBuffer::default(),
+            last_paint_cw_ch: (0, 0),
             fonts: FontCache::default(),
             dots_first_cx: 0.0,
             dots_step_x: 0.0,
@@ -114,6 +115,8 @@ pub fn run_gui(
             dpi: 96,
             last_work_w: 0,
             last_work_h: 0,
+            user_moved: false,
+            drag_start_pos: None,
             hover: HitId::None,
             hits: Vec::new(),
             progress: 0,
@@ -133,6 +136,7 @@ pub fn run_gui(
             crt_revealed_chars: 0,
             crt_wrap_cache_key: (usize::MAX, 0, 0, 0),
             crt_wrap_cache: Vec::new(),
+            slide_txt_cache: ((usize::MAX, 0, 0, false), 15, 0, 0),
             crt_blink_on: true,
             install_start_ms: None,
             install_end_ms: None,
@@ -334,6 +338,39 @@ fn rescale_cat_for_dpi(st: &mut AppState, prev_dpi: i32, next_dpi: i32) {
     }
 }
 
+pub(super) fn compute_window_pos(
+    work_rc: RECT,
+    ww: i32,
+    wh: i32,
+    cur_wr: Option<RECT>,
+    force_center: bool,
+    user_moved: bool,
+) -> (i32, i32) {
+    if !force_center && user_moved {
+        if let Some(wr) = cur_wr {
+            let max_x = (work_rc.right - ww).max(work_rc.left);
+            let max_y = (work_rc.bottom - wh).max(work_rc.top);
+            return (wr.left.clamp(work_rc.left, max_x), wr.top.clamp(work_rc.top, max_y));
+        }
+    }
+    (
+        work_rc.left + ((work_rc.w() - ww) / 2).max(0),
+        work_rc.top + ((work_rc.h() - wh) / 2).max(0),
+    )
+}
+
+fn should_skip_mid_install_display_bounce(
+    force_center: bool,
+    user_moved: bool,
+    screen: Screen,
+    raw_dpi_hint: i32,
+) -> bool {
+    !force_center
+        && user_moved
+        && matches!(screen, Screen::Installing | Screen::Uninstalling)
+        && raw_dpi_hint == 0
+}
+
 unsafe fn recenter_and_fit_window(hwnd: HWND, state_ptr: *mut AppState, raw_dpi_hint: i32, force_center: bool) {
     let work_rc = get_monitor_work_area(hwnd);
     let raw_dpi = if raw_dpi_hint > 0 {
@@ -343,40 +380,43 @@ unsafe fn recenter_and_fit_window(hwnd: HWND, state_ptr: *mut AppState, raw_dpi_
     };
     let next_dpi = clamp_dpi_to_work(raw_dpi, work_rc);
     let mut cur_wr = RECT::default();
-    let has_wr = !force_center && GetWindowRect(hwnd, &mut cur_wr) != 0;
+    let has_wr = GetWindowRect(hwnd, &mut cur_wr) != 0;
     let pos_update = {
         let st = &mut *state_ptr;
-        // Skip temporary MSBDA display-bounce resizes mid-install so dragged window & DPI never jump erratically.
-        if !force_center && matches!(st.screen, Screen::Installing | Screen::Uninstalling) && raw_dpi_hint == 0 {
+        // Skip temporary MSBDA display-bounce resizes mid-install ONLY when the user manually positioned the window,
+        // so default-centered windows recenter immediately as soon as the new driver restores native resolution.
+        if should_skip_mid_install_display_bounce(force_center, st.user_moved, st.screen, raw_dpi_hint) {
             None
         } else {
             let work_changed = work_rc.w() != st.last_work_w || work_rc.h() != st.last_work_h;
-            if force_center || work_changed || next_dpi != st.dpi {
-                let prev_dpi = st.dpi;
-                st.dpi = next_dpi;
-                rescale_cat_for_dpi(st, prev_dpi, next_dpi);
-                st.last_work_w = work_rc.w();
-                st.last_work_h = work_rc.h();
-                let ww = st.s(900).min(work_rc.w().max(320));
-                let wh = st.s(580).min(work_rc.h().max(240));
-                if !st.cat.rain_init {
-                    let dg = DeskGeometry::for_sidebar(st.s(284), wh.max(st.s(420)), st.dpi, st.s(22), st.s(10));
-                    st.cat.x = dg.sleep_x;
-                    st.cat.y = dg.sleep_y;
-                    st.cat.hop_from_x = dg.sleep_x;
-                    st.cat.hop_from_y = dg.sleep_y;
-                }
-                let (wx, wy) = if !force_center && has_wr {
-                    let max_x = (work_rc.right - ww).max(work_rc.left);
-                    let max_y = (work_rc.bottom - wh).max(work_rc.top);
-                    (cur_wr.left.clamp(work_rc.left, max_x), cur_wr.top.clamp(work_rc.top, max_y))
-                } else {
-                    (
-                        work_rc.left + ((work_rc.w() - ww) / 2).max(0),
-                        work_rc.top + ((work_rc.h() - wh) / 2).max(0),
-                    )
-                };
-                if !force_center && has_wr && wx == cur_wr.left && wy == cur_wr.top && ww == cur_wr.w() && wh == cur_wr.h() {
+            let prev_dpi = st.dpi;
+            let dpi_changed = next_dpi != prev_dpi;
+            st.dpi = next_dpi;
+            rescale_cat_for_dpi(st, prev_dpi, next_dpi);
+            st.last_work_w = work_rc.w();
+            st.last_work_h = work_rc.h();
+            let ww = st.s(900).min(work_rc.w().max(320));
+            let wh = st.s(580).min(work_rc.h().max(240));
+            if !st.cat.rain_init {
+                let dg = DeskGeometry::for_sidebar(st.s(284), wh.max(st.s(420)), st.dpi, st.s(22), st.s(10));
+                st.cat.x = dg.sleep_x;
+                st.cat.y = dg.sleep_y;
+                st.cat.hop_from_x = dg.sleep_x;
+                st.cat.hop_from_y = dg.sleep_y;
+            }
+            let (wx, wy) = compute_window_pos(
+                work_rc,
+                ww,
+                wh,
+                has_wr.then_some(cur_wr),
+                force_center,
+                st.user_moved,
+            );
+            // Recenter automatically when `!user_moved` even if the OS shifted/clamped cur_wr during low-res MSBDA
+            // and work_rc looks unchanged back on native resolution.
+            let drifted = has_wr && (wx != cur_wr.left || wy != cur_wr.top || ww != cur_wr.w() || wh != cur_wr.h());
+            if force_center || work_changed || dpi_changed || (!st.user_moved && drifted) {
+                if has_wr && wx == cur_wr.left && wy == cur_wr.top && ww == cur_wr.w() && wh == cur_wr.h() {
                     None
                 } else {
                     Some((wx, wy, ww, wh))
@@ -460,16 +500,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     st.last_work_h = work_rc.h();
                     let ww = st.s(900).min(work_rc.w().max(320));
                     let wh = st.s(580).min(work_rc.h().max(240));
-                    let max_x = (work_rc.right - ww).max(work_rc.left);
-                    let max_y = (work_rc.bottom - wh).max(work_rc.top);
-                    let wx = suggested.left.clamp(work_rc.left, max_x);
-                    let wy = suggested.top.clamp(work_rc.top, max_y);
+                    let (wx, wy) = compute_window_pos(work_rc, ww, wh, Some(*suggested), false, st.user_moved);
                     (wx, wy, ww, wh)
                 };
                 SetWindowPos(hwnd, std::ptr::null_mut(), wx, wy, ww, wh, 0x0014);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
+        }
+        WM_ENTERSIZEMOVE => {
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr) != 0 {
+                (&mut *state_ptr).drag_start_pos = Some((wr.left, wr.top));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_EXITSIZEMOVE => {
+            let mut wr = RECT::default();
+            let st = &mut *state_ptr;
+            if let Some((sx, sy)) = st.drag_start_pos.take() {
+                if GetWindowRect(hwnd, &mut wr) != 0 && (wr.left != sx || wr.top != sy) {
+                    st.user_moved = true;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DISPLAYCHANGE => {
             recenter_and_fit_window(hwnd, state_ptr, 0, false);
@@ -499,7 +553,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 if st.dots_dragging {
                     st.set_slide_scrub(hwnd, x, false);
                     st.dots_hover_idx = Some(st.dot_index_for_x(x));
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    invalidate_showcase_only(hwnd, st);
                     let now_ms = win32::tick_count();
                     (true, now_ms.saturating_sub(st.last_paint_ms) >= 14)
                 } else if st.swipe_active {
@@ -533,7 +587,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                         st.last_jelly_ms = now_ms;
                         st.tick_showcase_jelly(dt);
                     }
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    invalidate_showcase_only(hwnd, st);
                     (true, now_ms.saturating_sub(st.last_paint_ms) >= 14)
                 } else {
                     let hit = hit_test(&st.hits, x, y);
@@ -543,9 +597,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                         None
                     };
                     if hit != st.hover || hover_dot != st.dots_hover_idx {
+                        let prev = st.hover;
                         st.hover = hit;
                         st.dots_hover_idx = hover_dot;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if matches!(prev, HitId::None | HitId::ShowcaseArea | HitId::DotTrack)
+                            && matches!(hit, HitId::None | HitId::ShowcaseArea | HitId::DotTrack)
+                        {
+                            invalidate_showcase_only(hwnd, st);
+                        } else {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                     (!matches!(hit, HitId::None), false)
                 }
@@ -652,7 +713,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 if was_dots {
                     SetTimer(hwnd, TIMER_SLIDE, 9000, std::ptr::null());
                 }
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                invalidate_showcase_only(hwnd, st);
             }
             0
         }
@@ -677,11 +738,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     if wparam == VK_LEFT {
                         let prev = if st.slide_idx == 0 { n - 1 } else { st.slide_idx - 1 };
                         st.switch_slide_dir(hwnd, prev, false);
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        invalidate_showcase_only(hwnd, st);
                     } else if wparam == VK_RIGHT {
                         let next = (st.slide_idx + 1) % n;
                         st.switch_slide_dir(hwnd, next, true);
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        invalidate_showcase_only(hwnd, st);
                     }
                 } else if wparam == VK_ESCAPE && matches!(st.screen, Screen::Components | Screen::Done | Screen::UninstallConfirm | Screen::UninstallDone) {
                     should_destroy = true;
@@ -720,7 +781,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 let next = (st.slide_idx + 1) % st.slides.len();
                 st.switch_slide_dir(hwnd, next, true);
                 if IsIconic(hwnd) == 0 {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    invalidate_showcase_only(hwnd, st);
                 }
             } else if wparam == TIMER_CRT {
                 st.crt_blink_on = !st.crt_blink_on;
@@ -780,13 +841,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             if let Some(st) = get_state(hwnd) {
-                paint_window(hwnd, hdc, st);
+                paint_window(hwnd, hdc, &ps.rcPaint, st);
             }
             EndPaint(hwnd, &ps);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+#[inline]
+unsafe fn invalidate_showcase_only(hwnd: HWND, st: &AppState) {
+    let ptr = if st.showcase_rc.w() > 0 && st.showcase_rc.h() > 0 {
+        &st.showcase_rc as *const RECT
+    } else {
+        std::ptr::null()
+    };
+    InvalidateRect(hwnd, ptr, 0);
 }
 
 fn hit_test(hits: &[HitRect], x: i32, y: i32) -> HitId {
@@ -813,6 +884,10 @@ unsafe fn handle_click(hwnd: HWND, st: &mut AppState, hit: HitId) -> bool {
         }
         HitId::BtnGitHub => {
             win32::open_url_external("https://github.com/lnp/OpenFrankenDriver");
+            return false;
+        }
+        HitId::BtnBoosty => {
+            win32::open_url_external("https://boosty.to/defrag");
             return false;
         }
         HitId::BtnWinMin => {
@@ -1057,6 +1132,7 @@ unsafe fn poll_worker(hwnd: HWND, state_ptr: *mut AppState) {
     };
     let mut changed;
     let mut need_release = false;
+    let mut finished_screen = false;
     {
         let st = &mut *state_ptr;
         changed = pct != st.progress || status != st.status_text || !new_crt.is_empty();
@@ -1088,6 +1164,7 @@ unsafe fn poll_worker(hwnd: HWND, state_ptr: *mut AppState) {
             st.trigger_stage_morph(1, if st.error_text.is_some() { 5 } else { 2 }, done_ms);
             st.screen = Screen::Done;
             changed = true;
+            finished_screen = true;
         }
         if let Some(res) = uninst_done {
             KillTimer(hwnd, TIMER_POLL);
@@ -1106,10 +1183,15 @@ unsafe fn poll_worker(hwnd: HWND, state_ptr: *mut AppState) {
             st.trigger_stage_morph(4, if st.error_text.is_some() { 5 } else { 2 }, done_ms);
             st.screen = Screen::UninstallDone;
             changed = true;
+            finished_screen = true;
         }
     }
     if need_release {
         ReleaseCapture();
+    }
+    if finished_screen {
+        // Refit & recenter once installation/uninstallation finishes in case resolution/DPI changed mid-install.
+        recenter_and_fit_window(hwnd, state_ptr, 0, false);
     }
     if changed {
         InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -1126,26 +1208,58 @@ fn format_elapsed(st: &AppState) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
-unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC, st: &mut AppState) {
+unsafe fn paint_window(hwnd: HWND, hdc_screen: HDC, rc_paint: &RECT, st: &mut AppState) {
     let mut cr = RECT::default();
     GetClientRect(hwnd, &mut cr);
     let cw = cr.w().max(1);
     let ch = cr.h().max(1);
 
+    let hdr_h = st.s(36);
+    let sb_w = st.s(284);
+    let sb_h = ch.max(st.s(420));
+    let full = st.last_paint_cw_ch != (cw, ch)
+        || (rc_paint.left <= 0 && rc_paint.top <= 0 && rc_paint.right >= cw && rc_paint.bottom >= ch);
+
     let mut backbuf = std::mem::take(&mut st.backbuf);
     let painted = backbuf.paint_frame(hdc_screen, cw, ch, |mem| {
-        st.hits.clear();
-        fill_rect(mem, cr, COL_BG);
-
-        let sb_w = st.s(284);
-        let sb_h = ch.max(st.s(420));
-        paint_header(mem, st, sb_w, cw);
-        paint_sidebar(mem, st, sb_w, sb_h);
-        paint_content(mem, st, sb_w, cw, ch);
-        draw_square_border(mem, cr, COL_OUTER_BORDER);
+        if full {
+            st.hits.clear();
+            fill_rect(mem, cr, COL_BG);
+            paint_header(mem, st, sb_w, cw);
+            paint_sidebar(mem, st, sb_w, sb_h);
+            paint_content(mem, st, sb_w, cw, ch);
+            draw_square_border(mem, cr, COL_OUTER_BORDER);
+        } else {
+            let clip_rc = RECT {
+                left: rc_paint.left.max(0),
+                top: rc_paint.top.max(0),
+                right: rc_paint.right.min(cw),
+                bottom: rc_paint.bottom.min(ch),
+            };
+            let saved = SaveDC(mem);
+            IntersectClipRect(mem, clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom);
+            fill_rect(mem, clip_rc, COL_BG);
+            if clip_rc.top < hdr_h {
+                st.hits.retain(|h| !matches!(h.id, HitId::BtnCopyLog | HitId::BtnGitHub | HitId::BtnWinMin | HitId::BtnWinClose | HitId::DisabledClose));
+                paint_header(mem, st, sb_w, cw);
+            }
+            if clip_rc.left < sb_w && clip_rc.bottom > hdr_h {
+                st.hits.retain(|h| !matches!(h.id, HitId::TabCrtSys | HitId::TabCrtLog | HitId::BtnBoosty));
+                paint_sidebar(mem, st, sb_w, sb_h);
+            }
+            if clip_rc.right > sb_w && clip_rc.bottom > hdr_h {
+                st.hits.retain(|h| matches!(h.id, HitId::BtnCopyLog | HitId::BtnGitHub | HitId::BtnWinMin | HitId::BtnWinClose | HitId::DisabledClose | HitId::TabCrtSys | HitId::TabCrtLog | HitId::BtnBoosty));
+                paint_content(mem, st, sb_w, cw, ch);
+            }
+            if clip_rc.left <= 0 || clip_rc.top <= 0 || clip_rc.right >= cw || clip_rc.bottom >= ch {
+                draw_square_border(mem, cr, COL_OUTER_BORDER);
+            }
+            RestoreDC(mem, saved);
+        }
     });
     st.backbuf = backbuf;
     if painted {
+        st.last_paint_cw_ch = (cw, ch);
         st.last_paint_ms = win32::tick_count();
     }
 }

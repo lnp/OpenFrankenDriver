@@ -60,7 +60,18 @@ pub(super) unsafe fn poke_cat(st: &mut AppState) {
         c.belly_t = dur;
         return;
     }
-    if c.jump_y < -1.5 || matches!(c.behavior, CatBehavior::HopOffPc | CatBehavior::JumpToPc) {
+    if c.jump_y < -1.5
+        || c.jump_v < 0.0
+        || matches!(
+            c.behavior,
+            CatBehavior::HopOffPc
+                | CatBehavior::JumpToPc
+                | CatBehavior::PounceCatch
+                | CatBehavior::PounceCursor
+                | CatBehavior::SidePounce
+                | CatBehavior::HopGrab
+        )
+    {
         c.pending_belly_t = c.pending_belly_t.max(dur);
         return;
     }
@@ -633,10 +644,12 @@ pub(super) unsafe fn tick_cat_and_matrix(hwnd: HWND, st: &mut AppState) {
                     }
                 } else if c.behavior == CatBehavior::AmbushCursor {
                     c.dir = if mdx >= 0.0 { 1.0 } else { -1.0 };
-                    if c.timer <= 0.0 {
+                    if c.timer <= 0.0 && c.hop_cooldown <= 0.0 {
+                        let tgt_x = c.mouse_x.clamp(floor_left, floor_right);
                         c.behavior = CatBehavior::PounceCursor;
                         c.jump_v = -128.0 * scale;
-                        c.jump_vx = (mdx * 2.1).clamp(-135.0 * scale, 135.0 * scale);
+                        c.jump_vx = ((tgt_x - c.x) * 2.1).clamp(-135.0 * scale, 135.0 * scale);
+                        c.hop_cooldown = 1.05;
                         c.phase = 0.0;
                     }
                 }
@@ -723,7 +736,7 @@ pub(super) unsafe fn tick_cat_and_matrix(hwnd: HWND, st: &mut AppState) {
                 let tgx = c.target_col_idx;
                 let tx = (tgx as i32 * rain_cell + rain_cell / 2) as f64;
                 let ty = c.rain_y[tgx];
-                if ty > floor_y + 8.0 || c.timer <= 0.0 {
+                if ty > floor_y + 8.0 || c.timer <= 0.0 || tx < floor_left - 18.0 * scale || tx > floor_right + 18.0 * scale {
                     c.behavior = CatBehavior::Walk;
                     c.timer = 1.5;
                 } else {
@@ -734,10 +747,11 @@ pub(super) unsafe fn tick_cat_and_matrix(hwnd: HWND, st: &mut AppState) {
                         c.x = (c.x + mv).clamp(floor_left, floor_right);
                         c.walk_cycle += mv.abs() * 0.30;
                     }
-                    if ty >= floor_y - 102.0 * scale && ty <= floor_y - 54.0 * scale && dx.abs() < 52.0 * scale {
+                    if c.hop_cooldown <= 0.0 && ty >= floor_y - 102.0 * scale && ty <= floor_y - 54.0 * scale && dx.abs() < 52.0 * scale {
                         c.behavior = CatBehavior::PounceCatch;
                         c.jump_v = -192.0 * scale;
                         c.jump_vx = (dx * 2.1).clamp(-145.0 * scale, 145.0 * scale);
+                        c.hop_cooldown = 1.1;
                         c.phase = 0.0;
                     }
                 }
@@ -777,13 +791,16 @@ pub(super) unsafe fn tick_cat_and_matrix(hwnd: HWND, st: &mut AppState) {
                         c.target_x = floor_left + c.next_rand() * (floor_right - floor_left);
                         c.timer = 2.0 + c.next_rand() * 1.4;
                     } else if r < 0.68 {
-                        c.behavior = CatBehavior::RearBatLog;
                         let log_right = ((sb_w as f64) - 132.0 * scale).max(floor_left + 12.0 * scale);
                         if c.x > log_right {
-                            c.x = floor_left + c.next_rand() * (log_right - floor_left);
+                            c.behavior = CatBehavior::Walk;
+                            c.target_x = floor_left + c.next_rand() * (log_right - floor_left);
+                            c.timer = 2.0;
+                        } else {
+                            c.behavior = CatBehavior::RearBatLog;
+                            c.active_paw = if c.next_rand() > 0.5 { 1 } else { -1 };
+                            c.timer = 1.65;
                         }
-                        c.active_paw = if c.next_rand() > 0.5 { 1 } else { -1 };
-                        c.timer = 1.65;
                     } else if r < 0.84 {
                         c.behavior = CatBehavior::Loaf;
                         c.timer = 2.6 + c.next_rand() * 1.2;
@@ -830,7 +847,9 @@ pub(super) unsafe fn tick_cat_and_matrix(hwnd: HWND, st: &mut AppState) {
     c.paw_extend += (tgt_ext - c.paw_extend) * (dt * 15.0).min(1.0);
 
     c.paw_touching = false;
-    if matches!(c.behavior, CatBehavior::WallReach | CatBehavior::HopGrab | CatBehavior::RearBatLog) && c.rear_amt > 0.45 {
+    if matches!(c.behavior, CatBehavior::WallReach | CatBehavior::HopGrab | CatBehavior::RearBatLog)
+        && (c.rear_amt > 0.35 || c.behavior == CatBehavior::HopGrab)
+    {
         let px = c.x + (c.active_paw as f64) * 8.0 * scale;
         let reach_off = if c.behavior == CatBehavior::RearBatLog {
             54.0 + c.paw_extend * 14.0

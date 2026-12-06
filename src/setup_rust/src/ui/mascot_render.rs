@@ -781,7 +781,7 @@ pub(super) unsafe fn draw_calico_cat_gdip(hdc: HDC, st: &mut AppState, ch: i32, 
         let is_groom = c.behavior == CatBehavior::Groom;
         let is_swat = c.behavior == CatBehavior::SwatCursor
             || (c.behavior == CatBehavior::PlayCaught && matches!(c_mode, Some(CatchPlayMode::PawJuggle | CatchPlayMode::FloorRoll | CatchPlayMode::OrbitSpin)))
-            || (c_mode == Some(CatchPlayMode::PounceSlam) && slam_phase >= 0.58 && slam_phase < 0.88)
+            || (c_mode == Some(CatchPlayMode::PounceSlam) && slam_phase >= 0.58)
             || (c_mode == Some(CatchPlayMode::HighToss) && c.poke_flick > 0.25);
         let is_pounce = matches!(
             c.behavior,
@@ -835,80 +835,107 @@ pub(super) unsafe fn draw_calico_cat_gdip(hdc: HDC, st: &mut AppState, ch: i32, 
             draw_fluffy_head_gdip(gfx, b_body, b_patch, b_white, b_ear, b_eye, b_dark, p_rim, p_eye, hx, hy, -0.45 * dir, dir, sc, false, true, 0.2, -0.7);
         } else {
             let ph = c.walk_cycle as f32;
-            let sw = if is_walk { ph.sin() * 4.8 } else if is_pounce { -5.0 } else { 0.0 };
-            let sw_far = if is_walk { -ph.sin() * 4.8 } else if is_pounce { -3.5 } else { 0.0 };
+            let sw = if is_walk { ph.sin() * 4.8 } else if is_pounce { 1.8 } else { 0.0 };
+            let sw_far = if is_walk { -ph.sin() * 4.8 } else if is_pounce { 3.2 } else { 0.0 };
             let l_f = if is_walk { ph.cos().max(0.0) * 2.5 } else { 0.0 };
             let l_b = if is_walk { (-ph.cos()).max(0.0) * 2.5 } else { 0.0 };
 
             // 1) Far-side background legs (drawn before torso for true 2.5D shoulder/hip depth)
-            if !is_loaf && !is_ambush {
-                let (fh0x, fh0y) = xf(-7.0, body_y + 2.0);
-                let (fhkx, fhky) = xf(-8.6 - sw_far * 0.4, -5.5 - l_f * 0.5);
-                let (fhfx, fhfy) = xf(-6.8 - sw_far, -0.7 - l_f);
-                let _ = GdipDrawLine(gfx, p_thigh_rim, fh0x, fh0y, fhkx, fhky);
-                let _ = GdipDrawLine(gfx, p_thigh_in, fh0x, fh0y, fhkx, fhky);
-                let _ = GdipDrawLine(gfx, p_leg_rim, fhkx, fhky, fhfx, fhfy);
-                let _ = GdipDrawLine(gfx, p_leg_w, fhkx, fhky, fhfx, fhfy);
-                draw_paw_tip(fhfx + 0.8 * dir * sc, fhfy, 2.2, 1.5);
+            if !is_loaf {
+                if is_ambush {
+                    // Tucked far hind paw peeking neatly at the floor right under rear belly
+                    let (fh0x, fh0y) = xf(-7.8, -2.6);
+                    let (fhfx, fhfy) = xf(-10.2, -1.1);
+                    let _ = GdipDrawLine(gfx, p_leg_rim, fh0x, fh0y, fhfx, fhfy);
+                    let _ = GdipDrawLine(gfx, p_leg_w, fh0x, fh0y, fhfx, fhfy);
+                    draw_paw_tip(fhfx + 1.4 * dir * sc, fhfy, 2.0, 1.3);
+                } else {
+                    let (fh0x, fh0y) = xf(-7.0, body_y + 2.0);
+                    let (fhkx, fhky) = xf(-8.6 - sw_far * 0.4, -5.5 - l_f * 0.5);
+                    let (fhfx, fhfy) = xf(-6.8 - sw_far, -0.7 - l_f);
+                    let _ = GdipDrawLine(gfx, p_thigh_rim, fh0x, fh0y, fhkx, fhky);
+                    let _ = GdipDrawLine(gfx, p_thigh_in, fh0x, fh0y, fhkx, fhky);
+                    let _ = GdipDrawLine(gfx, p_leg_rim, fhkx, fhky, fhfx, fhfy);
+                    let _ = GdipDrawLine(gfx, p_leg_w, fhkx, fhky, fhfx, fhfy);
+                    draw_paw_tip(fhfx + 0.8 * dir * sc, fhfy, 2.2, 1.5);
+                }
 
-                // Far front leg stays firmly grounded while near paw swats cursor or grooms!
-                let (ff0x, ff0y) = xf(9.6, body_y + 1.5);
+                // Far front leg: clean forward reach with dark chest separation from head
+                let (ff0x, ff0y) = xf(
+                    if is_ambush { 10.6 } else if is_pounce { 9.2 } else { 9.6 },
+                    if is_pounce { body_y + 1.0 } else { body_y + 1.5 },
+                );
                 let (ff1x, ff1y) = if is_swat || is_groom {
                     xf(10.6, -0.7)
                 } else if is_pounce {
-                    xf(15.6, body_y - 2.8)
+                    xf(17.6, body_y - 0.4)
+                } else if is_ambush {
+                    xf(19.2, -1.7)
                 } else {
                     xf(9.8 - sw, -0.7 - l_b)
                 };
                 let _ = GdipDrawLine(gfx, p_leg_rim, ff0x, ff0y, ff1x, ff1y);
                 let _ = GdipDrawLine(gfx, p_leg_w, ff0x, ff0y, ff1x, ff1y);
-                draw_paw_tip(ff1x + 0.9 * dir * sc, ff1y, 2.3, 1.6);
+                draw_paw_tip(ff1x + 0.8 * dir * sc, ff1y, 2.2, 1.5);
             }
 
-            // 2) Fluffy Calico torso, orange saddle, and white chest
+            // 2) Fluffy Calico torso, orange saddle, and white chest (omitted in pounce so white paws never merge into white chest)
             let (tx1, ty1) = xf(-1.0, body_y);
             let bh = if is_loaf || is_ambush { 6.2 } else { 5.4 };
             let _ = GdipFillEllipse(gfx, b_body, tx1 - 12.6 * sc, ty1 - bh * sc, 25.2 * sc, bh * 2.0 * sc);
             let _ = GdipDrawEllipse(gfx, p_rim, tx1 - 12.6 * sc, ty1 - bh * sc, 25.2 * sc, bh * 2.0 * sc);
             let (px1, py1) = xf(-2.5, body_y - 1.2);
             let _ = GdipFillEllipse(gfx, b_patch, px1 - 4.8 * sc, py1 - 3.0 * sc, 9.6 * sc, 6.0 * sc);
-            let (cx1, cy1) = xf(9.2, body_y + 0.6);
-            let _ = GdipFillEllipse(gfx, b_white, cx1 - 3.8 * sc, cy1 - 3.4 * sc, 7.6 * sc, 6.8 * sc);
+            if !is_pounce {
+                let (cx1, cy1) = xf(9.2, body_y + 0.6);
+                let _ = GdipFillEllipse(gfx, b_white, cx1 - 3.8 * sc, cy1 - 3.0 * sc, 7.6 * sc, 6.0 * sc);
+            }
 
-            // 3) Near-side foreground legs/paws (drawn AFTER torso & chest so limbs visibly connect and stand/swat!)
-            if !is_loaf && !is_ambush {
-                let (h0x, h0y) = xf(-9.4, body_y + 1.8);
-                let (hkx, hky) = xf(-11.2 - sw * 0.4, -5.5 - l_b * 0.5);
-                let (hfx, hfy) = xf(-9.4 - sw, -0.5 - l_b);
-                let _ = GdipDrawLine(gfx, p_thigh_rim, h0x, h0y, hkx, hky);
-                let _ = GdipDrawLine(gfx, p_thigh_in, h0x, h0y, hkx, hky);
-                let _ = GdipDrawLine(gfx, p_leg_rim, hkx, hky, hfx, hfy);
-                let _ = GdipDrawLine(gfx, p_leg_w, hkx, hky, hfx, hfy);
-                draw_paw_tip(hfx + 0.8 * dir * sc, hfy, 2.3, 1.5);
-
-                let (f0x, f0y) = xf(6.8, body_y + 1.8);
-                let (f1x, f1y) = if is_swat {
-                    xf(16.2, body_y - (if c_mode == Some(CatchPlayMode::PawJuggle) { 8.0 } else { 2.2 }) - (c.paw_extend as f32) * 5.2)
-                } else if is_groom {
-                    xf(14.4, body_y - 3.2 + (tf * 8.0).sin() * 1.6)
-                } else if is_pounce {
-                    xf(16.6, body_y - 5.2)
+            // 3) Near-side foreground legs/paws
+            if !is_loaf {
+                if is_ambush {
+                    // Tucked near hind paw folded quietly right under rear belly (no frog-knee sticking up)
+                    let (hkx, hky) = xf(-6.2, -2.5);
+                    let (hfx, hfy) = xf(-8.6, -1.0);
+                    let _ = GdipDrawLine(gfx, p_leg_rim, hkx, hky, hfx, hfy);
+                    let _ = GdipDrawLine(gfx, p_leg_w, hkx, hky, hfx, hfy);
+                    draw_paw_tip(hfx + 1.5 * dir * sc, hfy, 2.2, 1.4);
                 } else {
-                    xf(7.0 + sw, -0.5 - l_f)
-                };
-                let _ = GdipDrawLine(gfx, p_leg_rim, f0x, f0y, f1x, f1y);
-                let _ = GdipDrawLine(gfx, p_leg_w, f0x, f0y, f1x, f1y);
-                draw_paw_tip(f1x + (if is_swat || is_pounce { 0.4 } else { 0.9 }) * dir * sc, f1y, 2.4, 1.7);
+                    let (h0x, h0y) = xf(-9.4, body_y + 1.8);
+                    let (hkx, hky) = xf(-11.2 - sw * 0.4, -5.5 - l_b * 0.5);
+                    let (hfx, hfy) = xf(-9.4 - sw, -0.5 - l_b);
+                    let _ = GdipDrawLine(gfx, p_thigh_rim, h0x, h0y, hkx, hky);
+                    let _ = GdipDrawLine(gfx, p_thigh_in, h0x, h0y, hkx, hky);
+                    let _ = GdipDrawLine(gfx, p_leg_rim, hkx, hky, hfx, hfy);
+                    let _ = GdipDrawLine(gfx, p_leg_w, hkx, hky, hfx, hfy);
+                    draw_paw_tip(hfx + 0.8 * dir * sc, hfy, 2.3, 1.5);
+
+                    let (f0x, f0y) = xf(
+                        if is_pounce { 7.2 } else { 6.8 },
+                        if is_pounce { body_y + 2.8 } else { body_y + 1.8 },
+                    );
+                    let (f1x, f1y) = if is_swat {
+                        xf(16.2, body_y - (if c_mode == Some(CatchPlayMode::PawJuggle) { 8.0 } else { 2.2 }) - (c.paw_extend as f32) * 5.2)
+                    } else if is_groom {
+                        xf(14.4, body_y - 3.2 + (tf * 8.0).sin() * 1.6)
+                    } else if is_pounce {
+                        xf(15.4, body_y + 3.6)
+                    } else {
+                        xf(7.0 + sw, -0.5 - l_f)
+                    };
+                    let _ = GdipDrawLine(gfx, p_leg_rim, f0x, f0y, f1x, f1y);
+                    let _ = GdipDrawLine(gfx, p_leg_w, f0x, f0y, f1x, f1y);
+                    draw_paw_tip(f1x + (if is_swat { 0.4 } else { 0.8 }) * dir * sc, f1y, 2.3, 1.6);
+                }
             } else {
-                // Both tucked/crouched front paws clearly visible in front of chest in Loaf & Ambush
-                let (lp0x, lp0y) = if is_ambush { xf(12.2, -1.7) } else { xf(10.6, -1.6) };
-                let (lp1x, lp1y) = if is_ambush { xf(7.4, -1.4) } else { xf(6.6, -1.5) };
+                let (lp0x, lp0y) = xf(10.6, -1.6);
+                let (lp1x, lp1y) = xf(6.6, -1.5);
                 draw_paw_tip(lp0x, lp0y, 2.8, 1.7);
                 draw_paw_tip(lp1x, lp1y, 2.9, 1.8);
             }
 
-            let hx_l = (if is_ambush { 11.0 } else { 9.8 }) + if is_shake { (tf * 22.0).sin() * 3.0 } else { 0.0 };
-            let hy_l = body_y - (if is_ambush { 3.2 } else { 6.0 }) + if is_shake { (tf * 11.0).cos() * 1.8 } else { 0.0 };
+            let hx_l = (if is_ambush { 11.0 } else if is_pounce { 6.0 } else { 9.8 }) + if is_shake { (tf * 22.0).sin() * 3.0 } else { 0.0 };
+            let hy_l = body_y - (if is_ambush { 3.2 } else if is_pounce { 8.8 } else { 6.0 }) + if is_shake { (tf * 11.0).cos() * 1.8 } else { 0.0 };
             let (hx, hy) = xf(hx_l, hy_l);
             let tilt = if is_shake {
                 (tf * 22.0).sin() * 0.35
@@ -919,7 +946,7 @@ pub(super) unsafe fn draw_calico_cat_gdip(hdc: HDC, st: &mut AppState, ch: i32, 
             } else if c.behavior == CatBehavior::HopOffPc {
                 0.22
             } else if is_pounce {
-                -0.2
+                -0.12
             } else {
                 0.0
             };
@@ -935,6 +962,18 @@ pub(super) unsafe fn draw_calico_cat_gdip(hdc: HDC, st: &mut AppState, ch: i32, 
                 hx, hy, tilt * dir, dir, sc, c.blink_t < 0.0 || is_groom, is_ambush || is_pounce || is_swat || is_shake,
                 0.35, look_y,
             );
+
+            // Foreground crouched front leg drawn after head only in Ambush so ground paws peek ahead of chin
+            if is_ambush {
+                let (f0x, f0y) = xf(6.8, body_y + 2.0);
+                let (elx, ely) = xf(9.6, -2.5);
+                let (f1x, f1y) = xf(14.6, -0.8);
+                let _ = GdipDrawLine(gfx, p_leg_rim, f0x, f0y, elx, ely);
+                let _ = GdipDrawLine(gfx, p_leg_rim, elx, ely, f1x, f1y);
+                let _ = GdipDrawLine(gfx, p_leg_w, f0x, f0y, elx, ely);
+                let _ = GdipDrawLine(gfx, p_leg_w, elx, ely, f1x, f1y);
+                draw_paw_tip(f1x + 0.8 * dir * sc, f1y, 2.6, 1.7);
+            }
         }
     }
 

@@ -79,6 +79,7 @@ pub(super) enum HitId {
     BtnDoneClose,
     BtnUninstallConfirm,
     BtnUninstallBack,
+    BtnBoosty,
 }
 
 pub(super) struct HitRect {
@@ -410,6 +411,7 @@ pub(super) struct AppState {
     pub(super) last_paint_ms: u64,
     pub(super) showcase_dib: super::showcase_v12::ShowcaseDibCache,
     pub(super) backbuf: ofd_core::gdi_shared::BackBuffer,
+    pub(super) last_paint_cw_ch: (i32, i32),
     pub(super) fonts: FontCache,
     pub(super) dots_first_cx: f32,
     pub(super) dots_step_x: f32,
@@ -419,6 +421,8 @@ pub(super) struct AppState {
     pub(super) dpi: i32,
     pub(super) last_work_w: i32,
     pub(super) last_work_h: i32,
+    pub(super) user_moved: bool,
+    pub(super) drag_start_pos: Option<(i32, i32)>,
     pub(super) hover: HitId,
     pub(super) hits: Vec<HitRect>,
     pub(super) progress: u32,
@@ -438,6 +442,7 @@ pub(super) struct AppState {
     pub(super) crt_revealed_chars: usize,
     pub(super) crt_wrap_cache_key: (usize, u64, i32, i32),
     pub(super) crt_wrap_cache: Vec<Vec<(char, u8)>>,
+    pub(super) slide_txt_cache: ((usize, i32, i32, bool), i32, i32, i32),
     pub(super) crt_blink_on: bool,
     pub(super) install_start_ms: Option<u64>,
     pub(super) install_end_ms: Option<u64>,

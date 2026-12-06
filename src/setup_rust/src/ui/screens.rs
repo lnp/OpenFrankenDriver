@@ -222,38 +222,47 @@ pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i3
         let tx1 = right_guard.max(tx0 + st.s(180));
         let txt_w = (tx1 - tx0).max(st.s(180));
 
-        // Measure auto-fitted title height (1..2 lines, shrinking font cleanly so long titles never clip)
-        let mut chosen_font_opt: Option<HFONT> = None;
-        let mut title_h = st.s(26);
-        for px in [21, 19, 17, 15] {
-            let cand = make_font(st, px, FW_BOLD, false);
-            let old_f = SelectObject(hdc, cand as HGDIOBJ);
-            let mut calc = RECT { left: tx0, top: 0, right: tx0 + txt_w, bottom: 0 };
-            let w_t = to_wide(&slide_title);
-            DrawTextW(hdc, w_t.as_ptr(), -1, &mut calc, DT_LEFT | DT_WORDBREAK | 0x0400 /* DT_CALCRECT */ | DT_NOPREFIX);
-            SelectObject(hdc, old_f);
-            let single_h = st.s(px + 8);
-            if calc.h() <= single_h || px == 15 {
-                chosen_font_opt = Some(cand);
-                title_h = calc.h().min(st.s(54));
-                break;
+        let cache_key = (idx, txt_w, st.dpi, crate::i18n::is_ru());
+        let (title_px, title_h, quote_h) = if st.slide_txt_cache.0 == cache_key {
+            (st.slide_txt_cache.1, st.slide_txt_cache.2, st.slide_txt_cache.3)
+        } else {
+            let mut fit_px = 15;
+            let mut fit_th = st.s(26);
+            for px in [21, 19, 17, 15] {
+                let cand = make_font(st, px, FW_BOLD, false);
+                let old_f = SelectObject(hdc, cand as HGDIOBJ);
+                let mut calc = RECT { left: tx0, top: 0, right: tx0 + txt_w, bottom: 0 };
+                let w_t = to_wide(&slide_title);
+                DrawTextW(hdc, w_t.as_ptr(), -1, &mut calc, DT_LEFT | DT_WORDBREAK | 0x0400 /* DT_CALCRECT */ | DT_NOPREFIX);
+                SelectObject(hdc, old_f);
+                let single_h = st.s(px + 8);
+                if calc.h() <= single_h || px == 15 {
+                    fit_px = px;
+                    fit_th = calc.h().min(st.s(54));
+                    break;
+                }
             }
-        }
-        let chosen_font = chosen_font_opt.unwrap_or_else(|| make_font(st, 15, FW_BOLD, false));
-
-        // Measure quote height cleanly
+            let q_h = {
+                let quote_tmp = if crate::i18n::is_ru() {
+                    format!("«{slide_quote}»")
+                } else {
+                    format!("\"{slide_quote}\"")
+                };
+                let old_f = SelectObject(hdc, f_quote as HGDIOBJ);
+                let mut calc = RECT { left: tx0, top: 0, right: tx0 + txt_w, bottom: 0 };
+                let w_q = to_wide(&quote_tmp);
+                DrawTextW(hdc, w_q.as_ptr(), -1, &mut calc, DT_LEFT | DT_WORDBREAK | 0x0400 | DT_NOPREFIX);
+                SelectObject(hdc, old_f);
+                calc.h().min(st.s(64))
+            };
+            st.slide_txt_cache = (cache_key, fit_px, fit_th, q_h);
+            (fit_px, fit_th, q_h)
+        };
+        let chosen_font = make_font(st, title_px, FW_BOLD, false);
         let quote_str = if crate::i18n::is_ru() {
             format!("«{slide_quote}»")
         } else {
             format!("\"{slide_quote}\"")
-        };
-        let quote_h = {
-            let old_f = SelectObject(hdc, f_quote as HGDIOBJ);
-            let mut calc = RECT { left: tx0, top: 0, right: tx0 + txt_w, bottom: 0 };
-            let w_q = to_wide(&quote_str);
-            DrawTextW(hdc, w_q.as_ptr(), -1, &mut calc, DT_LEFT | DT_WORDBREAK | 0x0400 | DT_NOPREFIX);
-            SelectObject(hdc, old_f);
-            calc.h().min(st.s(64))
         };
 
         let has_author = !slide_author.is_empty();

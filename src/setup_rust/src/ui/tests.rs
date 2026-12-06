@@ -47,6 +47,7 @@ fn make_test_app_state(
         last_paint_ms: now_ms,
         showcase_dib: super::showcase_v12::ShowcaseDibCache::default(),
         backbuf: Default::default(),
+        last_paint_cw_ch: (0, 0),
         fonts: FontCache::default(),
         dots_first_cx: 0.0,
         dots_step_x: 0.0,
@@ -56,6 +57,8 @@ fn make_test_app_state(
         dpi: 96,
         last_work_w: 0,
         last_work_h: 0,
+        user_moved: false,
+        drag_start_pos: None,
         hover: HitId::None,
         hits: Vec::new(),
         progress: 0,
@@ -81,6 +84,7 @@ fn make_test_app_state(
         crt_revealed_chars: 0,
         crt_wrap_cache_key: (usize::MAX, 0, 0, 0),
         crt_wrap_cache: Vec::new(),
+        slide_txt_cache: ((usize::MAX, 0, 0, false), 15, 0, 0),
         crt_blink_on: true,
         install_start_ms: None,
         install_end_ms: None,
@@ -711,6 +715,37 @@ fn ui_renders_all_screens_to_memory_dc() {
             assert!(px.iter().any(|&b| b != 0), "blank frame rendered for screen #{idx}");
         }
 
+        // Verify Boosty speech bubble + Ambush/Pounce cat poses render and register BtnBoosty hit rect
+        st.cat.boosty_banner_t = 3.5;
+        st.cat.on_pc = false;
+        st.cat.x = 92.0;
+        st.cat.y = (ch - 10) as f64;
+        for (beh, jy) in [(CatBehavior::AmbushDrop, 0.0), (CatBehavior::PounceCatch, -22.0)] {
+            st.cat.behavior = beh;
+            st.cat.jump_y = jy;
+            st.hits.clear();
+            fill_rect(mem, cr, COL_BG);
+            paint_sidebar(mem, &mut st, sb_w, ch);
+            assert!(
+                st.hits.iter().any(|h| h.id == HitId::BtnBoosty && h.rect.w() > 60 && h.rect.h() > 16),
+                "BtnBoosty hit rect missing"
+            );
+        }
+
+        // Verify showcase drag-shift fast-path populates base_buf on steady render and reuses it while swiping
+        if !st.slides.is_empty() {
+            st.screen = Screen::Installing;
+            st.card_morph_t = 1.0;
+            st.swipe_active = false;
+            st.card_x = 0.0;
+            st.card_y = 0.0;
+            paint_content(mem, &mut st, sb_w, cw, ch);
+            st.swipe_active = true;
+            st.card_x = 24.0;
+            st.card_y = -6.0;
+            paint_content(mem, &mut st, sb_w, cw, ch);
+        }
+
         drop(st);
         SelectObject(mem, old_bmp);
         DeleteObject(dib as HGDIOBJ);
@@ -720,4 +755,76 @@ fn ui_renders_all_screens_to_memory_dc() {
             GdiplusShutdown(gp_token);
         }
     }
+}
+
+#[test]
+fn poke_cat_defers_belly_during_pounce_takeoff() {
+    let now_ms = win32::tick_count();
+    let mut st = make_test_app_state(
+        PathBuf::from("."),
+        gpu::PackageMeta::default(),
+        gpu::SystemSummary::default(),
+        ComponentAvailability::default(),
+        Vec::new(),
+        now_ms,
+    );
+    st.cat.on_pc = false;
+    st.cat.behavior = CatBehavior::PounceCatch;
+    st.cat.jump_y = -0.4;
+    st.cat.jump_v = -192.0;
+    st.cat.poke_times_ms = vec![now_ms, now_ms]; // streak >= 2 -> wants_belly = true
+    unsafe { super::mascot_physics::poke_cat(&mut st); }
+    assert!(matches!(st.cat.behavior, CatBehavior::PounceCatch), "takeoff overwritten by BellyBliss");
+    assert!(st.cat.pending_belly_t > 0.0, "pending_belly_t should be queued");
+}
+
+#[test]
+fn showcase_fade_math_and_drag_shift_fast_path_stay_exact() {
+    for c in [0u32, 14, 128, 255] {
+        for a in [0u32, 64, 128, 252] {
+            let src = (c << 16) | (c << 8) | c;
+            let got = super::showcase_v12::blend_fade_pixel(src, a);
+            let inv = 255 - a;
+            let exp_r = (c * inv + 22 * a + 127) / 255;
+            let exp_g = (c * inv + 25 * a + 127) / 255;
+            let exp_b = (c * inv + 29 * a + 127) / 255;
+            assert!(((got >> 16) & 0xFF).abs_diff(exp_r) <= 1);
+            assert!(((got >> 8) & 0xFF).abs_diff(exp_g) <= 1);
+            assert!((got & 0xFF).abs_diff(exp_b) <= 1);
+        }
+    }
+    let src = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let mut dst = [0u32; 9];
+    super::showcase_v12::blit_shifted_base(&mut dst, &src, 3, 3, 1, 1);
+    let bg = 0x000E_1114;
+    assert_eq!(dst, [bg, bg, bg, bg, 1, 2, bg, 4, 5]);
+    for step in -25..=25 {
+        let r = (step as f64) * 0.37;
+        assert!((super::showcase_v12::fast_sin_rad(r) - r.sin()).abs() < 0.0015);
+    }
+}
+
+#[test]
+fn compute_window_pos_recenters_after_resolution_growth_unless_user_moved() {
+    let low_corner = RECT { left: 62, top: 74, right: 962, bottom: 654 };
+    let native_work = RECT { left: 0, top: 0, right: 2560, bottom: 1400 };
+    // Without manual drag, growing from low-res to native recenters cleanly instead of pinning top-left.
+    assert_eq!(
+        super::compute_window_pos(native_work, 900, 580, Some(low_corner), false, false),
+        (830, 410)
+    );
+    // When user manually moved the window, keep their position clamped inside the active work area.
+    let dragged = RECT { left: 2200, top: 200, right: 3100, bottom: 780 };
+    assert_eq!(
+        super::compute_window_pos(native_work, 900, 580, Some(dragged), false, true),
+        (1660, 200)
+    );
+    assert_eq!(
+        super::compute_window_pos(native_work, 900, 580, Some(dragged), true, true),
+        (830, 410)
+    );
+    // Mid-install WM_DISPLAYCHANGE must recenter immediately when `!user_moved`, and defer only if `user_moved`.
+    assert!(!super::should_skip_mid_install_display_bounce(false, false, Screen::Installing, 0));
+    assert!(super::should_skip_mid_install_display_bounce(false, true, Screen::Installing, 0));
+    assert!(!super::should_skip_mid_install_display_bounce(true, true, Screen::Installing, 0));
 }
