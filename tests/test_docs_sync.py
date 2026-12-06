@@ -64,7 +64,7 @@ class TestSyncReleaseDocs(unittest.TestCase):
                 rd_en = f.read()
             self.assertIn("OpenFrankenDriver_v2_Beta_621.40.exe".replace("621.40", "625.10"), rd_en)
             self.assertIn("**10 mutant GPU entries**", rd_en)
-            self.assertIn("Supports **10 configurations**", rd_en)
+            self.assertIn("10 configurations", rd_en)
             self.assertIn("GPU 10", rd_en)
             self.assertIn("~610–640 MiB", rd_en)
             self.assertNotIn("17 games", rd_en)

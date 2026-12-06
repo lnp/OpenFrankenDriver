@@ -7,8 +7,21 @@
 
 <br>
 
-**Открытый нативный драйвер NVIDIA с установщиком на Rust для мобильно-десктопных видеокарт-мутантов**  
-<!--OFD:GPU_LIST_RU--><sub>*Поддерживается **70 конфигураций** ([таблица Hardware ID](docs/SUPPORTED_DEVICES.md)):*<br>**RTX 5090m / 5080m / 5060m** · **RTX 4090m / 4080m / 4070m / 4060m / 4050m** · **RTX 3080m Ti / 3080m / 3070m Ti / 3070m / 3060 SUPER / 3060m / 3050m Ti / 3050m**<br>**RTX 2080 Super / 2080m Super / 2080 / 2080m / 2070 Super / 2070 / 2070m / 2060 / 2050** · **GTX 1660m Ti**<br>**RTX PRO 5000 Blackwell** · **RTX 5000 / 4000 / 3500 / 2000 Ada** · **RTX A5500m / A5000m / A4500m / A4000m / A3000 / A2000m / A1000m** · **Quadro RTX 3000**</sub><!--/OFD:GPU_LIST_RU-->
+**Открытый нативный драйвер NVIDIA с установщиком на Rust для мобильно-десктопных видеокарт-мутантов**
+
+</div>
+
+<!--OFD:GPU_LIST_RU-->
+| Подкласс | Поддерживаемые модели (70 конфигураций · [таблица HWID](docs/SUPPORTED_DEVICES.md)) |
+| :--- | :--- |
+| **— RTX 50 (Blackwell)** | RTX 5090m, RTX 5080m, RTX 5060m |
+| **— RTX 40 (Ada)** | RTX 4090m, RTX 4080m, RTX 4070m, RTX 4060m, RTX 4050m |
+| **— RTX 30 (Ampere)** | RTX 3080m Ti, RTX 3080m, RTX 3070m Ti, RTX 3070m, RTX 3060 SUPER, RTX 3060m, RTX 3050m Ti, RTX 3050m |
+| **— RTX 20 / GTX 16** | RTX 2080 Super, RTX 2080m Super, RTX 2080, RTX 2080m, RTX 2070 Super, RTX 2070, RTX 2070m, RTX 2060, RTX 2050, GTX 1660m Ti |
+| **— Workstation / PRO** | RTX PRO 5000 Blackwell, RTX 5000 / 4000 / 3500 / 2000 Ada, RTX A5500m, A5000m, A4500m, A4000m, A3000, A2000m, A1000m, Quadro RTX 3000 |
+<!--/OFD:GPU_LIST_RU-->
+
+<div align="center">
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![NVIDIA Driver Version](https://img.shields.io/badge/NVIDIA-621.47%20WHQL-76B900?logo=nvidia)](https://www.nvidia.com)

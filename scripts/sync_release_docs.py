@@ -258,7 +258,7 @@ def _update_readme_v1_block(text, is_ru, driver_ver=None, release_ver=None, v1_u
 
 
 def _render_gpu_list_html(devices, is_ru):
-    """Render concise grouped list of unique supported GPU models from SSOT devices list."""
+    """Render left-aligned Markdown table (Variant 5) of unique supported GPU models grouped by subclass."""
     seen = []
     for dev in devices:
         raw = str(dev.get("name", "")).strip()
@@ -301,47 +301,45 @@ def _render_gpu_list_html(devices, is_ru):
                 out.append(name[len(prefix):])
             else:
                 out.append(name)
-        return " / ".join(out)
+        return ", ".join(out)
 
-    line1_parts = []
+    rows = []
     if rtx50:
-        line1_parts.append(f"**{_strip_group(rtx50, 'RTX ')}**")
+        rows.append(("**— RTX 50 (Blackwell)**", ", ".join(rtx50)))
     if rtx40:
-        line1_parts.append(f"**{_strip_group(rtx40, 'RTX ')}**")
+        rows.append(("**— RTX 40 (Ada)**", ", ".join(rtx40)))
     if rtx30:
-        line1_parts.append(f"**{_strip_group(rtx30, 'RTX ')}**")
+        rows.append(("**— RTX 30 (Ampere)**", ", ".join(rtx30)))
+    if rtx20_gtx:
+        rows.append(("**— RTX 20 / GTX 16**", ", ".join(rtx20_gtx)))
 
-    rtx20_only = [n for n in rtx20_gtx if n.startswith("RTX 20")]
-    gtx16_only = [n for n in rtx20_gtx if n.startswith("GTX 16")]
-    line2_parts = []
-    if rtx20_only:
-        line2_parts.append(f"**{_strip_group(rtx20_only, 'RTX ')}**")
-    if gtx16_only:
-        line2_parts.append(f"**{' / '.join(gtx16_only)}**")
-
-    line3_parts = []
+    ws_parts = []
     if pro_bl:
-        line3_parts.append(f"**{' / '.join(pro_bl)}**")
+        ws_parts.extend(pro_bl)
     if ada_ws:
         ada_nums = [re.sub(r"^RTX\s+|\s+Ada$", "", n) for n in ada_ws]
-        line3_parts.append(f"**RTX {' / '.join(ada_nums)} Ada**")
+        ws_parts.append(f"RTX {' / '.join(ada_nums)} Ada")
     if a_ws:
-        line3_parts.append(f"**{_strip_group(a_ws, 'RTX ')}**")
+        ws_parts.append(_strip_group(a_ws, "RTX "))
     if quadro:
-        line3_parts.append(f"**{' / '.join(quadro)}**")
+        ws_parts.extend(quadro)
+    if ws_parts:
+        rows.append(("**— Workstation / PRO**", ", ".join(ws_parts)))
     if other:
-        line3_parts.append(f"**{' / '.join(other)}**")
+        rows.append(("**— Прочие**" if is_ru else "**— Other**", ", ".join(other)))
 
-    lines = [" · ".join(p) for p in (line1_parts, line2_parts, line3_parts) if p]
     n = len(devices)
     if is_ru:
         w = _ru_plural(n, "конфигурация", "конфигурации", "конфигураций")
-        hdr = f"Поддерживается **{n} {w}** ([таблица Hardware ID](docs/SUPPORTED_DEVICES.md)):"
+        hdr = f"| Подкласс | Поддерживаемые модели ({n} {w} · [таблица HWID](docs/SUPPORTED_DEVICES.md)) |"
     else:
         w = "configuration" if n == 1 else "configurations"
-        hdr = f"Supports **{n} {w}** ([Hardware ID table](docs/SUPPORTED_DEVICES.md)):"
-    body = "<br>".join(lines)
-    return f"<sub>*{hdr}*<br>{body}</sub>"
+        hdr = f"| Subclass | Supported Models ({n} {w} · [HWID table](docs/SUPPORTED_DEVICES.md)) |"
+
+    table_lines = [hdr, "| :--- | :--- |"]
+    for sub, models in rows:
+        table_lines.append(f"| {sub} | {models} |")
+    return "\n" + "\n".join(table_lines) + "\n"
 
 
 def _replace_marker(text, marker_name, value, fallback_rx=None):
