@@ -33,7 +33,7 @@
 
 <a href="https://disk.yandex.ru/d/Z8H0s2wQKBtYcg"><img src="assets/btn_download_v2_en.svg" alt="Download OpenFrankenDriver 621.47 v2 (Yandex Disk, ~911 MiB)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_v3_half.svg" alt="Support on Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_v3_en_half.svg" alt="Donate via YooMoney (410012971644163)" height="48"></a>
 <br>
-<a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_en.svg" alt="Download OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Yandex Disk" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1_green.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) on GitHub" height="48"></a>
+<a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_en.svg" alt="Download OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Yandex Disk" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1_flat.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) on GitHub" height="48"></a>
 <br>
 <sub><em><b>v2</b> — primary fast native Rust installer &nbsp;•&nbsp; <b>v1</b> — classic legacy NVI2 installer</em></sub>
 
