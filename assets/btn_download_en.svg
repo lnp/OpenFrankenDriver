@@ -1,9 +1,34 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 414 48" width="414" height="48" role="img" aria-label="Download 621.47 v2">
+  <defs>
+    <clipPath id="dlc"><rect x="5" y="1" width="408" height="46"/></clipPath>
+    <clipPath id="dlgw"><rect x="11" y="1" width="26" height="46"><animateTransform attributeName="transform" type="translate" values="-34 0;-34 0;420 0;420 0;-34 0" keyTimes="0;0.12;0.72;0.73;1" dur="11.00s" repeatCount="indefinite"/></rect></clipPath>
+    <linearGradient id="dlg" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#A2FF38" stop-opacity="0"/>
+      <stop offset="65%" stop-color="#A2FF38" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#A2FF38" stop-opacity="0.44"/>
+    </linearGradient>
+  </defs>
   <rect width="414" height="48" fill="#142C17" stroke="#76B900"/>
+  <g clip-path="url(#dlc)">
+    <g opacity="0">
+      <rect x="0" y="1" width="24" height="46" fill="url(#dlg)"/>
+      <rect x="24" y="1" width="2.2" height="46" fill="#A2FF38"/>
+      <rect x="24.4" y="1" width="0.9" height="46" fill="#FFFFFF" opacity="0.95"/>
+      <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.12;0.17;0.67;0.72;1" dur="11.00s" repeatCount="indefinite"/>
+      <animateTransform attributeName="transform" type="translate" values="-34 0;-34 0;420 0;420 0;-34 0" keyTimes="0;0.12;0.72;0.73;1" dur="11.00s" repeatCount="indefinite"/>
+    </g>
+  </g>
   <rect width="5" height="48" fill="#A2FF38"/>
+  <rect width="5" height="48" fill="#FFFFFF" opacity="0"><animate attributeName="opacity" values="0;0;0.75;0;0" keyTimes="0;0.02;0.055;0.11;1" dur="11.00s" repeatCount="indefinite"/></rect>
   <g transform="translate(20,12)" fill="none" stroke="#B8FF44" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">
+    <animate attributeName="stroke" values="#B8FF44;#B8FF44;#FFFFFF;#B8FF44;#B8FF44" keyTimes="0;0.14;0.1755;0.23;1" dur="11.00s" repeatCount="indefinite"/>
     <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>
   </g>
   <text x="58" y="30" font-family="Consolas, 'Cascadia Mono', monospace" font-size="14" font-weight="700" fill="#F4FFF5">DOWNLOAD 621.47 v2.0</text>
   <text x="394" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#9EF01A">[STABLE • 911 MiB]</text>
+  <g clip-path="url(#dlgw)" opacity="0">
+    <animate attributeName="opacity" values="0;0;0.95;0.95;0;0" keyTimes="0;0.12;0.17;0.67;0.72;1" dur="11.00s" repeatCount="indefinite"/>
+    <text x="58" y="30" font-family="Consolas, 'Cascadia Mono', monospace" font-size="14" font-weight="700" fill="#A2FF38">DOWNLOAD 621.47 v2.0</text>
+    <text x="394" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="12" fill="#FFFFFF">[STABLE • 911 MiB]</text>
+  </g>
 </svg>
