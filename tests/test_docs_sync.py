@@ -79,7 +79,7 @@ class TestSyncReleaseDocs(unittest.TestCase):
 
             # Marker sync works even when surrounding prose changes
             with open(os.path.join(td, "README_EN.md"), "w", encoding="utf-8") as f:
-                f.write(rd_en.replace("Open-source native NVIDIA driver", "Custom native NVIDIA driver"))
+                f.write(rd_en.replace("NVIDIA WHQL driver package", "Custom WHQL driver package"))
             ch_prose, _ = sync_release_docs.sync_all(repo_dir=td, version="625.10", size_bytes=850 * 1024 * 1024, check=True)
             self.assertNotIn("README_EN.md", ch_prose)
 

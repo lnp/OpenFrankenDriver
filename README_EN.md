@@ -7,7 +7,7 @@
 
 <br>
 
-**Open-source native NVIDIA driver & pure-Rust installer for mobile-on-desktop mutant GPUs**
+**NVIDIA WHQL driver package with an open-source Rust installer for mutant GPUs**
 
 </div>
 
