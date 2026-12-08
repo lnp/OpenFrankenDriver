@@ -456,7 +456,7 @@ def render_release_notes_md(payload, download_url=None):
     dl_line_en = f"- **Download (`{exe_name}`):** {download_url}\n" if download_url else ""
     return (
         f"# OpenFrankenDriver {ver} v2.0\n\n"
-        f"## 🇷🇺 Русский\n\n"
+        f"## Русский\n\n"
         f"### Установка, совместимость, стабильность и откаты\n"
         f"- Базовый драйвер: **NVIDIA {ver} WHQL** (`{gpus}` конфигураций видеокарт-мутантов, `RM1457588=1`).\n"
         f"- *(Добавьте сюда ключевые фиксы установки, совместимости и откатов)*\n\n"
@@ -471,7 +471,7 @@ def render_release_notes_md(payload, download_url=None):
         f"- Размер: **~{size_mib} МиБ** (`{size_bytes}` байт)\n"
         f"- SHA-256: `{sha256}`\n\n"
         f"---\n\n"
-        f"## 🇬🇧 English\n\n"
+        f"## English\n\n"
         f"### Installation, Compatibility, Stability & Rollback\n"
         f"- Base driver: **NVIDIA {ver} WHQL** (`{gpus}` mutant GPU entries, `RM1457588=1`).\n"
         f"- *(Add key install, compatibility, and rollback fixes here)*\n\n"
