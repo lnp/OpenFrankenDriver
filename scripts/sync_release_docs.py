@@ -167,8 +167,8 @@ def render_svg_assets(ssot):
     )
 
     return {
-        os.path.join("assets", "btn_download_ru.svg"): btn_ru,
-        os.path.join("assets", "btn_download_en.svg"): btn_en,
+        os.path.join("assets", "btn_download_v2_ru.svg"): btn_ru,
+        os.path.join("assets", "btn_download_v2_en.svg"): btn_en,
     }
 
 
@@ -420,7 +420,7 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
     if download_url:
         clean_url = download_url.strip()
         out = re.sub(
-            r'(<a href=")https?://[^"]+?("><img src="assets/btn_download_(?:ru|en)\.svg")',
+            r'(<a href=")https?://[^"]+?("><img src="assets/btn_download_v2_(?:ru|en)\.svg")',
             rf"\g<1>{clean_url}\g<2>",
             out,
         )

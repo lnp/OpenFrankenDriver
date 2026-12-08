@@ -31,9 +31,9 @@
 
 <br>
 
-<a href="https://disk.yandex.ru/d/Z8H0s2wQKBtYcg"><img src="assets/btn_download_ru.svg" alt="Скачать OpenFrankenDriver 621.47 v2 (Яндекс Диск, ~911 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_v3_half.svg" alt="Поддержать проект на Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_v3_ru_half.svg" alt="Поддержать через ЮMoney (410012971644163)" height="48"></a>
+<a href="https://disk.yandex.ru/d/Z8H0s2wQKBtYcg"><img src="assets/btn_download_v2_ru.svg" alt="Скачать OpenFrankenDriver 621.47 v2 (Яндекс Диск, ~911 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_v3_half.svg" alt="Поддержать проект на Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_v3_ru_half.svg" alt="Поддержать через ЮMoney (410012971644163)" height="48"></a>
 <br>
-<a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_ru.svg" alt="Скачать OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Яндекс.Диск" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) на GitHub" height="48"></a>
+<a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_ru.svg" alt="Скачать OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Яндекс.Диск" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1_wide.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) на GitHub" height="48"></a>
 <br>
 <sub><em><b>v2</b> — основной быстрый нативный установщик на Rust &nbsp;•&nbsp; <b>v1</b> — классический legacy-установщик на NVI2</em></sub>
 
