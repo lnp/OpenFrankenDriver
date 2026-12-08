@@ -48,7 +48,7 @@
 <a id="openfrankendriver-v2--инженерная-сводка"></a>
 
 <p align="center">
-  <img src="assets/hero_benefits_v20_ru.svg" alt="OpenFrankenDriver v2 — 6 ключевых преимуществ" width="100%">
+  <img src="assets/hero_benefits_v21_ru.svg" alt="OpenFrankenDriver v2 — 6 ключевых преимуществ" width="100%">
 </p>
 
 ### Почему мы отказались от официального установщика NVIDIA (`NVI2`)

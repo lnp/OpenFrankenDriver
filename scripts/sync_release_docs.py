@@ -539,8 +539,8 @@ def sync_all(
             targets[name] = updated
 
     for hero_rel, hero_pat, hero_rep in (
-        (os.path.join("assets", "hero_benefits_v20_ru.svg"), r">\d+\s+карт-мутантов работают</text>", f">{ssot['gpu_count']} карт-мутантов работают</text>"),
-        (os.path.join("assets", "hero_benefits_v20_en.svg"), r">\d+\s+mutant GPUs work out of</text>", f">{ssot['gpu_count']} mutant GPUs work out of</text>"),
+        (os.path.join("assets", "hero_benefits_v21_ru.svg"), r">\d+\s+карт-мутантов работают</text>", f">{ssot['gpu_count']} карт-мутантов работают</text>"),
+        (os.path.join("assets", "hero_benefits_v21_en.svg"), r">\d+\s+mutant GPUs work out of</text>", f">{ssot['gpu_count']} mutant GPUs work out of</text>"),
     ):
         hero_full = os.path.join(repo_dir, hero_rel)
         if os.path.isfile(hero_full):
