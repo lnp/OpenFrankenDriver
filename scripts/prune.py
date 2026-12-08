@@ -59,10 +59,17 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
     keep_inf_low = (display_inf or "nv_dispi.inf").lower()
     explicit_dangling = {x.lower() for x in prune_cfg.get("dangling_copy_infs", ["nvpcf.inf", "nvppc.inf"])}
     protected_copy_infs = set()
+    bfs_inf_cache = {}
     if strip_oem_infs:
-        primary_inf_path = os.path.join(driver_dir, display_inf or "nv_dispi.inf")
-        if os.path.isfile(primary_inf_path):
-            p_lines, _ = inf_utils.read_inf_lines_auto(primary_inf_path)
+        present_infs = {fn.lower(): fn for fn in os.listdir(driver_dir) if fn.lower().endswith(".inf")}
+        queue = [keep_inf_low] if keep_inf_low in present_infs else []
+        visited = set(queue)
+        while queue:
+            cur_low = queue.pop(0)
+            orig_fn = present_infs[cur_low]
+            cur_path = os.path.join(driver_dir, orig_fn)
+            p_lines, p_enc = inf_utils.read_inf_lines_auto(cur_path)
+            bfs_inf_cache[orig_fn] = (cur_path, p_lines, p_enc)
             for row in inf_utils.collapse_inf_continuations(p_lines):
                 if "=" not in row:
                     continue
@@ -70,20 +77,28 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
                 if k.strip().strip('"').lower() == "copyinf":
                     for tok in v.split(","):
                         t = tok.strip().strip('"').lower()
-                        if t and t not in explicit_dangling and os.path.isfile(os.path.join(driver_dir, t)):
+                        if t and t not in explicit_dangling and t in present_infs:
                             protected_copy_infs.add(t)
+                            if t not in visited:
+                                visited.add(t)
+                                queue.append(t)
         for fn in list(os.listdir(driver_dir)):
             low_fn = fn.lower()
             if low_fn.endswith(".inf") and low_fn != keep_inf_low and low_fn not in protected_copy_infs:
                 os.remove(os.path.join(driver_dir, fn))
+                bfs_inf_cache.pop(fn, None)
                 removed_oems += 1
 
     parsed_map = {}
     inf_cache = {}
     for fn in os.listdir(driver_dir):
         if fn.lower().endswith(".inf"):
-            p = os.path.join(driver_dir, fn)
-            lines, inf_enc = inf_utils.read_inf_lines_auto(p)
+            cached = bfs_inf_cache.get(fn)
+            if cached is not None:
+                p, lines, inf_enc = cached
+            else:
+                p = os.path.join(driver_dir, fn)
+                lines, inf_enc = inf_utils.read_inf_lines_auto(p)
             inf_cache[fn] = (p, lines, inf_enc)
             parsed_map[fn] = inf_utils.parse_inf_sections(lines)
 
@@ -125,6 +140,7 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
         in_sdf = False
         in_inc_sub = False
         in_copy = False
+        in_sig_attr = False
         scrubbed_lines = 0
         skip_continuation = False
 
@@ -133,17 +149,21 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
             line = lines[idx]
             s = inf_utils.strip_inf_comment(line)
             if skip_continuation:
-                scrubbed_lines += 1
-                if s:
-                    skip_continuation = s.endswith("\\")
-                idx += 1
-                continue
+                if s.startswith("[") and s.endswith("]"):
+                    skip_continuation = False
+                else:
+                    scrubbed_lines += 1
+                    if s:
+                        skip_continuation = s.endswith("\\")
+                    idx += 1
+                    continue
 
             if s.startswith("[") and s.endswith("]"):
                 cur_sec_low = s[1:-1].strip().lower()
                 in_sdf = cur_sec_low.startswith("sourcedisksfiles")
                 in_inc_sub = cur_sec_low.startswith("includedsubpackages")
                 in_copy = cur_sec_low in copy_sections
+                in_sig_attr = cur_sec_low == "signatureattributes" or cur_sec_low.startswith("signatureattributes.")
                 new_lines.append(line)
                 idx += 1
                 continue
@@ -162,7 +182,10 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
                 lhs, rhs = s.split("=", 1)
                 lhs_l = lhs.strip().strip('"').lower()
                 rhs_l = rhs.strip().strip('"').lower()
-                if lhs_l == "copyinf":
+                if lhs_l == "addsoftware":
+                    _, next_idx = inf_utils.collect_logical_rhs(lines, idx, rhs)
+                    drop = True
+                elif lhs_l == "copyinf":
                     full_rhs, next_idx = inf_utils.collect_logical_rhs(lines, idx, rhs)
                     changed, kept = inf_utils.filter_copyinf_tokens(full_rhs, dangling_copy_infs)
                     if not kept:
@@ -192,6 +215,8 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
                         idx = next_idx
                         continue
                 elif in_sdf and (lhs_l in remove_basenames or lhs_l in remove_compressed or (strip_wsl and _is_wsl_so_token(lhs_l))):
+                    drop = True
+                elif in_sig_attr and (lhs_l in remove_basenames or lhs_l in remove_compressed or (strip_wsl and _is_wsl_so_token(lhs_l))):
                     drop = True
                 elif in_inc_sub and (rhs_l in remove_basenames or rhs_l in remove_compressed or (strip_wsl and _is_wsl_so_token(rhs_l))):
                     drop = True
@@ -244,24 +269,23 @@ def prune_display_driver(unpack_dir, profile, strip_wsl=True, strip_oem_infs=Fal
     )
 
 
-def apply_beta_trim(unpack_dir, profile):
-    """Remove NVI2, NVIDIA App, Telemetry, and all NVI/Ext installer remnants per build profile."""
+def apply_top_dir_trim(unpack_dir, profile):
+    """Remove top-level bloat directories outside `keep_top_dirs` before INF validation."""
     prune_cfg = profile.get("prune", {})
     keep_top_dirs = {x.lower() for x in prune_cfg.get("keep_top_dirs", [])}
-    keep_top_files = {"uninstaller.exe", "setup.exe"}
-
+    if not keep_top_dirs:
+        return 0
     removed = 0
     for entry in sorted(os.listdir(unpack_dir)):
         full = os.path.join(unpack_dir, entry)
-        if os.path.isdir(full):
-            if entry.lower() not in keep_top_dirs:
-                shutil.rmtree(full)
-                removed += 1
-        else:
-            if entry.lower() not in keep_top_files:
-                os.remove(full)
-                removed += 1
+        if os.path.isdir(full) and entry.lower() not in keep_top_dirs:
+            shutil.rmtree(full)
+            removed += 1
+    return removed
 
+
+def apply_subpkg_trim(unpack_dir):
+    """Remove leftover *.nvi and *Ext*.dll installer remnants inside kept component subdirectories."""
     for sub in ("PhysX", "HDAudio", "MSVCRT", "PPC"):
         sub_dir = os.path.join(unpack_dir, sub)
         if not os.path.isdir(sub_dir):
@@ -271,4 +295,14 @@ def apply_beta_trim(unpack_dir, profile):
                 if os.path.isfile(rem):
                     os.remove(rem)
 
-    print(f"[+] Payload trim complete ({removed} bloat root items + NVI2/Ext files stripped).")
+
+def apply_root_file_trim(unpack_dir):
+    """Remove top-level bloat files outside `uninstaller.exe` without re-walking subdirectories."""
+    keep_top_files = {"uninstaller.exe"}
+    removed = 0
+    for entry in sorted(os.listdir(unpack_dir)):
+        full = os.path.join(unpack_dir, entry)
+        if not os.path.isdir(full) and entry.lower() not in keep_top_files:
+            os.remove(full)
+            removed += 1
+    return removed

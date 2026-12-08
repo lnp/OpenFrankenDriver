@@ -66,7 +66,7 @@ def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
         readme_p = os.path.join(repo_dir, "README.md")
         if os.path.isfile(readme_p):
             with open(readme_p, "r", encoding="utf-8") as f:
-                m = re.search(rf"OpenFrankenDriver_v2_Beta_({VER_RX})\.exe", f.read())
+                m = re.search(rf"OpenFrankenDriver_v2(?:_Beta)?_({VER_RX})\.exe", f.read())
                 if m:
                     ver = m.group(1)
     if not ver:
@@ -99,7 +99,6 @@ def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
     return {
         "version": ver,
         "gpu_count": len(devices),
-        "other_gpu_count": max(0, len(devices) - 6),
         "devices": devices,
         "showcase_count": len(slides),
         "nvpi_version": profile.get("nvpi", {}).get("version", "3.0.2.1"),
@@ -153,42 +152,23 @@ def _render_download_btn_svg(width, bg, stroke, bar, icon_stroke, text_fill, tag
     )
 
 
-def _render_kpi_svg(aria, line1_sub, size_unit, line2_sub, mib, gpus):
-    return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 212 136" width="212" height="136" role="img" aria-label="{aria}">'
-        '<rect width="212" height="136" fill="#111B14"/>'
-        '<rect width="5" height="136" fill="#76B900"/>'
-        '<text x="18" y="32" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#B8FF44">~75–85s</text>'
-        f'<text x="18" y="48" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#8EAD96">{line1_sub}</text>'
-        f'<text x="18" y="78" font-family="Consolas, monospace" font-size="21" font-weight="700" fill="#F0F6FC">~{mib} {size_unit}</text>'
-        f'<text x="18" y="94" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" fill="#8EAD96">{line2_sub}</text>'
-        f'<text x="18" y="122" font-family="Consolas, monospace" font-size="12.5" font-weight="700" fill="#B8FF44">{gpus} GPU • 0 TELEMETRY</text>'
-        "</svg>"
-    )
-
-
 def render_svg_assets(ssot):
     """Return mapping of relative SVG paths -> deterministic XML content."""
     ver = ssot["version"]
     mib = ssot["size_mib"]
-    gpus = ssot["gpu_count"]
 
     btn_ru = _render_download_btn_svg(
-        406, "#0D1215", "#243038", "#445A4A", "#6D8A73", "#A5B4AB", "#5E7A65",
-        f"Скачать {ver} v2 Beta", f"СКАЧАТЬ {ver} v2 BETA", f"[{mib} МиБ]", 13,
+        406, "#142C17", "#76B900", "#A2FF38", "#B8FF44", "#F4FFF5", "#9EF01A",
+        f"Скачать {ver} v2", f"СКАЧАТЬ {ver} v2.0", f"[STABLE • {mib} МиБ]", 12,
     )
     btn_en = _render_download_btn_svg(
-        414, "#0D1215", "#243038", "#445A4A", "#6D8A73", "#A5B4AB", "#5E7A65",
-        f"Download {ver} v2 Beta", f"DOWNLOAD {ver} v2 BETA", f"[{mib} MiB]", 13,
+        414, "#142C17", "#76B900", "#A2FF38", "#B8FF44", "#F4FFF5", "#9EF01A",
+        f"Download {ver} v2", f"DOWNLOAD {ver} v2.0", f"[STABLE • {mib} MiB]", 12,
     )
-    kpi_ru = _render_kpi_svg(f"~75–85с, ~{mib} МиБ, {gpus} GPU", "установка (~2.5с, < 50мс старт)", "МиБ", "единый Rust OFB1", mib, gpus)
-    kpi_en = _render_kpi_svg(f"~75–85s, ~{mib} MiB, {gpus} GPU", "install (~2.5s, < 50ms launch)", "MiB", "unified Rust OFB1", mib, gpus)
 
     return {
         os.path.join("assets", "btn_download_ru.svg"): btn_ru,
         os.path.join("assets", "btn_download_en.svg"): btn_en,
-        os.path.join("assets", "kpi_v2_ru.svg"): kpi_ru,
-        os.path.join("assets", "kpi_v2_en.svg"): kpi_en,
     }
 
 
@@ -258,25 +238,38 @@ def _update_readme_v1_block(text, is_ru, driver_ver=None, release_ver=None, v1_u
 
 
 def _render_gpu_list_html(devices, is_ru):
-    """Render left-aligned Markdown table (Variant 5) of unique supported GPU models grouped by subclass."""
+    """Render left-aligned Markdown table (Variant 5) of unique supported GPU models grouped by optional `series` or subclass."""
     seen = []
+    explicit_series_by_name = {}
     for dev in devices:
         raw = str(dev.get("name", "")).strip()
         short = re.sub(r"\s+Generation Laptop GPU$", "", raw)
         short = re.sub(r"\s+Laptop GPU$", "", short)
         short = re.sub(r"^NVIDIA\s+(?:GeForce\s+)?", "", short).strip()
-        if short and short not in seen:
+        if not short:
+            continue
+        series = str(dev.get("series", "")).strip()
+        if short not in seen:
             seen.append(short)
+        if series and short not in explicit_series_by_name:
+            explicit_series_by_name[short] = series
 
-    rtx50 = sorted([n for n in seen if re.match(r"^RTX 50\d{2}", n) and "Ada" not in n], reverse=True)
-    rtx40 = sorted([n for n in seen if re.match(r"^RTX 40\d{2}", n) and "Ada" not in n], reverse=True)
+    unassigned = [n for n in seen if n not in explicit_series_by_name]
+    explicit_groups = {}
+    for n in seen:
+        ser = explicit_series_by_name.get(n)
+        if ser:
+            explicit_groups.setdefault(ser, []).append(n)
+
+    rtx50 = sorted([n for n in unassigned if re.match(r"^RTX 50\d{2}", n) and "Ada" not in n], reverse=True)
+    rtx40 = sorted([n for n in unassigned if re.match(r"^RTX 40\d{2}", n) and "Ada" not in n], reverse=True)
     rtx30 = sorted(
-        [n for n in seen if re.match(r"^RTX 30\d{2}", n) and "Ada" not in n],
+        [n for n in unassigned if re.match(r"^RTX 30\d{2}", n) and "Ada" not in n],
         key=lambda s: (int(re.search(r"30(\d{2})", s).group(1)), "SUPER" in s or "Ti" in s),
         reverse=True,
     )
     rtx20_gtx = sorted(
-        [n for n in seen if re.match(r"^(?:RTX 20\d{2}|GTX 16\d{2})", n) and "Ada" not in n],
+        [n for n in unassigned if re.match(r"^(?:RTX 20\d{2}|GTX 16\d{2})", n) and "Ada" not in n],
         key=lambda s: (
             2 if s.startswith("RTX") else 1,
             int(re.search(r"(\d{4})", s).group(1)),
@@ -285,12 +278,12 @@ def _render_gpu_list_html(devices, is_ru):
         ),
         reverse=True,
     )
-    pro_bl = [n for n in seen if "Blackwell" in n]
-    ada_ws = sorted([n for n in seen if re.match(r"^RTX \d{4} Ada$", n)], reverse=True)
-    a_ws = sorted([n for n in seen if re.match(r"^RTX A\d{4}", n)], reverse=True)
-    quadro = [n for n in seen if n.startswith("Quadro ")]
+    pro_bl = [n for n in unassigned if "Blackwell" in n]
+    ada_ws = sorted([n for n in unassigned if re.match(r"^RTX \d{4} Ada$", n)], reverse=True)
+    a_ws = sorted([n for n in unassigned if re.match(r"^RTX A\d{4}", n)], reverse=True)
+    quadro = [n for n in unassigned if n.startswith("Quadro ")]
     used = set(rtx50 + rtx40 + rtx30 + rtx20_gtx + pro_bl + ada_ws + a_ws + quadro)
-    other = [n for n in seen if n not in used]
+    other = [n for n in unassigned if n not in used]
 
     def _strip_group(items, prefix):
         out = []
@@ -303,15 +296,23 @@ def _render_gpu_list_html(devices, is_ru):
                 out.append(name)
         return ", ".join(out)
 
+    builtin_rows = [
+        ("RTX 50 (Blackwell)", rtx50),
+        ("RTX 40 (Ada)", rtx40),
+        ("RTX 30 (Ampere)", rtx30),
+        ("RTX 20 / GTX 16 (Turing)", rtx20_gtx),
+    ]
     rows = []
-    if rtx50:
-        rows.append(("**— RTX 50 (Blackwell)**", ", ".join(rtx50)))
-    if rtx40:
-        rows.append(("**— RTX 40 (Ada)**", ", ".join(rtx40)))
-    if rtx30:
-        rows.append(("**— RTX 30 (Ampere)**", ", ".join(rtx30)))
-    if rtx20_gtx:
-        rows.append(("**— RTX 20 / GTX 16 (Turing)**", ", ".join(rtx20_gtx)))
+    handled_series = set()
+    for ser_label, auto_items in builtin_rows:
+        merged = list(auto_items)
+        for item in explicit_groups.get(ser_label, []):
+            if item not in merged:
+                merged.append(item)
+        if ser_label in explicit_groups:
+            handled_series.add(ser_label)
+        if merged:
+            rows.append((f"**— {ser_label}**", ", ".join(merged)))
 
     ws_parts = []
     if pro_bl:
@@ -323,6 +324,12 @@ def _render_gpu_list_html(devices, is_ru):
         ws_parts.append(_strip_group(a_ws, "RTX "))
     if quadro:
         ws_parts.extend(quadro)
+    if "Workstation / PRO" in explicit_groups:
+        handled_series.add("Workstation / PRO")
+        ws_parts.extend(explicit_groups["Workstation / PRO"])
+    for ser_label, items in explicit_groups.items():
+        if ser_label not in handled_series:
+            rows.append((f"**— {ser_label}**", ", ".join(items)))
     if ws_parts:
         rows.append(("**— Workstation / PRO**", ", ".join(ws_parts)))
     if other:
@@ -352,35 +359,41 @@ def _replace_marker(text, marker_name, value, fallback_rx=None):
     return text
 
 
+def _detect_host_label(download_url, is_ru):
+    """Infer user-facing mirror label from well-known download URLs, or None to keep existing label."""
+    if not download_url:
+        return None
+    low = download_url.strip().lower()
+    if "disk.yandex." in low or "yadi.sk" in low:
+        return "Яндекс Диск" if is_ru else "Yandex Disk"
+    if "drive.google." in low or "docs.google." in low:
+        return "Google Drive"
+    return None
+
+
 def update_readme_text(text, ssot, is_ru, download_url=None):
-    """Synchronize version, size, optional v2 download URL, GPU/showcase counts in README*.md."""
+    """Synchronize version, size, optional v2 download URL, GPU list/count in README*.md."""
     ver = ssot["version"]
     mib = ssot["size_mib"]
     mb = ssot["size_mb"]
     gpus = ssot["gpu_count"]
-    other = ssot["other_gpu_count"]
-    sc = ssot["showcase_count"]
     nvpi = ssot["nvpi_version"]
+    host_label = _detect_host_label(download_url, is_ru=is_ru)
 
     out = text
     out = re.sub(rf"NVIDIA-{VER_RX}%20WHQL", f"NVIDIA-{ver}%20WHQL", out)
-    out = re.sub(rf"OpenFrankenDriver {VER_RX} v2 Beta", f"OpenFrankenDriver {ver} v2 Beta", out)
-    out = re.sub(rf"OpenFrankenDriver_v2_Beta_{VER_RX}\.exe", f"OpenFrankenDriver_v2_Beta_{ver}.exe", out)
+    out = re.sub(rf"OpenFrankenDriver {VER_RX} v2(?: Beta)?", f"OpenFrankenDriver {ver} v2", out)
+    out = re.sub(rf"OpenFrankenDriver_v2(?:_Beta)?_{VER_RX}\.exe", f"OpenFrankenDriver_v2_{ver}.exe", out)
 
     if is_ru:
-        other_w = _ru_plural(other, "конфигурация", "конфигурации", "конфигураций")
-        out = _replace_marker(out, "OTHER_GPUS", f"и ещё {other} {other_w}", r"и ещё \d+ конфигураци(?:я|и|й)")
         if ssot.get("devices"):
             out = _replace_marker(out, "GPU_LIST_RU", _render_gpu_list_html(ssot["devices"], is_ru=True))
-        out = re.sub(r"\((?:Google Drive|Яндекс Диск), ~\d+ МиБ\)", f"(Google Drive, ~{mib} МиБ)", out)
+        out = re.sub(
+            r"\((Google Drive|Яндекс Диск), ~\d+ МиБ\)",
+            lambda m: f"({host_label or m.group(1)}, ~{mib} МиБ)",
+            out,
+        )
         out = re.sub(r"~\d+ МиБ / \d+ МБ", f"~{mib} МиБ / {mb} МБ", out)
-        out = re.sub(r'alt="~(?:77–86|75–85)[sс], ~\d+ (?:MiB|МиБ), \d+ GPU"', f'alt="~75–85s, ~{mib} MiB, {gpus} GPU"', out)
-        if "<!--OFD:KPI_LINE_RU-->" in out:
-            out = _replace_marker(
-                out,
-                "KPI_LINE_RU",
-                f"{gpus} карт (RM1457588=1), PhysX, HDAudio, NVPI",
-            )
         out = _replace_marker(
             out,
             "MUTANT_GPUS_RU",
@@ -388,23 +401,14 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
             r"\*\*\d+ конфигураций видеокарт-мутантов\*\*",
         )
     else:
-        out = _replace_marker(
-            out,
-            "OTHER_GPUS",
-            f"and {other} other",
-            r"and \d+ other",
-        )
         if ssot.get("devices"):
             out = _replace_marker(out, "GPU_LIST_EN", _render_gpu_list_html(ssot["devices"], is_ru=False))
-        out = re.sub(r"\((?:Google Drive|Yandex Disk), ~\d+ MiB\)", f"(Google Drive, ~{mib} MiB)", out)
+        out = re.sub(
+            r"\((Google Drive|Yandex Disk), ~\d+ MiB\)",
+            lambda m: f"({host_label or m.group(1)}, ~{mib} MiB)",
+            out,
+        )
         out = re.sub(r"~\d+ MiB / \d+ MB", f"~{mib} MiB / {mb} MB", out)
-        out = re.sub(r'alt="~(?:77–86|75–85)[sс], ~\d+ (?:MiB|МиБ), \d+ GPU"', f'alt="~75–85s, ~{mib} MiB, {gpus} GPU"', out)
-        if "<!--OFD:KPI_LINE_EN-->" in out:
-            out = _replace_marker(
-                out,
-                "KPI_LINE_EN",
-                f"{gpus} GPUs (RM1457588=1), PhysX, HDAudio, NVPI",
-            )
         out = _replace_marker(
             out,
             "MUTANT_GPUS_EN",
@@ -412,13 +416,23 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
             r"\*\*\d+ mutant GPU entries\*\*",
         )
 
-    out = _replace_marker(out, "SC_COUNT", f"{sc}")
     out = re.sub(r"NVIDIA Profile Inspector v\d+(?:\.\d+)+", f"NVIDIA Profile Inspector v{nvpi}", out)
     if download_url:
         clean_url = download_url.strip()
         out = re.sub(
             r'(<a href=")https?://[^"]+?("><img src="assets/btn_download_(?:ru|en)\.svg")',
             rf"\g<1>{clean_url}\g<2>",
+            out,
+        )
+        def _repl_dl_marker(m):
+            prefix, lbl, suffix = m.group(1), m.group(2), m.group(3)
+            if host_label:
+                lbl = re.sub(r"^(?:Google Drive|Яндекс Диск|Yandex Disk)(?=\s*\()", host_label, lbl)
+            return f"{prefix}{lbl}{clean_url}{suffix}"
+
+        out = re.sub(
+            r'(<!--OFD:DL_LINK_(?:RU|EN)-->\[)([^\]]+\]\()https?://[^)]+?(\)<!--/OFD:DL_LINK_(?:RU|EN)-->)',
+            _repl_dl_marker,
             out,
         )
         out = re.sub(
@@ -432,7 +446,7 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
 def render_release_notes_md(payload, download_url=None):
     """Render ready-to-edit RU/EN GitHub Release notes from `.release.json` payload (UI changes near end)."""
     ver = payload.get("version", "")
-    exe_name = payload.get("exe_name", f"OpenFrankenDriver_v2_Beta_{ver}.exe")
+    exe_name = payload.get("exe_name", f"OpenFrankenDriver_v2_{ver}.exe")
     size_bytes = int(payload.get("size_bytes", 0) or 0)
     size_mib = round(size_bytes / (1024 * 1024)) if size_bytes else "?"
     sha256 = payload.get("sha256", "")
@@ -441,7 +455,7 @@ def render_release_notes_md(payload, download_url=None):
     dl_line_ru = f"- **Скачать (`{exe_name}`):** {download_url}\n" if download_url else ""
     dl_line_en = f"- **Download (`{exe_name}`):** {download_url}\n" if download_url else ""
     return (
-        f"# OpenFrankenDriver {ver} v2 Beta\n\n"
+        f"# OpenFrankenDriver {ver} v2.0\n\n"
         f"## 🇷🇺 Русский\n\n"
         f"### Установка, совместимость, стабильность и откаты\n"
         f"- Базовый драйвер: **NVIDIA {ver} WHQL** (`{gpus}` конфигураций видеокарт-мутантов, `RM1457588=1`).\n"
@@ -525,8 +539,8 @@ def sync_all(
             targets[name] = updated
 
     for hero_rel, hero_pat, hero_rep in (
-        (os.path.join("assets", "hero_benefits_v2_ru.svg"), r">\d+\s+карт-мутантов работают</text>", f">{ssot['gpu_count']} карт-мутантов работают</text>"),
-        (os.path.join("assets", "hero_benefits_v2_en.svg"), r">\d+\s+mutant GPUs work out of</text>", f">{ssot['gpu_count']} mutant GPUs work out of</text>"),
+        (os.path.join("assets", "hero_benefits_v20_ru.svg"), r">\d+\s+карт-мутантов работают</text>", f">{ssot['gpu_count']} карт-мутантов работают</text>"),
+        (os.path.join("assets", "hero_benefits_v20_en.svg"), r">\d+\s+mutant GPUs work out of</text>", f">{ssot['gpu_count']} mutant GPUs work out of</text>"),
     ):
         hero_full = os.path.join(repo_dir, hero_rel)
         if os.path.isfile(hero_full):
@@ -561,11 +575,11 @@ def main():
     parser.add_argument("--repo", default=REPO_DEFAULT, help="Repository root path")
     parser.add_argument("--version", default=None, help="Driver version string (e.g. 621.40)")
     parser.add_argument("--exe", default=None, help="Built monolithic installer .exe to measure exact size")
-    parser.add_argument("--download-url", default=None, help="Updated Yandex Disk URL for v2 README download links")
+    parser.add_argument("--download-url", default=None, help="Updated download URL for v2 README links")
     parser.add_argument("--v1-driver-ver", default=None, help="Updated v1 NVIDIA driver version (e.g. 625.14)")
     parser.add_argument("--v1-ver", default=None, help="Updated v1 release tag (e.g. v1.1.2)")
     parser.add_argument("--v1-mib", type=int, default=None, help="Updated v1 package size in MiB")
-    parser.add_argument("--v1-url", default=None, help="Updated Yandex Disk URL for v1 Stable download links")
+    parser.add_argument("--v1-url", default=None, help="Updated download URL for v1 Stable links")
     parser.add_argument("--check", action="store_true", help="Check only; exit 1 if any doc or SVG is out of sync")
     args = parser.parse_args()
 

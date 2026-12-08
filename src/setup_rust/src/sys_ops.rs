@@ -78,6 +78,7 @@ pub trait SystemOps {
     fn remove_phantom_nvidia_devices(&self) -> usize;
     fn remove_dangling_root_devices(&self, prefixes: &[&str]) -> usize;
     fn resolve_driver_store_location(&self, inf_path: &str) -> Option<PathBuf>;
+    fn resolve_driver_store_inf_path(&self, inf_path: &str) -> Option<PathBuf>;
     fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]) -> bool;
     fn verify_package_cert(&self, cer: &Path, catalog: &Path) -> Result<Option<String>, String>;
     /// Import X.509 cert into a LocalMachine certificate store; returns `Ok(true)` iff newly added (not pre-existing).
@@ -234,6 +235,9 @@ impl SystemOps for LiveWin32Ops {
     }
     fn resolve_driver_store_location(&self, inf_path: &str) -> Option<PathBuf> {
         win32::resolve_driver_store_location(inf_path)
+    }
+    fn resolve_driver_store_inf_path(&self, inf_path: &str) -> Option<PathBuf> {
+        win32::resolve_driver_store_inf_path(inf_path)
     }
     fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]) -> bool {
         win32::uninstall_msi_by_upgrade_codes(codes)
@@ -421,8 +425,10 @@ pub struct VirtualOps {
     pub nv_oem_infs: RefCell<Vec<String>>,
     pub nv_display_oems: RefCell<Vec<String>>,
     pub driver_store_dirs: RefCell<BTreeMap<String, PathBuf>>,
+    pub driver_store_infs: RefCell<BTreeMap<String, PathBuf>>,
     pub msi_interrupt_reboot: Cell<bool>,
     pub running_services: RefCell<BTreeSet<String>>,
+    pub start_service_fail: Cell<bool>,
     pub cert_stores: RefCell<BTreeSet<(String, String)>>,
     pub cert_preexisting: Cell<bool>,
     pub cert_fail_store: RefCell<Option<(String, String)>>,
@@ -471,8 +477,10 @@ impl VirtualOps {
             nv_oem_infs: RefCell::new(Vec::new()),
             nv_display_oems: RefCell::new(Vec::new()),
             driver_store_dirs: RefCell::new(BTreeMap::new()),
+            driver_store_infs: RefCell::new(BTreeMap::new()),
             msi_interrupt_reboot: Cell::new(false),
             running_services: RefCell::new(BTreeSet::new()),
+            start_service_fail: Cell::new(false),
             cert_stores: RefCell::new(BTreeSet::new()),
             cert_preexisting: Cell::new(true),
             cert_fail_store: RefCell::new(None),
@@ -522,6 +530,39 @@ impl VirtualOps {
                 format!(r#"{{"driver_version":"{}"}}"#, meta.driver_version).as_bytes(),
             );
         }
+        let verify_files = if meta.display_verify_files.is_empty() {
+            vec!["nvinfo.pb".to_string(), "nvapi64.dll".to_string()]
+        } else {
+            meta.display_verify_files.clone()
+        };
+        let sys_dir = ops.system_directory();
+        *ops.cmd_hook.borrow_mut() = Box::new(move |exe, args, v| {
+            let exe_l = exe.to_string_lossy().to_ascii_lowercase();
+            if exe_l.ends_with("pnputil.exe") && args.iter().any(|a| *a == "/add-driver") {
+                let is_install = args.iter().any(|a| *a == "/install");
+                let is_display_inf = args.iter().any(|a| a.to_ascii_lowercase().contains("nv_disp"));
+                if is_install {
+                    for f in &verify_files {
+                        v.seed_file(&sys_dir.join(f), b"verified");
+                    }
+                }
+                if !is_install || (is_display_inf && !v.oem_infs.borrow().contains("oem99.inf")) {
+                    v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+                    if !v.nv_display_oems.borrow().iter().any(|o| o.eq_ignore_ascii_case("oem99.inf")) {
+                        v.nv_display_oems.borrow_mut().push("oem99.inf".to_string());
+                    }
+                    if !v.nv_oem_infs.borrow().iter().any(|o| o.eq_ignore_ascii_case("oem99.inf")) {
+                        v.nv_oem_infs.borrow_mut().push("oem99.inf".to_string());
+                    }
+                    v.driver_store_dirs.borrow_mut().insert(
+                        r"c:\windows\inf\oem99.inf".to_string(),
+                        PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_sim"),
+                    );
+                    return Ok((0, "Published Name: oem99.inf".to_string(), false));
+                }
+            }
+            Ok((0, String::new(), false))
+        });
         ops
     }
 
@@ -719,8 +760,11 @@ impl SystemOps for VirtualOps {
         self.trace.borrow_mut().push(format!("SVC_STOP {service_name}"));
     }
     fn start_service(&self, service_name: &str, _timeout_ms: u64) -> bool {
-        self.running_services.borrow_mut().insert(service_name.to_ascii_lowercase());
         self.trace.borrow_mut().push(format!("SVC_START {service_name}"));
+        if self.start_service_fail.get() {
+            return false;
+        }
+        self.running_services.borrow_mut().insert(service_name.to_ascii_lowercase());
         true
     }
     fn is_service_running(&self, service_name: &str) -> bool {
@@ -755,6 +799,9 @@ impl SystemOps for VirtualOps {
     }
     fn resolve_driver_store_location(&self, inf_path: &str) -> Option<PathBuf> {
         self.driver_store_dirs.borrow().get(&inf_path.to_ascii_lowercase()).cloned()
+    }
+    fn resolve_driver_store_inf_path(&self, inf_path: &str) -> Option<PathBuf> {
+        self.driver_store_infs.borrow().get(&inf_path.to_ascii_lowercase()).cloned()
     }
     fn uninstall_msi_by_upgrade_codes(&self, codes: &[&str]) -> bool {
         self.trace.borrow_mut().push(format!("UNINSTALL_MSI {:?}", codes));

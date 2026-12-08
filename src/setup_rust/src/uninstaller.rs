@@ -49,22 +49,9 @@ where
     on_progress(15, tr("[1/5] Остановка служб и Панели управления NVIDIA...", "[1/5] Stopping services and NVIDIA Control Panel..."));
     crate::installer::cleanup::stop_services_and_processes_from_meta(ops, pkg_meta);
 
-    // 2. Remove Win32 Control Panel Client + shortcuts + registry
-    on_progress(30, tr("[2/5] Удаление классической Панели управления NVIDIA...", "[2/5] Removing classic NVIDIA Control Panel..."));
-    remove_win32_nvcpl_with_ops(ops, &pkg_meta.nvcpl_reg_startup_flags);
-
-    // 3. Remove PhysX (files, x86/x64 registry, PATH)
-    on_progress(50, tr("[3/5] Удаление NVIDIA PhysX...", "[3/5] Removing NVIDIA PhysX..."));
-    let installed_physx_manifest = pkg_dir.join("physx_manifest.json");
-    let fallback_pkg_root = if ops.path_is_file(&installed_physx_manifest) {
-        None
-    } else {
-        ops.current_exe_path().and_then(|p| p.parent().map(|d| d.to_path_buf()))
-    };
-    physx_manifest::uninstall_with_ops(ops, fallback_pkg_root.as_deref());
-
-    // 4. Uninstall all NVIDIA Display, HDAudio & PPC OEM drivers via pnputil (with 120s timeout guard)
-    on_progress(75, tr("[4/5] Удаление драйверов из DriverStore (pnputil)...", "[4/5] Removing drivers from DriverStore (pnputil)..."));
+    // 2. Uninstall all NVIDIA Display, HDAudio & PPC OEM drivers FIRST via pnputil (with 120s timeout guard)
+    // so if DriverStore removal fails, NVCPL and PhysX remain intact alongside ARP/program files.
+    on_progress(30, tr("[2/5] Удаление драйверов из DriverStore (pnputil)...", "[2/5] Removing drivers from DriverStore (pnputil)..."));
     let pnputil = sys32.join("pnputil.exe");
     let oems = ops.find_nvidia_oem_infs(&windows_inf_dir, &pkg_meta.inf_markers_all);
     let mut failed_oems = Vec::new();
@@ -110,6 +97,22 @@ where
         );
         ops.log_line(&format!("=== Uninstall Failed: {msg} ==="));
         return Err(msg);
+    }
+
+    // 3. Remove Win32 Control Panel Client + shortcuts + registry
+    on_progress(58, tr("[3/5] Удаление классической Панели управления NVIDIA...", "[3/5] Removing classic NVIDIA Control Panel..."));
+    remove_win32_nvcpl_with_ops(ops, &pkg_meta.nvcpl_reg_startup_flags);
+
+    // 4. Remove PhysX (files, x86/x64 registry, PATH)
+    on_progress(75, tr("[4/5] Удаление NVIDIA PhysX...", "[4/5] Removing NVIDIA PhysX..."));
+    let installed_physx_manifest = pkg_dir.join("physx_manifest.json");
+    let fallback_pkg_root = if ops.path_is_file(&installed_physx_manifest) {
+        None
+    } else {
+        ops.current_exe_path().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    };
+    if physx_manifest::uninstall_with_ops(ops, fallback_pkg_root.as_deref()) {
+        reboot_required = true;
     }
 
     // 5. Clear NGXCore, plugin flags, caches, leftover ProgramData/registry keys, and ARP entry
@@ -192,16 +195,9 @@ fn remove_win32_nvcpl_with_ops(ops: &dyn SystemOps, startup_flags: &[String]) {
         r"HKLM\SOFTWARE\Classes\DesktopBackground\Shell\NvControlPanel",
         RegView::Native64,
     );
-    ops.reg_delete_value(
-        r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\NVTweak",
-        "EnableNvcplUIOnDCH",
-        RegView::Native64,
-    );
-    ops.reg_delete_value(
-        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
-        "EnableNvcplUIOnDCH",
-        RegView::Native64,
-    );
+    for nvtweak_key in crate::installer::NVTWEAK_REG_KEYS {
+        ops.reg_delete_value(nvtweak_key, "EnableNvcplUIOnDCH", RegView::Native64);
+    }
     for flag in startup_flags {
         ops.reg_delete_tree(
             &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\{flag}"),
@@ -227,7 +223,7 @@ fn is_same_or_subpath(candidate: &std::path::Path, base: &std::path::Path) -> bo
 
 /// When uninstaller.exe runs from `Program Files\OpenFrankenDriver`, remove it cleanly on exit (or reboot).
 pub fn schedule_self_cleanup_if_installed(on_reboot: bool) {
-    let app_dir = win32::program_files_64().join("OpenFrankenDriver");
+    let app_dir = win32::program_files_64().join(ofd_core::constants::APP_DIR_NAME);
     if let Ok(cur) = std::env::current_exe() {
         if is_same_or_subpath(&cur, &app_dir) && app_dir.is_dir() {
             if on_reboot {
@@ -258,6 +254,10 @@ mod tests {
             crate::sys_ops::RegVal::Dword(1),
         );
         ops.seed_file(Path::new(r"C:\Program Files\OpenFrankenDriver\uninstaller.exe"), b"MZ");
+        let nvcpl_exe = Path::new(r"C:\Program Files\NVIDIA Corporation\Control Panel Client\nvcplui.exe");
+        let physx_dll = Path::new(r"C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common\PhysXLoader.dll");
+        ops.seed_file(nvcpl_exe, b"MZ");
+        ops.seed_file(physx_dll, b"MZ");
         *ops.cmd_hook.borrow_mut() = Box::new(|_exe, args, _v| {
             if args.iter().any(|a| *a == "oem11.inf") {
                 return Ok((5, "Access denied".to_string(), false));
@@ -269,6 +269,8 @@ mod tests {
         assert!(err.contains("oem11.inf"), "err={err}");
         assert_eq!(ops.reg_read_dword(ARP_KEY_PATH, "BlockWuApplied", RegView::Native64), Some(1));
         assert!(ops.path_is_file(Path::new(r"C:\Program Files\OpenFrankenDriver\uninstaller.exe")));
+        assert!(ops.path_is_file(nvcpl_exe), "NVCPL must remain intact if OEM deletion fails");
+        assert!(ops.path_is_file(physx_dll), "PhysX must remain intact if OEM deletion fails");
     }
 
     #[test]

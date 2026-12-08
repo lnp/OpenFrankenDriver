@@ -58,7 +58,8 @@
     "HKLM\\SYSTEM\\CurrentControlSet\\Services\\NVDisplay.ContainerLocalSystem\\Parameters\\LocalSystem\\_nvtopps",
     "HKLM\\SYSTEM\\CurrentControlSet\\Services\\NVDisplay.ContainerLocalSystem\\Parameters\\LocalSystem\\NvTopps",
     "HKLM\\SYSTEM\\CurrentControlSet\\Services\\NVDisplay.ContainerLocalSystem\\Parameters\\LocalSystem\\_DisplayDriverRAS",
-    "HKLM\\SYSTEM\\CurrentControlSet\\Services\\NVDisplay.ContainerLocalSystem\\Parameters\\Session\\NvProfileUpdaterPlugin"
+    "HKLM\\SYSTEM\\CurrentControlSet\\Services\\NVDisplay.ContainerLocalSystem\\Parameters\\Session\\NvProfileUpdaterPlugin",
+    "HKLM\\SYSTEM\\CurrentControlSet\\Services\\NVDisplay.ContainerLocalSystem\\Parameters\\Session\\_NvGSTPlugin"
   ],
   "display_verify_files": [
     "nvinfo.pb",
@@ -85,7 +86,34 @@
     "strip_container_plugins": [
       "_nvtopps.dll",
       "_displaydriverras.dll",
-      "nvprofileupdaterplugin.dll"
+      "nvprofileupdaterplugin.dll",
+      "_nvgstplugin.dll"
+    ],
+    "expected_container_plugins": [
+      "nvcdispcoreplugin.dll",
+      "nvcdispwatchdog.dll",
+      "nvxdcore.dll",
+      "wksservicepluginz.dll",
+      "_nvmsgbusbroadcast.dll",
+      "nvxdsyncplugin.dll",
+      "wksserviceplugin.dll"
+    ],
+    "known_nv_bloat_top": [
+      "nvi2",
+      "nvapp",
+      "nvapp.messagebus",
+      "nvbackend",
+      "nvcontainer",
+      "nvcpl",
+      "nvdlisr",
+      "nvpcf",
+      "nvtelemetry",
+      "nvvad",
+      "frameviewsdk",
+      "shadowplay",
+      "display.optimus",
+      "display.update",
+      "update.core"
     ],
     "wsl_elf_basenames": [
       "nvidia-smi",
@@ -107,24 +135,6 @@
       "Showcase"
     ]
   },
-  "known_phases": {
-    "HDAudio": [
-      "UninstallExtensionInfs",
-      "installAudioDriver",
-      "installAudioDriverExtension",
-      "removeOldARPEntry",
-      "removePhantomAudioDevices"
-    ],
-    "MSVCRT": [
-      "installMSVCRuntime_X64",
-      "installMSVCRuntime_X64_repair",
-      "installMSVCRuntime_X86",
-      "installMSVCRuntime_X86_repair"
-    ],
-    "PPC": [
-      "installUSBCDriver"
-    ]
-  },
   "cleanup": {
     "processes": [
       "NVIDIA App.exe",
@@ -143,7 +153,6 @@
       "FvSvc",
       "nvsvc"
     ],
-    "ngx_model_subdirs": [],
     "dangling_root_devices": [
       "ROOT\\NVMODULETRACKER",
       "ROOT\\NVVHCI"

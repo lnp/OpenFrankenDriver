@@ -17,6 +17,7 @@ from pipeline_helpers import (  # noqa: E402
     inject,
     physx_pkg,
     prune,
+    smoke_check,
 )
 
 
@@ -376,6 +377,137 @@ class TestInjectAndDevicesDb(unittest.TestCase):
                 inj_txt = f.read()
             self.assertEqual(inj_txt.count("RM1457588"), 2)
 
+    def test_stage3_prune_section_cont_sigattr_transitive_copyinf_and_physx_if(self):
+        with tempfile.TemporaryDirectory() as td:
+            dd = os.path.join(td, "Display.Driver")
+            os.makedirs(dd, exist_ok=True)
+            with open(os.path.join(dd, "nv_dispi.inf"), "w", encoding="utf-8") as f:
+                f.write(
+                    "[Version]\r\nCatalogFile = nv_disp.cat\r\n"
+                    "[nv_Inst]\r\nCopyINF = mid.inf\r\n"
+                    "CopyFiles = @nvtelemetry64.dll\r\n"
+                    "UserModeDriverNameWsl = \\\r\n\r\n"
+                    "[KeepNextSection]\r\nKeepVal = 1\r\n"
+                    "[SignatureAttributes]\r\nnvtelemetry64.dll = SignatureAttributes.DRM\r\nkeep.dll = SignatureAttributes.DRM\r\n"
+                    "[SourceDisksFiles]\r\nkeep.dll = 1\r\nnvtelemetry64.dll = 1\r\n"
+                )
+            with open(os.path.join(dd, "mid.inf"), "w", encoding="utf-8") as f:
+                f.write("[Version]\r\n[mid_Inst]\r\nCopyINF = leaf.inf\r\n")
+            with open(os.path.join(dd, "leaf.inf"), "w", encoding="utf-8") as f:
+                f.write("[Version]\r\n")
+            with open(os.path.join(dd, "unrelated.inf"), "w", encoding="utf-8") as f:
+                f.write("[Version]\r\n")
+            with open(os.path.join(dd, "keep.dll"), "wb") as f:
+                f.write(b"MZ")
+            with open(os.path.join(dd, "nvtelemetry64.dll"), "wb") as f:
+                f.write(b"MZ")
+
+            prune.prune_display_driver(
+                td,
+                profile={"prune": {"remove_basenames": ["nvtelemetry64.dll"]}},
+                strip_oem_infs=True,
+                display_inf="nv_dispi.inf",
+            )
+            self.assertTrue(os.path.isfile(os.path.join(dd, "mid.inf")))
+            self.assertTrue(os.path.isfile(os.path.join(dd, "leaf.inf")))
+            self.assertFalse(os.path.isfile(os.path.join(dd, "unrelated.inf")))
+            with open(os.path.join(dd, "nv_dispi.inf"), "r", encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("[KeepNextSection]", txt)
+            self.assertIn("KeepVal = 1", txt)
+            self.assertIn("keep.dll = SignatureAttributes.DRM", txt)
+            self.assertNotIn("nvtelemetry64.dll = SignatureAttributes.DRM", txt)
+
+            # PhysX.nvi: property macro + root version + nested <if> inside <standard>
+            px_nvi = os.path.join(td, "PhysX.nvi")
+            with open(px_nvi, "w", encoding="utf-8") as f:
+                f.write(
+                    '<nvi version="9.27.0100">'
+                    '<properties><string name="PropSrc" value="files\\PhysXCore.dll"/></properties>'
+                    '<phases><standard phase="copyFiles">'
+                    '<if filter="amd64"><copyFile source="${{PropSrc}}" target="${{InstallLocation}}\\PhysXCore.dll"/></if>'
+                    '<if filter="arm64"><copyFile source="arm64.dll" target="${{InstallLocation}}\\arm64.dll"/></if>'
+                    '</standard></phases></nvi>'
+                )
+            parsed = physx_pkg.parse_physx_nvi(px_nvi, profile={})
+            self.assertEqual(parsed["version"], "9.27.0100")
+            self.assertEqual(len(parsed["copy_files"]), 1)
+            self.assertEqual(parsed["copy_files"][0]["source"], "files\\PhysXCore.dll")
+
+            # PhysX.nvi: arm64 property macro skipped, x86/uninstall <if> skipped, trailing backslash target resolved
+            px_nvi2 = os.path.join(td, "PhysX2.nvi")
+            with open(px_nvi2, "w", encoding="utf-8") as f:
+                f.write(
+                    '<nvi version="9.28.0001">'
+                    '<properties>'
+                    '<if filter="arm64"><string name="SkipProp" value="${{MissingMacro}}"/></if>'
+                    '<string name="CoreSrc" value="x64\\PhysXLoader.dll"/>'
+                    '</properties>'
+                    '<phases>'
+                    '<if when="uninstall"><custom phase="removeOld"/></if>'
+                    '<standard phase="copyFiles">'
+                    '<if filter="x86"><copyFile source="x86.dll" target="${{InstallLocation}}\\x86.dll"/></if>'
+                    '<copyFile source="${{CoreSrc}}" target="${{InstallLocation}}\\Common\\"/>'
+                    '</standard></phases></nvi>'
+                )
+            parsed2 = physx_pkg.parse_physx_nvi(px_nvi2, profile={})
+            self.assertEqual(len(parsed2["copy_files"]), 1)
+            self.assertEqual(parsed2["copy_files"][0]["target"], "Common\\PhysXLoader.dll")
+
+            # inject._find_sec_rm_addregs traverses OS-decorated sub-sections (.NTamd64.10.0...26200)
+            secs = {
+                "sec_inst": ["Needs = Base_Inc"],
+                "base_inc.ntamd64.10.0...26200": ["AddReg = Custom_RM_Reg"],
+                "custom_rm_reg": ["HKR,,RM1457588,0x00010001,1"],
+            }
+            rm_secs = inject._find_sec_rm_addregs("sec_inst", secs)
+            self.assertIn("custom_rm_reg", rm_secs)
+
+    def test_preloaded_inject_and_validate_sdf_map_parity(self):
+        with open(os.path.join(REPO_ROOT, "data", "devices.json"), "r", encoding="utf-8") as df:
+            donors = list(dict.fromkeys(v["donor"] for v in json.load(df)["templates"].values()))
+        donor_lines = "\r\n".join(f"%D{i}% = AdaSec, {h}" for i, h in enumerate(donors))
+        donor_strs = "\r\n".join(f'D{i} = "Donor{i}"' for i in range(len(donors)))
+        with tempfile.TemporaryDirectory() as td:
+            drv = os.path.join(td, "Display.Driver")
+            os.makedirs(drv, exist_ok=True)
+            inf_text = (
+                "[Version]\r\n"
+                "CatalogFile = nv_disp.cat\r\n"
+                "DriverVer = 03/01/2026,32.0.16.2147\r\n"
+                "[SourceDisksFiles]\r\n"
+                "nvapi64.dll = 1\r\n"
+                "foo.dl_ = 1\r\n"
+                "[Manufacturer]\r\n%NV% = NVIDIA_Devices, NTamd64.10.0...17134\r\n"
+                f"[NVIDIA_Devices.NTamd64.10.0...17134]\r\n{donor_lines}\r\n"
+                "[AdaSec]\r\nAddReg = nv_miscBase_addreg__01\r\n"
+                "[nv_miscBase_addreg__01]\r\nHKR,,Dummy,%REG_DWORD%,0\r\n"
+                f"[Strings]\r\nNV = \"NVIDIA\"\r\n{donor_strs}\r\n"
+            )
+            src_inf = os.path.join(drv, "nv_dispi.inf")
+            with open(src_inf, "w", encoding="utf-8") as f:
+                f.write(inf_text)
+            with open(os.path.join(drv, "nvapi64.dll"), "wb") as f:
+                f.write(b"MZ")
+            with open(os.path.join(drv, "foo.dl_"), "wb") as f:
+                f.write(b"MZ")
+
+            contracts, cached = build._discover_display_inf_contracts_with_cache(td, {})
+            self.assertEqual(contracts[0], "nv_dispi.inf")
+            self.assertIsNotNone(cached)
+            self.assertEqual(build._infer_version_from_sections(cached[2]), "621.47")
+
+            out_plain = os.path.join(drv, "plain.inf")
+            out_pre = os.path.join(drv, "pre.inf")
+            rep_plain = inject.inject(src_inf, dst_inf=out_plain)
+            rep_pre = inject.inject(src_inf, dst_inf=out_pre, preloaded=cached)
+            self.assertEqual(rep_plain, rep_pre)
+            with open(out_plain, "rb") as f1, open(out_pre, "rb") as f2:
+                self.assertEqual(f1.read(), f2.read())
+
+            inject.inject(src_inf, preloaded=cached)
+            val_rep = smoke_check.validate_package_infs(td, {}, display_inf="nv_dispi.inf")
+            self.assertEqual(val_rep["sdf_map"], inf_utils.collect_sdf_decompressed_map(drv))
 
 
 if __name__ == "__main__":

@@ -100,14 +100,16 @@ pub(super) fn remove_store_nvcpl_if_present(
     }
 }
 
+pub(crate) const NVTWEAK_REG_KEYS: [&str; 2] = [
+    r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\NVTweak",
+    r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
+];
+
 pub(super) fn apply_nvcpl_policy_flags_with_ops(
     ops: &dyn SystemOps,
     startup_flags: &[String],
 ) -> Result<(), String> {
-    for tweak in [
-        r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\NVTweak",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
-    ] {
+    for tweak in NVTWEAK_REG_KEYS {
         ops.reg_set_dword(tweak, "EnableNvcplUIOnDCH", 1, RegView::Native64)?;
     }
     let startup_root = r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup";
@@ -181,10 +183,11 @@ pub(super) fn ensure_nvdisplay_container_started<G: FnMut(&str)>(
     svc_ok
 }
 
-pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
+pub(super) fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
     ops: &dyn SystemOps,
     pkg_root: &Path,
     meta: &PackageMeta,
+    warnings: &mut Vec<String>,
     on_crt: &mut G,
 ) -> Result<(), String> {
     let src_dir = pkg_root.join("Display.NVCPL");
@@ -222,7 +225,15 @@ pub fn install_win32_nvcpl_with_ops<G: FnMut(&str)>(
     let appx_msg = remove_store_nvcpl_if_present(ops, &ops.system_directory(), &meta.nvcpl_store_pfn);
     on_crt(appx_msg);
 
-    let _ = ensure_nvdisplay_container_started(ops, ops.active_nvidia_display_state().0, on_crt);
+    let has_active_gpu = ops.active_nvidia_display_state().0;
+    if !ensure_nvdisplay_container_started(ops, has_active_gpu, on_crt) && has_active_gpu {
+        let msg = tr(
+            "Служба NVDisplay.ContainerLocalSystem не запустилась — Панель управления NVIDIA может потребовать перезагрузку.",
+            "NVDisplay.ContainerLocalSystem failed to start; NVIDIA Control Panel may require a reboot.",
+        );
+        ops.log_line(&format!("WARNING: {msg}"));
+        warnings.push(msg.to_string());
+    }
 
     if ops.path_is_file(&exe_path) {
         if let Some(desktop) = ops.sh_folder_path(win32::CSIDL_COMMON_DESKTOPDIRECTORY) {

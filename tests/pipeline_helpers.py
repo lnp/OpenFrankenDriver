@@ -59,7 +59,7 @@ def _create_minimal_smoke_pkg(
         )
     with open(os.path.join(td, "Display.Driver", catalog_file), "wb") as f:
         f.write(b"CAT")
-    with open(os.path.join(td, "setup.exe"), "wb") as f:
+    with open(os.path.join(td, "uninstaller.exe"), "wb") as f:
         f.write(b"MZ")
     with open(os.path.join(td, "FrankenDriver", "FrankenDriver.cer"), "wb") as f:
         f.write(b"CER")
@@ -82,6 +82,16 @@ def _create_minimal_smoke_pkg(
     for npf in profile["nvpi"]["files"]:
         with open(os.path.join(td, "NVProfileInspector", npf), "wb") as f:
             f.write(b"nvpi")
+
+
+def _min_pe_machine(mach=0x8664):
+    """Build a tiny valid PE header with the requested `Machine` field (default AMD64)."""
+    buf = bytearray(0xC0)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, 0x80)
+    buf[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<H", buf, 0x84, mach)
+    return bytes(buf)
 
 
 def _make_synthetic_pe(imported_dlls):

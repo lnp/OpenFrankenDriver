@@ -23,13 +23,13 @@
 
 ## 2. Матрица замены механизмов `NVI2` в `src/setup_rust`
 
-При переходе с `.nvi`-манифестов на собственный Rust-установщик был выполнен полный аудит всех фаз `DisplayDriver.nvi`, `HDAudio.nvi` и `PhysX.nvi`, а в `scripts/audit_guards.py` встроен **NVI Phase Guard**, останавливающий сборку при появлении новой неизвестной фазы или манифеста `.nvi` в свежих драйверах NVIDIA (и предупреждающий о новых плагинах контейнера).
+При переходе с `.nvi`-манифестов на собственный Rust-установщик был выполнен аудит фаз официальных `.nvi`, а для новых версий драйверов предусмотрены: прямая валидация всех элементов исполняемого `PhysX\PhysX.nvi` в `physx_pkg.py` (с опциональным обходом `--ignore-phase-guard`) и **NVI Phase Guard** в `scripts/audit_guards.py` (`--audit-only`), сигнализирующий о неожиданных `.nvi`-манифестах, новых плагинах контейнера и новых корневых папках.
 
 | Фаза / действие в официальном `.nvi` | Реализация в OpenFrankenDriver v2 (`src/setup_rust`) |
 | --- | --- |
-| `<file>` и `<addReg>` в `DisplayDriver.nvi` | Выполняются нативно Windows PnP / `pnputil /add-driver <selected_inf> /install` (с резервным `/export-driver` откатом) |
+| `<file>` и `<addReg>` в `DisplayDriver.nvi` | Выполняются нативно Windows PnP / `pnputil /add-driver <selected_inf> /install` (с откатом через `DriverStore\FileRepository` при апгрейде/чистой установке или `/export-driver` при замене чужого/старого пакета) |
 | `CheckIfNvCplUIPresent` / удаление Win32 NVCPL через `nvxdapix` | Фиксация `EnableNvcplUIOnDCH=1` в `NVTweak` и completed-триггеров `nvlddmkm\Parameters\Global\Startup\RemoveControlPanelClient* = 1`, удаление конфликтующего Store AppX и деплой `Display.NVCPL` строго в финале |
-| `_nvtopps` в `NVDisplayContainer` | Преконфигурация `DisableLoad=1` в ветке `_nvtopps` до запуска службы контейнера |
+| `_nvtopps` / `_NvGSTPlugin` в `NVDisplayContainer` | Удаление `_NvGSTPlugin.dll` и телеметрийных плагинов на этапе сборки + преконфигурация `DisableLoad=1` для известных плагинов телеметрии до запуска контейнера |
 | `NGXUpdater` (`nvngx_update.exe -forced_update`) | Прямой запуск процесса для выбранного DriverStore INF с таймаутом 1 с (без зависания без интернета) |
 | `checkDriverInterruptModeIssue` | Нативная проверка и принудительное включение режима прерываний MSI в реестре устройства (`check_and_fix_msi_interrupt_mode`) |
 | `CheckDanglingDeviceRemoval` | SetupAPI-очистка зависших виртуальных корневых устройств `ROOT\NVMODULETRACKER` и `ROOT\NVVHCI` |
@@ -41,6 +41,6 @@
 
 ## 3. Порядок шагов при сборке и запуске v2
 
-1. `scripts/build.py` применяет патч `nv_dispi.inf`, чистит `CopyINF` и телеметрию по всем `Display.Driver/*.inf`, запускает **Phase Guard**, строит `physx_manifest.json`, пересобирает и подписывает `nv_disp.cat`, компилирует `src/setup_rust`, кладёт подписанный `uninstaller.exe` в bootstrap (`Group 0`), удаляет `NVI2` и блоат-пакеты и упаковывает всё в единый подписанный `.exe` с `OFB1` (`Brotli q=7`) оверлеем.
+1. `scripts/build.py` селективно (`7z x -i!`) извлекает нужные папки, применяет патч `nv_dispi.inf`, чистит `CopyINF`/`AddSoftware` и телеметрию по всем `Display.Driver/*.inf`, запускает **Phase Guard**, строит `physx_manifest.json`, пересобирает и подписывает `nv_disp.cat`, компилирует `src/setup_rust`, кладёт подписанный `uninstaller.exe` в `Group 1 Core` (в `Group 0 Bootstrap` — только `Showcase\package_meta.json`), удаляет `NVI2` и блоат-пакеты и однопроходно упаковывает всё в единый подписанный `.exe` с `OFB1` (`Brotli q=7`) оверлеем.
 2. При запуске единый `setup.exe` удерживает `Local\OpenFrankenDriver_SetupMutex`, за `< 50 мс` распаковывает bootstrap в `%SystemDrive%\NVIDIA\OpenFrankenDriver\<ver>` с маркером `.ofd_sfx_unpack` и сразу открывает GUI (параллельно дораспаковывая `Group 1..3` на лету).
 3. Все действия установщика протоколируются в `%ProgramData%\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`).

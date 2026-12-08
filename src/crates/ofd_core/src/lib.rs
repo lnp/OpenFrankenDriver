@@ -66,7 +66,6 @@ pub mod text {
 
 pub mod constants {
     pub const SETUP_MUTEX: &str = r"Local\OpenFrankenDriver_SetupMutex";
-    pub const SFX_MUTEX: &str = r"Local\OpenFrankenDriver_SFXMutex";
     pub const SFX_UNPACK_MARKER: &str = ".ofd_sfx_unpack";
     pub const ARP_KEY_PATH: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenFrankenDriver";
     pub const APP_DIR_NAME: &str = "OpenFrankenDriver";
@@ -265,9 +264,16 @@ pub mod cli {
             || ((cli.clean || cli.no_clean) && cli.uninstall)
     }
 
-    /// Resolve relative `--log-file` and `--report-json` arguments against `base_dir` before forwarding to another working directory.
+    /// Resolve relative `--log-file`, `--report-json`, and `--package-dir` arguments against `base_dir` before forwarding to another working directory.
     pub fn resolve_forwarded_cli_paths(args: &[String], base_dir: &std::path::Path) -> Vec<String> {
-        const PATH_FLAGS: [&str; 4] = ["--log-file", "/log-file", "--report-json", "/report-json"];
+        const PATH_FLAGS: [&str; 6] = [
+            "--log-file",
+            "/log-file",
+            "--report-json",
+            "/report-json",
+            "--package-dir",
+            "/package-dir",
+        ];
         let absolutize = |val: &str| -> String {
             let p = std::path::Path::new(val);
             if p.is_absolute() {
@@ -694,15 +700,19 @@ pub mod gdi_shared {
         fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     }
 
-    pub fn show_error_box(title: &str, msg: &str) {
+    pub fn show_error_box_owned(hwnd: HWND, title: &str, msg: &str) {
         unsafe {
             MessageBoxW(
-                std::ptr::null_mut(),
+                hwnd,
                 to_wide(msg).as_ptr(),
                 to_wide(title).as_ptr(),
                 0x0000_0010, /* MB_OK | MB_ICONERROR */
             );
         }
+    }
+
+    pub fn show_error_box(title: &str, msg: &str) {
+        show_error_box_owned(std::ptr::null_mut(), title, msg);
     }
 
     pub fn confirm_yesno_warning_box(hwnd: HWND, title: &str, msg: &str) -> bool {
@@ -836,18 +846,6 @@ pub mod gdi_shared {
         ExtTextOutW(hdc, 0, 0, 0x0002 /* ETO_OPAQUE */, &rc, std::ptr::null(), 0, std::ptr::null());
     }
 
-    pub unsafe fn draw_frame_rect(hdc: HDC, rc: RECT, color: u32) {
-        let pen = CreatePen(0 /* PS_SOLID */, 1, color);
-        let old_p = SelectObject(hdc, pen as HGDIOBJ);
-        MoveToEx(hdc, rc.left, rc.top, std::ptr::null_mut());
-        LineTo(hdc, rc.right - 1, rc.top);
-        LineTo(hdc, rc.right - 1, rc.bottom - 1);
-        LineTo(hdc, rc.left, rc.bottom - 1);
-        LineTo(hdc, rc.left, rc.top);
-        SelectObject(hdc, old_p);
-        DeleteObject(pen as HGDIOBJ);
-    }
-
     pub unsafe fn draw_close_x_glyph(hdc: HDC, rc: RECT, half: i32, stroke: i32, color: u32) {
         let pen = CreatePen(0 /* PS_SOLID */, stroke.max(1), color);
         let old_p = SelectObject(hdc, pen as HGDIOBJ);
@@ -937,7 +935,7 @@ pub mod logging {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::path::PathBuf;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     use crate::retry::retry_io;
     use crate::win_types::{from_wide, to_wide, HANDLE, HWND};
@@ -947,12 +945,11 @@ pub mod logging {
     const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
     static LOG_LOCK: Mutex<()> = Mutex::new(());
     static LIVE_LOG: Mutex<String> = Mutex::new(String::new());
-    static LOG_PATH_CACHE: OnceLock<PathBuf> = OnceLock::new();
+    static LOG_PATH_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
     extern "system" {
         fn SHGetFolderPathW(hwnd: HWND, csidl: i32, hToken: HANDLE, dwFlags: u32, pszPath: *mut u16) -> i32;
         fn CreateMutexW(lpMutexAttributes: *const std::ffi::c_void, bInitialOwner: i32, lpName: *const u16) -> HANDLE;
-        fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> HANDLE;
         fn GetLastError() -> u32;
     }
 
@@ -984,20 +981,23 @@ pub mod logging {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let _ = LOG_PATH_CACHE.set(p);
+        let mut g = LOG_PATH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(p);
     }
 
     pub fn log_file_path() -> PathBuf {
-        LOG_PATH_CACHE
-            .get_or_init(|| {
-                let dir = program_data_dir().join(crate::constants::APP_DIR_NAME);
-                if fs::create_dir_all(&dir).is_ok() {
-                    dir.join("setup.log")
-                } else {
-                    std::env::temp_dir().join("OpenFrankenDriver_setup.log")
-                }
-            })
-            .clone()
+        let mut g = LOG_PATH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cached) = *g {
+            return cached.clone();
+        }
+        let dir = program_data_dir().join(crate::constants::APP_DIR_NAME);
+        let resolved = if fs::create_dir_all(&dir).is_ok() {
+            dir.join("setup.log")
+        } else {
+            std::env::temp_dir().join("OpenFrankenDriver_setup.log")
+        };
+        *g = Some(resolved.clone());
+        resolved
     }
 
     pub fn log_line(msg: &str) {
@@ -1067,13 +1067,6 @@ pub mod logging {
                 return Err(());
             }
             Ok(owned)
-        }
-    }
-
-    pub fn is_mutex_present(name: &str) -> bool {
-        let w = to_wide(name);
-        unsafe {
-            crate::win_types::OwnedHandle::new(OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, w.as_ptr())).is_some()
         }
     }
 
@@ -1255,9 +1248,28 @@ pub mod fs_win {
             .unwrap_or(false)
     }
 
+    fn is_protected_parent_dir(p: &Path) -> bool {
+        let norm = p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        if norm.is_empty() || norm.ends_with(':') {
+            return true;
+        }
+        let env_temp = std::env::temp_dir()
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if norm == env_temp {
+            return true;
+        }
+        matches!(
+            p.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("temp" | "tmp" | "windows" | "users" | "programdata" | "program files" | "program files (x86)")
+        )
+    }
+
     pub fn prune_empty_nvidia_ancestors(dir: &Path) {
         if let Some(parent) = dir.parent() {
-            if fs::remove_dir(parent).is_ok() {
+            if !is_protected_parent_dir(parent) && fs::remove_dir(parent).is_ok() {
                 if let Some(gp) = nvidia_root_grandparent(parent) {
                     let _ = fs::remove_dir(gp);
                 }
@@ -1275,9 +1287,10 @@ pub mod fs_win {
 
     /// Remove unlocked entries bottom-up and register remaining locked files/dirs with `MOVEFILE_DELAY_UNTIL_REBOOT`.
     /// When `keep_marker` is `Some(marker)`, `marker` stays on disk and is queued for reboot deletion alongside the folder
-    /// if any sibling entry remains locked, preserving SFX ownership across pre-reboot re-runs.
+    /// only if any sibling entry remains locked, preserving SFX ownership across pre-reboot re-runs.
     pub fn schedule_dir_delete_on_reboot(dir: &Path, remove_empty_parent: bool, keep_marker: Option<&Path>) {
-        fn walk_bottom_up(cur: &Path, keep_marker: Option<&Path>) {
+        fn walk_bottom_up(cur: &Path, keep_marker: Option<&Path>) -> bool {
+            let mut deferred = false;
             if is_real_dir(cur) {
                 if let Ok(entries) = fs::read_dir(cur) {
                     for ent in entries.flatten() {
@@ -1285,39 +1298,52 @@ pub mod fs_win {
                         if is_reparse_point(&p) {
                             if fs::remove_dir(&p).is_err() && fs::remove_file(&p).is_err() {
                                 mark_delete_on_reboot(&p);
+                                deferred = true;
                             }
                             continue;
                         }
                         clear_readonly_if_exists(&p);
                         if keep_marker == Some(p.as_path()) {
-                            mark_delete_on_reboot(&p);
                             continue;
                         }
                         if is_real_dir(&p) {
-                            walk_bottom_up(&p, None);
+                            if walk_bottom_up(&p, None) {
+                                deferred = true;
+                            }
                         } else if fs::remove_file(&p).is_err() {
                             mark_delete_on_reboot(&p);
+                            deferred = true;
                         }
+                    }
+                }
+            }
+            if let Some(marker) = keep_marker {
+                if marker.exists() {
+                    if deferred || fs::remove_file(marker).is_err() {
+                        mark_delete_on_reboot(marker);
+                        deferred = true;
                     }
                 }
             }
             if fs::remove_dir(cur).is_err() {
                 mark_delete_on_reboot(cur);
+                deferred = true;
             }
+            deferred
         }
 
         if is_real_dir(dir) {
-            walk_bottom_up(dir, keep_marker);
+            let _ = walk_bottom_up(dir, keep_marker);
         }
 
         if remove_empty_parent {
             if let Some(parent) = dir.parent() {
-                if dir_only_contains_child(parent, dir) {
+                if !is_protected_parent_dir(parent) && dir_only_contains_child(parent, dir) {
                     if fs::remove_dir(parent).is_err() {
                         mark_delete_on_reboot(parent);
                     }
                     if let Some(gp) = nvidia_root_grandparent(parent) {
-                        if dir_only_contains_child(gp, parent) && fs::remove_dir(gp).is_err() {
+                        if !is_protected_parent_dir(gp) && dir_only_contains_child(gp, parent) && fs::remove_dir(gp).is_err() {
                             mark_delete_on_reboot(gp);
                         }
                     }
@@ -1331,7 +1357,7 @@ pub mod fs_win {
 pub mod win_api {
     use std::ffi::c_void;
 
-    use crate::win_types::{from_wide, to_wide, HANDLE, HCURSOR, HDC, HFONT, HGDIOBJ, HICON, HINSTANCE, HWND, MSG, PAINTSTRUCT, POINT, RECT, WNDCLASSEXW};
+    use crate::win_types::{to_wide, HANDLE, HCURSOR, HDC, HFONT, HGDIOBJ, HICON, HINSTANCE, HWND, MSG, PAINTSTRUCT, POINT, RECT, WNDCLASSEXW};
 
     #[link(name = "user32")]
     extern "system" {
@@ -1385,7 +1411,6 @@ pub mod win_api {
     #[link(name = "kernel32")]
     extern "system" {
         pub fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
-        pub fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> HANDLE;
         fn GetCurrentProcess() -> HANDLE;
         fn CloseHandle(hObject: HANDLE) -> i32;
     }
@@ -1407,49 +1432,6 @@ pub mod win_api {
             PreviousState: *mut c_void,
             ReturnLength: *mut u32,
         ) -> i32;
-        fn RegOpenKeyExW(
-            hKey: *mut c_void, lpSubKey: *const u16, ulOptions: u32,
-            samDesired: u32, phkResult: *mut *mut c_void,
-        ) -> i32;
-        fn RegQueryValueExW(
-            hKey: *mut c_void, lpValueName: *const u16, lpReserved: *mut u32,
-            lpType: *mut u32, lpData: *mut u8, lpcbData: *mut u32,
-        ) -> i32;
-        fn RegCloseKey(hKey: *mut c_void) -> i32;
-    }
-
-    /// Read a non-empty REG_SZ / REG_EXPAND_SZ value from HKLM (64-bit native registry view).
-    pub fn reg_read_hklm_string_64(subkey_path: &str, value_name: &str) -> Option<String> {
-        const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
-        const KEY_READ_WOW64_64KEY: u32 = 0x0002_0019 | 0x0000_0100;
-        const REG_SZ: u32 = 1;
-        const REG_EXPAND_SZ: u32 = 2;
-
-        let subkey = subkey_path.strip_prefix(r"HKLM\").unwrap_or(subkey_path);
-        let mut hkey: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, to_wide(subkey).as_ptr(), 0, KEY_READ_WOW64_64KEY, &mut hkey) };
-        if rc != 0 || hkey.is_null() {
-            return None;
-        }
-        let mut typ = 0u32;
-        let mut bytes = 0u32;
-        let val_w = to_wide(value_name);
-        let q_rc = unsafe { RegQueryValueExW(hkey, val_w.as_ptr(), std::ptr::null_mut(), &mut typ, std::ptr::null_mut(), &mut bytes) };
-        if q_rc != 0 || !matches!(typ, REG_SZ | REG_EXPAND_SZ) || bytes < 2 {
-            unsafe { RegCloseKey(hkey) };
-            return None;
-        }
-        let mut buf = vec![0u16; (bytes as usize + 1) / 2 + 1];
-        let mut cap = (buf.len() * 2) as u32;
-        let q_rc2 = unsafe {
-            RegQueryValueExW(hkey, val_w.as_ptr(), std::ptr::null_mut(), &mut typ, buf.as_mut_ptr() as *mut u8, &mut cap)
-        };
-        unsafe { RegCloseKey(hkey) };
-        if q_rc2 != 0 {
-            return None;
-        }
-        let s = from_wide(&buf).trim().to_string();
-        (!s.is_empty()).then_some(s)
     }
 
     /// Enable `SeShutdownPrivilege` and initiate a clean Windows reboot (`EWX_REBOOT`).
@@ -1610,6 +1592,8 @@ mod tests {
                 "--log-file".into(),
                 "logs\\install.log".into(),
                 "--report-json=out.json".into(),
+                "--package-dir".into(),
+                "pkg_sub".into(),
                 "/log-file:C:\\Abs\\keep.log".into(),
             ],
             base,
@@ -1621,6 +1605,8 @@ mod tests {
                 "--log-file",
                 r"C:\CallerWork\logs\install.log",
                 r"--report-json=C:\CallerWork\out.json",
+                "--package-dir",
+                r"C:\CallerWork\pkg_sub",
                 r"/log-file:C:\Abs\keep.log",
             ]
         );
@@ -1655,5 +1641,22 @@ mod tests {
 
         super::fs_win::remove_dir_all_clearing_readonly(&dir).unwrap();
         assert!(!dir.exists(), "ReadOnly tree must be removed cleanly");
+    }
+
+    #[test]
+    fn schedule_dir_delete_spares_protected_temp_parent() {
+        let base = std::env::temp_dir().join(format!("ofd_prot_parent_{}", std::process::id()));
+        let fake_temp = base.join("Temp");
+        let work = fake_temp.join("unpack_62147");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&work).unwrap();
+        let marker = work.join(".ofd_sfx_unpack");
+        std::fs::write(&marker, b"1").unwrap();
+        std::fs::write(work.join("payload.bin"), b"data").unwrap();
+
+        super::fs_win::schedule_dir_delete_on_reboot(&work, true, Some(&marker));
+        assert!(!work.exists(), "unlocked unpack directory should be cleaned up immediately");
+        assert!(fake_temp.is_dir(), "protected Temp parent directory must NEVER be deleted");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

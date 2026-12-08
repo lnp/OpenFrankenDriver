@@ -9,6 +9,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
@@ -37,13 +38,13 @@ def _expand_targets(target):
 
 
 def find_latest_built_installer(repo_root=REPO_ROOT):
-    """Return newest `OpenFrankenDriver_v2_Beta_*.exe` in parent folder or repo root, or None."""
+    """Return newest `OpenFrankenDriver_v2_*.exe` in parent folder or repo root, or None."""
     cands = []
     for base in (os.path.dirname(repo_root), repo_root):
         if not os.path.isdir(base):
             continue
         for fn in os.listdir(base):
-            if fn.lower().startswith("openfrankendriver_v2_beta_") and fn.lower().endswith(".exe"):
+            if fn.lower().startswith("openfrankendriver_v2_") and fn.lower().endswith(".exe"):
                 p = os.path.join(base, fn)
                 if os.path.isfile(p):
                     cands.append((os.path.getmtime(p), p))
@@ -135,9 +136,9 @@ def _run_diskpart(script_text):
             os.remove(tmp_path)
 
 
-def build_guest_verify_cmd(installer_rel="OpenFrankenDriver.exe", uninstall_after=False):
+def build_guest_verify_cmd(installer_rel="OpenFrankenDriver.exe", uninstall_after=False, clean=True):
     """Generate unattended live install/verify/uninstall batch script with 3010 reboot continuation."""
-    flags = "--silent --lang=en --clean"
+    flags = "--silent --lang=en --clean" if clean else "--silent --lang=en --no-clean"
     lines = [
         "@echo off",
         "setlocal enabledelayedexpansion",
@@ -223,7 +224,10 @@ def _attach_vhd_find_windows_root(vhd_path, drive_letter):
             win_dir = os.path.join(f"{drive_letter}:\\", "Windows", "System32")
             if os.path.isdir(win_dir):
                 return f"{drive_letter}:\\"
-            _run_diskpart(f"select disk {disk_num}\nselect partition {pnum}\nremove letter={drive_letter}\n")
+            try:
+                _run_diskpart(f"select disk {disk_num}\nselect partition {pnum}\nremove letter={drive_letter}\n")
+            except RuntimeError:
+                pass
         raise RuntimeError(f"Attached VHD {vhd_path} has no Windows\\System32 partition.")
     except Exception:
         try:
@@ -251,7 +255,15 @@ def rollback_vhd(target="win11", vhd=None, clean_vhd=None):
     return vhd_path
 
 
-def stage_vhd(target="win11", installer_path=None, uninstall_after=False, vhd=None, clean_vhd=None, register_runonce=False):
+def stage_vhd(
+    target="win11",
+    installer_path=None,
+    uninstall_after=False,
+    vhd=None,
+    clean_vhd=None,
+    register_runonce=False,
+    clean=True,
+):
     """Mount VHD, stage installer + live headless runner to <VHD>:\\OFD_Test, optionally register RunOnce, and detach."""
     if not is_admin():
         raise PermissionError("Administrator privileges required for VHD staging (diskpart).")
@@ -270,7 +282,7 @@ def stage_vhd(target="win11", installer_path=None, uninstall_after=False, vhd=No
         shutil.copy2(installer_path, dst_exe)
         cmd_path = os.path.join(stage_dir, "run_verify.cmd")
         with open(cmd_path, "w", encoding="ascii", newline="") as f:
-            f.write(build_guest_verify_cmd("OpenFrankenDriver.exe", uninstall_after=uninstall_after))
+            f.write(build_guest_verify_cmd("OpenFrankenDriver.exe", uninstall_after=uninstall_after, clean=clean))
 
         if register_runonce:
             sw_hive = os.path.join(root, "Windows", "System32", "config", "SOFTWARE")
@@ -286,11 +298,21 @@ def stage_vhd(target="win11", installer_path=None, uninstall_after=False, vhd=No
                     check=True,
                 )
             finally:
-                subprocess.run(["reg", "unload", hive_key], check=False)
+                for attempt in range(4):
+                    res_unload = subprocess.run(["reg", "unload", hive_key], check=False, capture_output=True, text=True)
+                    if res_unload.returncode == 0 or attempt == 3:
+                        break
+                    time.sleep(0.25)
 
         print(f"[+] Staged VHD headless verification -> {stage_dir} inside {vhd_path}")
         return stage_dir
-    finally:
+    except Exception:
+        try:
+            _run_diskpart(build_diskpart_detach_script(vhd_path))
+        except Exception:
+            pass
+        raise
+    else:
         _run_diskpart(build_diskpart_detach_script(vhd_path))
 
 
@@ -335,24 +357,30 @@ def collect_vhd_logs(target="win11", out_dir=None, vhd=None, clean_vhd=None):
             print(f"==> VERDICT [{target}]: FAIL (missing vhd_verify_report.txt)")
         print(f"[+] Collected {len(copied)} VHD log file(s) -> {out}")
         return copied
-    finally:
+    except Exception:
+        try:
+            _run_diskpart(build_diskpart_detach_script(vhd_path))
+        except Exception:
+            pass
+        raise
+    else:
         _run_diskpart(build_diskpart_detach_script(vhd_path))
 
 
-def prepare_vhd(target="win11", installer_path=None, uninstall_after=True, vhd=None, clean_vhd=None):
+def prepare_vhd(target="win11", installer_path=None, uninstall_after=True, vhd=None, clean_vhd=None, clean=True):
     """One-command VHD prep: rollback delta VHD from clean parent + stage installer + enable RunOnce."""
     resolved_inst = installer_path or find_latest_built_installer(REPO_ROOT)
     if not resolved_inst or not os.path.isfile(resolved_inst):
         raise FileNotFoundError(
-            "No built OpenFrankenDriver_v2_Beta_*.exe found; pass --installer <path>."
+            "No built OpenFrankenDriver_v2_*.exe found; pass --installer <path>."
         )
     if target != "all" and (vhd or clean_vhd):
         rollback_vhd(target=target, vhd=vhd, clean_vhd=clean_vhd)
-        return [stage_vhd(target=target, installer_path=resolved_inst, uninstall_after=uninstall_after, vhd=vhd, clean_vhd=clean_vhd, register_runonce=True)]
+        return [stage_vhd(target=target, installer_path=resolved_inst, uninstall_after=uninstall_after, vhd=vhd, clean_vhd=clean_vhd, register_runonce=True, clean=clean)]
     staged = []
     for t in _expand_targets(target):
         rollback_vhd(target=t)
-        staged.append(stage_vhd(target=t, installer_path=resolved_inst, uninstall_after=uninstall_after, register_runonce=True))
+        staged.append(stage_vhd(target=t, installer_path=resolved_inst, uninstall_after=uninstall_after, register_runonce=True, clean=clean))
     return staged
 
 
@@ -360,7 +388,8 @@ def collect_vhd_with_verdict(target="win11", out_dir=None, vhd=None, clean_vhd=N
     """Collect logs across target VHD(s) and return True iff every checked VHD passed verification."""
     all_ok = True
     for t in _expand_targets(target):
-        copied = collect_vhd_logs(target=t, out_dir=out_dir, vhd=vhd if target != "all" else None, clean_vhd=clean_vhd if target != "all" else None)
+        per_out = os.path.join(out_dir, t) if (out_dir and target == "all") else out_dir
+        copied = collect_vhd_logs(target=t, out_dir=per_out, vhd=vhd if target != "all" else None, clean_vhd=clean_vhd if target != "all" else None)
         rep = next((p for p in copied if os.path.basename(p).lower() == "vhd_verify_report.txt"), None)
         if not rep or not parse_vhd_verify_report(rep)["ok"]:
             all_ok = False
@@ -380,8 +409,9 @@ def main(argv=None):
 
     p_prep = sub.add_parser("prepare", help="Rollback delta VHD(s), stage installer + RunOnce in one step (requires Admin)")
     p_prep.add_argument("--target", choices=target_choices, default="win11")
-    p_prep.add_argument("--installer", help="Built OpenFrankenDriver*.exe (defaults to newest OpenFrankenDriver_v2_Beta_*.exe)")
+    p_prep.add_argument("--installer", help="Built OpenFrankenDriver*.exe (defaults to newest OpenFrankenDriver_v2_*.exe)")
     p_prep.add_argument("--no-uninstall-after", action="store_true", help="Keep driver installed instead of running --uninstall after verify")
+    p_prep.add_argument("--upgrade", action="store_true", help="Stage direct upgrade install (--no-clean) instead of clean install (--clean)")
     p_prep.add_argument("--vhd", help="Override delta VHD path")
     p_prep.add_argument("--clean-vhd", help="Override clean parent VHD path")
 
@@ -394,6 +424,7 @@ def main(argv=None):
     p_st.add_argument("--target", choices=sorted(VHD_PRESETS), default="win11")
     p_st.add_argument("--installer", required=True, help="Built OpenFrankenDriver*.exe to copy into VHD")
     p_st.add_argument("--uninstall-after", action="store_true", help="Run --uninstall --silent after live install succeeds")
+    p_st.add_argument("--upgrade", action="store_true", help="Run direct upgrade install (--no-clean) instead of clean install (--clean)")
     p_st.add_argument("--register-runonce", action="store_true", help="Write RunOnce key into offline VHD SOFTWARE hive")
     p_st.add_argument("--vhd", help="Override delta VHD path")
     p_st.add_argument("--clean-vhd", help="Override clean parent VHD path")
@@ -422,6 +453,7 @@ def main(argv=None):
             uninstall_after=not args.no_uninstall_after,
             vhd=args.vhd,
             clean_vhd=args.clean_vhd,
+            clean=not args.upgrade,
         )
     elif args.cmd == "rollback":
         for t in _expand_targets(args.target):
@@ -434,6 +466,7 @@ def main(argv=None):
             vhd=args.vhd,
             clean_vhd=args.clean_vhd,
             register_runonce=args.register_runonce,
+            clean=not args.upgrade,
         )
     elif args.cmd == "collect":
         ok = collect_vhd_with_verdict(target=args.target, out_dir=args.out, vhd=args.vhd, clean_vhd=args.clean_vhd)

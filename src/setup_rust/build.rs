@@ -9,17 +9,14 @@ fn main() {
     println!("cargo:rerun-if-changed=res/setup.manifest");
     println!("cargo:rerun-if-changed=res/app.ico");
 
+    // Core libs (`user32`, `gdi32`, `kernel32`, `dwmapi`, `advapi32`) are already linked by `ofd_core`.
     for lib in [
-        "user32",
-        "gdi32",
         "gdiplus",
-        "advapi32",
         "shell32",
         "ole32",
         "setupapi",
         "cfgmgr32",
         "msi",
-        "dwmapi",
         "crypt32",
     ] {
         println!("cargo:rustc-link-lib={lib}");

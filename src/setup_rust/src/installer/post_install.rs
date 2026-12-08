@@ -121,6 +121,7 @@ pub(super) fn confirm_display_install(
     gpu_present: bool,
     install_step_reboot_pending: bool,
     purge_reboot_pending: bool,
+    pnp_no_more_items: bool,
     secure_boot: Option<u32>,
     catalog_file: &str,
     expected_driver_version: &str,
@@ -184,6 +185,58 @@ pub(super) fn confirm_display_install(
     } else if all_disabled {
         ops.log_line("Confirm-install: all NVIDIA GPUs are disabled (Code 22); skipping System32 binary and active driver binding check.");
     } else {
+        let check_active_nvidia = || -> Result<bool, String> {
+            let (active_ok, active_ver) = ops.active_nvidia_display_state();
+            if !active_ok {
+                return Err(if pnp_no_more_items {
+                    tr(
+                        "pnputil сообщил, что подходящий драйвер не был установлен для найденного GPU (код 259).",
+                        "pnputil reported no driver update was applied to the detected GPU (exit 259).",
+                    )
+                } else {
+                    tr(
+                        "Confirm-install не пройден: видеодрайвер NVIDIA не привязался к GPU (остался базовый драйвер Windows).",
+                        "Confirm-install failed: NVIDIA display driver did not bind to the GPU (Windows Basic Display Adapter remains active).",
+                    )
+                }
+                .to_string());
+            }
+            if let Some(ref ver) = active_ver {
+                if !expected_driver_version.is_empty()
+                    && expected_driver_version != "0.00"
+                    && !crate::gpu::nvidia_versions_match(ver, expected_driver_version)
+                {
+                    if purge_reboot_pending {
+                        ops.log_line(&format!(
+                            "Confirm-install: old version ({ver} != {expected_driver_version}) remains resident pending reboot from OEM purge."
+                        ));
+                        return Ok(true);
+                    }
+                    return Err(if pnp_no_more_items {
+                        format!(
+                            "{} ({ver} != {expected_driver_version}).",
+                            tr(
+                                "pnputil завершил установку с кодом 259, но в системе осталась прежняя версия драйвера",
+                                "pnputil exited 259 and left a mismatched driver version active"
+                            )
+                        )
+                    } else {
+                        format!(
+                            "{} ({ver} != {expected_driver_version}).",
+                            tr(
+                                "Confirm-install не пройден: в системе осталась прежняя версия видеодрайвера",
+                                "Confirm-install failed: mismatched NVIDIA display driver version remains active",
+                            )
+                        )
+                    });
+                }
+            }
+            Ok(false)
+        };
+
+        if pnp_no_more_items && !purge_reboot_pending && check_active_nvidia()? {
+            return Ok(true);
+        }
         for f in verify_files {
             let p = sys32.join(f);
             if !ops.path_is_file(&p) {
@@ -193,32 +246,8 @@ pub(super) fn confirm_display_install(
                 ));
             }
         }
-        let (active_ok, active_ver) = ops.active_nvidia_display_state();
-        if !active_ok {
-            return Err(tr(
-                "Confirm-install не пройден: видеодрайвер NVIDIA не привязался к GPU (остался базовый драйвер Windows).",
-                "Confirm-install failed: NVIDIA display driver did not bind to the GPU (Windows Basic Display Adapter remains active).",
-            ).to_string());
-        }
-        if let Some(ref ver) = active_ver {
-            if !expected_driver_version.is_empty()
-                && expected_driver_version != "0.00"
-                && !crate::gpu::nvidia_versions_match(ver, expected_driver_version)
-            {
-                if purge_reboot_pending {
-                    ops.log_line(&format!(
-                        "Confirm-install: old version ({ver} != {expected_driver_version}) remains resident pending reboot from OEM purge."
-                    ));
-                    return Ok(true);
-                }
-                return Err(format!(
-                    "{} ({ver} != {expected_driver_version}).",
-                    tr(
-                        "Confirm-install не пройден: в системе осталась прежняя версия видеодрайвера",
-                        "Confirm-install failed: mismatched NVIDIA display driver version remains active",
-                    )
-                ));
-            }
+        if !(pnp_no_more_items && !purge_reboot_pending) && check_active_nvidia()? {
+            return Ok(true);
         }
     }
     Ok(saw_code14)
@@ -226,16 +255,15 @@ pub(super) fn confirm_display_install(
 
 pub(super) fn backup_existing_display_oems<G: FnMut(&str)>(
     ops: &dyn SystemOps,
-    windows_inf_dir: &Path,
     pnputil: &Path,
+    prior_display_oems: &[String],
     keep_new_oems: &[String],
-    display_markers: &[String],
     on_crt: &mut G,
 ) -> Option<PathBuf> {
-    let existing = ops.find_nvidia_display_oem_infs(windows_inf_dir, display_markers);
-    let to_backup: Vec<String> = existing
-        .into_iter()
+    let to_backup: Vec<String> = prior_display_oems
+        .iter()
         .filter(|oem| !keep_new_oems.iter().any(|k| k.eq_ignore_ascii_case(oem)))
+        .cloned()
         .collect();
     if to_backup.is_empty() {
         return None;
@@ -304,7 +332,9 @@ pub(super) fn rollback_new_oems_with_ops(
     pnputil: &Path,
     oems: &[String],
     backup_dir: Option<&Path>,
+    prior_display_store_infs: &[PathBuf],
 ) {
+    let removed_new = !oems.is_empty();
     for oem in oems {
         ops.log_line(&format!("Rolling back newly staged INF: {oem}"));
         let _ = ops.run_hidden_timeout(pnputil, &["/delete-driver", oem, "/uninstall", "/force"], 120_000);
@@ -322,6 +352,22 @@ pub(super) fn rollback_new_oems_with_ops(
             }
         }
         cleanup_backup_dir_with_ops(ops, Some(bdir));
+    } else if removed_new && !prior_display_store_infs.is_empty() {
+        for inf_path in prior_display_store_infs {
+            if ops.path_is_file(inf_path) {
+                let inf_str = inf_path.to_string_lossy().into_owned();
+                ops.log_line(&format!("Re-binding prior DriverStore INF after direct-upgrade rollback: {inf_str}"));
+                match ops.run_hidden_timeout(pnputil, &["/add-driver", &inf_str, "/install"], 120_000) {
+                    Ok((rc, _, to)) => ops.log_line(&format!("Rollback re-bind {inf_str}: rc={rc}, timeout={to}")),
+                    Err(e) => ops.log_line(&format!("Rollback re-bind {inf_str} error: {e}")),
+                }
+            } else {
+                ops.log_line(&format!(
+                    "Warning: prior DriverStore INF {} is missing on disk; skipping direct-upgrade re-bind.",
+                    inf_path.display()
+                ));
+            }
+        }
     }
 }
 

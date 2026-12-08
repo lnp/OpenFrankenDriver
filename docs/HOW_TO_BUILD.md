@@ -39,22 +39,22 @@ python scripts\build.py --nvidia-exe "путь\к\официальному_др�
 
 ### Что делает `scripts/build.py` по этапам
 
-1. **Распаковка исходного пакета (`[1/8]`):** За один проход извлекает содержимое официального установщика NVIDIA через `7z.exe` во временный каталог `<work-dir>\driver_unpacked` (при передаче `--unpacked-dir` шаг распаковки пропускается).
+1. **Распаковка исходного пакета (`[1/8]`):** Селективно (`7z x -i!`) извлекает только нужные подпапки по `prune.keep_top_dirs` из [`data/build_profile.json`](../data/build_profile.json) (сразу пропуская bloat-папки вроде `NVI2`/`NvApp` и `-x!Display.Driver\*.so*`, если не передан `--keep-wsl`) во временный каталог `<work-dir>\driver_unpacked` (при передаче `--unpacked-dir` шаг распаковки пропускается).
 2. **Патчинг INF, Phase Guard и PhysX-манифест (`[2/8]`):**
-   - Вызывает [`scripts/inject.py`](../scripts/inject.py): автоопределяет кодировку INF (UTF-16LE / UTF-8 BOM / `latin1`), проверяет целостность `devices.json` и коллизии со стоковым `nv_dispi.inf`, находит `ntamd64`-таблицы через `[Manufacturer]` (с fallback на `[NVIDIA_Devices.NTamd64*]`) и сопоставляет доноров из `templates` (`donor` -> `fallbacks` -> базовый префикс `VEN+DEV`), внедряет 70 Hardware ID, вставляет строки внутрь `[Strings]` и гарантирует `HKR,,RM1457588,%REG_DWORD%,1` для снятия Ошибки 43.
-   - Запускает **NVI Phase Guard** и радар `625.xx+` ([`audit_guards.py`](../scripts/audit_guards.py)): проверяет whitelist-ы фаз активных/транслируемых `.nvi`-манифестов (`PhysX.nvi`, `MSVCRT/*.nvi`, `HDAudio.nvi`, `PPC/USBC.nvi` и неперечисленных `.nvi`; удаляемый `DisplayDriver.nvi` не блокирует сборку; для принудительного обхода предусмотрен `--ignore-phase-guard`), а также предупреждает о неизвестных плагинах `Display.NvContainer\plugins` (не входящих в `prune.keep_container_plugins` / `prune.strip_container_plugins`) и новых верхних каталогах (вне `prune.keep_top_dirs` / `prune.remove_top_dirs`).
-   - Извлекает точные версии компонентов драйвера/HD Audio/PhysX и парсит `PhysX\PhysX.nvi` в декларативный `PhysX\physx_manifest.json` (обработка в Rust — [`physx_manifest.rs`](../src/setup_rust/src/physx_manifest.rs)).
+   - Вызывает [`scripts/inject.py`](../scripts/inject.py): автоопределяет кодировку INF (UTF-16LE / UTF-8 BOM / `latin1`), проверяет целостность `devices.json` и коллизии со стоковым `nv_dispi.inf`, находит `ntamd64`-таблицы через `[Manufacturer]` (с fallback на `[NVIDIA_Devices.NTamd64*]`) и сопоставляет доноров из `templates` (`donor` -> `fallbacks` -> базовый префикс `VEN+DEV`), внедряет все активные Hardware ID из `devices.json`, вставляет строки внутрь `[Strings]` и гарантирует `HKR,,RM1457588,%REG_DWORD%,1` для снятия Ошибки 43 (остановка сборки при `partial_build_skips`, если не передан `--allow-partial-os-skip`).
+   - Запускает гарды `625.xx+` ([`audit_guards.py`](../scripts/audit_guards.py)) как в обычной сборке, так и в `--audit-only`: проверяет новые верхнеуровневые папки (`--ignore-top-guard`), неизвестные плагины `Display.NvContainer\plugins` (`--ignore-plugin-guard`), фазы исполняемого `PhysX\PhysX.nvi` (`--ignore-phase-guard`; прочие неожиданные `.nvi` дают предупреждение), парсит `MSVCRT/*.nvi`, выводит не-exact `donor_modes`, дополнительные `nv_disp*.inf` и пропущенные `"optional": true` шаблоны GPU.
+   - Извлекает точные версии компонентов драйвера/HD Audio/PhysX и парсит `PhysX\PhysX.nvi` в декларативный `PhysX\physx_manifest.json` (если папка `PhysX` отсутствует в дистрибутиве, шаг корректно пропускается; обработка в Rust — [`physx_manifest.rs`](../src/setup_rust/src/physx_manifest.rs)).
 3. **Сертификат, Win32 Панель управления и чистка `Display.Driver` (`[3/8]`):**
-   - Копирует `.cer`-сертификат в `FrankenDriver\FrankenDriver.cer`, извлекает автономные файлы `nvcplui.exe`, `nvcpluir.dll`, `nvImage.dll`, `NvGpuUtilization.exe` и `EULA.txt` из `Display.Driver\NVCPL\*.appx|*.msix|*.msixbundle|*.appxbundle` (через [`nvcpl_pkg.py`](../scripts/nvcpl_pkg.py), с проверкой PE-импортов и `DELAY_IMPORT`, приоритет локалей `root > en-US`) в `Display.NVCPL\` и удаляет исходный Store-пакет.
-   - Вызывает `prune_display_driver` ([`scripts/prune.py`](../scripts/prune.py), с поддержкой UTF-16LE / UTF-8 BOM / `latin1` INF): удаляет мёртвые файлы NVI2 (`DisplayDriver.nvi`, `DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), телеметрию (`NvTelemetry64.dll`, `_nvtopps.dll`, `nvtopps.db3`, `nvprofileupdaterplugin.dll`, `_DisplayDriverRAS.dll` и их `.p_`/`.pb_`/`.??_` сжатые версии), ~610–640 МБ Linux/WSL2 GPU-библиотек (`*.so*`, ELF `nvidia-smi` / `nvidia-ngx-updater`), а также вычищает висячие `CopyINF` и упоминания удалённых файлов из `SourceDisksFiles`/`CopyFiles`/`UserModeDriverNameWsl` во всех остающихся `Display.Driver\*.inf`. Ноутбучные OEM `.inf` удаляются по умолчанию (флаг `--keep-oem-infs` сохраняет их; `--keep-wsl` сохраняет WSL2-библиотеки). Сразу после чистки `build.py` прогоняет ранний INF-гейт (`smoke_check.validate_package_infs`) — до долгой генерации каталога и компиляции Rust.
-4. **Каталог безопасности (`[4/8]`):** Временно разворачивает сжатые `.dl_` / `.ex_` / `.sy_` (по `[SourceDisksFiles*]`) через системный `expand.exe`, строит `nv_disp.cdf` (`CatalogVersion=2`, `HashAlgorithms=SHA256`) по всем файлам `Display.Driver`, компилирует `nv_disp.cat` через `makecat.exe` и подписывает каталог через [`signing.py`](../scripts/signing.py) (RFC3161 DigiCert/Sectigo/GlobalSign либо чистый SHA256 без TSA при `--offline`; очистка `nv_disp.cdf` гарантирована через `try/finally`).
+   - Копирует `.cer`-сертификат в `FrankenDriver\FrankenDriver.cer`, извлекает автономные файлы и транзитивные DLL из `Display.Driver\NVCPL\*.appx|*.msix|*.msixbundle|*.appxbundle` (через [`nvcpl_pkg.py`](../scripts/nvcpl_pkg.py), с проверкой PE-импортов по детерминированному списку Win32 DLL и системной `%SystemRoot%\System32` без `nv*`/`cuda*`, `DELAY_IMPORT` и приоритетом локалей `root > en-US`) в `Display.NVCPL\` и удаляет исходный Store-пакет.
+   - Вызывает `prune_display_driver` ([`scripts/prune.py`](../scripts/prune.py), с поддержкой UTF-16LE / UTF-8 BOM / `latin1` INF) и `apply_top_dir_trim`: удаляет мёртвые файлы NVI2 (`DisplayDriver.nvi`, `DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), телеметрию (`NvTelemetry64.dll`, `_nvtopps.dll`, `nvtopps.db3`, `nvprofileupdaterplugin.dll`, `_DisplayDriverRAS.dll`, `_NvGSTPlugin.dll` и их `.p_`/`.pb_`/`.??_` сжатые версии), ~610–640 МБ Linux/WSL2 GPU-библиотек (`*.so*`, ELF `nvidia-smi` / `nvidia-ngx-updater`), а также неиспользуемые верхние каталоги (`NvTelemetry`, `NvApp`, `FrameViewSDK`, `ShadowPlay` и др.), очищая висячие `CopyINF`, `[SignatureAttributes]`, `AddSoftware` и упоминания удалённых файлов из `SourceDisksFiles`/`CopyFiles`/`UserModeDriverNameWsl` во всех остающихся `Display.Driver\*.inf`. Ноутбучные OEM `.inf` удаляются по умолчанию (флаг `--keep-oem-infs` сохраняет их; `--keep-wsl` сохраняет WSL2-библиотеки). Сразу после чистки `build.py` прогоняет ранний INF-гейт (`smoke_check.validate_package_infs`) — до долгой генерации каталога и компиляции Rust.
+4. **Каталог безопасности (`[4/8]`):** Временно разворачивает сжатые `.dl_` / `.ex_` / `.sy_` (по `[SourceDisksFiles*]`) через системный `expand.exe`, строит `nv_disp.cdf` (`CatalogVersion=2`, `HashAlgorithms=SHA256`) по всем файлам `Display.Driver`, компилирует `nv_disp.cat` через `makecat.exe` и подписывает каталог через [`signing.py`](../scripts/signing.py) (RFC3161 DigiCert/Sectigo/GlobalSign либо чистый SHA256 без TSA при `--offline`, с кэшированием отпечатка сертификата в `build_cache/certs/*.verified.json`; очистка `nv_disp.cdf` гарантирована через `try/finally`).
 5. **Кешируемая компиляция Rust `setup.exe` / `uninstaller.exe`, обрезка и метаданные (`[5/8]`):**
-   - Получает `setup.exe` через [`rust_build.py`](../scripts/rust_build.py): использует content-hash кеш `build_cache/engine/<hash>/` для `open_franken_setup` со штампом пройденных тестов (или `--prebuilt-engine`, или принудительную пересборку `--rebuild-engine`), встроенной V12-анимацией [`data/showcase_v12.bin`](../data/showcase_v12.bin), затем подписывает и кладёт чистую копию внутрь пакета как `uninstaller.exe` (`Group 0` bootstrap).
+   - Получает `setup.exe` через [`rust_build.py`](../scripts/rust_build.py): использует content-hash кеш `build_cache/engine/<hash>/` для `open_franken_setup` (вкл. кэш-зависимость от `data/build_profile.json`, штамп пройденных тестов `.tested_<hash>.stamp` и кешированный подписанный `uninstaller_<cert>_<mode>.exe`), встроенную V12-анимацию [`data/showcase_v12.bin`](../data/showcase_v12.bin), и кладёт подписанную копию в корень пакета как `uninstaller.exe` (`Group 1 Core`).
    - Оставляет только рабочие каталоги (`Display.Driver`, `Display.NVCPL`, `HDAudio`, `PhysX`, `MSVCRT`, `PPC`, `FrankenDriver`, `NVProfileInspector`, `Showcase`) и `uninstaller.exe` — полностью вырезает `NVI2`, `NvApp`, `ShadowPlay`, `FrameViewSDK`, `NvContainer` и `NvTelemetry`.
-   - Загружает и проверяет по SHA-256 **NVIDIA Profile Inspector v3.0.2.1** (постоянный кеш `./build_cache` / `--cache-dir`) и формирует декларативный `Showcase\package_meta.json` (встроенная V12-анимация уже запечена внутри `setup.exe`, JPEG-кеш больше не используется).
-6. **Pre-pack Smoke Check (`[6/8]`):** Выполняется [`smoke_check.py`](../scripts/smoke_check.py): статические проверки INF (`validate_package_infs`) уже выполнены на шаге `[3/8]`, при наличии WDK прогоняет `infverif.exe` (автопоиск в `Windows Kits\10\Tools\*\x64`, рядом с `makecat.exe` или `--infverif`), проверяет цифровую подпись `nv_disp.cat` и `uninstaller.exe` (`signtool verify /pa`), структуру и файлы `physx_manifest.json`, `vc_redist`/`Display.NVCPL` из `package_meta.json` и отсутствие запрещённых директорий/`*.nvi`.
-7. **Единый бинарник `setup.exe` + `OFB1` Brotli-оверлей (`[7/8]`):** Берёт неподписанный `setup.exe` (`open_franken_setup` в `--release`), дописывает блок метаданных `;!@OFD@!1 ... ;!@OFD_END@!`, упаковывает распакованный пакет через `ofb_pack.py` в чанки `OFB1` (`Group 0..3`, `Brotli q=7`) и объединяет в монолитный `.exe`.
-8. **Финальная подпись (`[8/8]`):** Подписывает готовый `OpenFrankenDriver_v2_Beta_<ver>.exe` с меткой времени RFC3161 и верифицирует через `signtool verify /pa`.
+   - Загружает и проверяет по SHA-256 **NVIDIA Profile Inspector** (версия и URL задаются в [`data/build_profile.json`](../data/build_profile.json); постоянный кеш `./build_cache` / `--cache-dir`) и формирует декларативный `Showcase\package_meta.json` (встроенная V12-анимация уже запечена внутри `setup.exe`, JPEG-кеш больше не используется).
+6. **Pre-pack Smoke Check (`[6/8]`):** Выполняется [`smoke_check.py`](../scripts/smoke_check.py): статические проверки INF (`validate_package_infs` по `profile["inf_bypass_markers"]`) уже выполнены на шаге `[3/8]`, при наличии WDK прогоняет `infverif.exe` (автопоиск в `Windows Kits\10\Tools\*\x64`, рядом с `makecat.exe` или `--infverif`), проверяет цифровую подпись `nv_disp.cat` и `uninstaller.exe` (`signtool verify /v` + offline leaf-SHA1 при `UntrustedRoot`), `physx_manifest.json` (если в пакете есть PhysX), `vc_redist`/`Display.NVCPL` из `package_meta.json` и отсутствие запрещённых директорий/`*.nvi`.
+7. **Единый бинарник `setup.exe` + `OFB1` Brotli-оверлей (`[7/8]`):** Берёт неподписанный `setup.exe` (`open_franken_setup` в `--release`) с блоком метаданных `;!@OFD@!1 ... ;!@OFD_END@!` и за один проход через `ofb_pack.py --prefix-file` (`Group 0..3`, `Brotli q=7`) дописывает сжатые чанки `OFB1` напрямую в итоговый `.exe` без записи промежуточного `payload.ofb`.
+8. **Финальная подпись (`[8/8]`):** Подписывает готовый `OpenFrankenDriver_v2_<ver>.exe` с меткой времени RFC3161 и верифицирует через `signtool verify /pa`.
 
 ---
 
@@ -68,12 +68,17 @@ python scripts\build.py --nvidia-exe "путь\к\официальному_др�
 python scripts\inject.py build_temp\driver_unpacked\Display.Driver\nv_dispi.inf --dry-run
 python scripts\inject.py build_temp\driver_unpacked\Display.Driver\nv_dispi.inf
 
-# 2. Сборка и подпись пересобранного каталога безопасности (если изменяли Display.Driver)
-makecat -v build_temp\driver_unpacked\Display.Driver\nv_disp.cdf
+# 2. Сборка и подпись пересобранного каталога безопасности
+# (требует предварительного expand.exe для .dl_/.ex_/.sy_, генерации nv_disp.cdf и запуска из Display.Driver)
+Push-Location build_temp\driver_unpacked\Display.Driver
+makecat -v nv_disp.cdf
+Pop-Location
 signtool sign /f certs\OpenFrankenDriver.pfx /p 1234 /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 build_temp\driver_unpacked\Display.Driver\nv_disp.cat
 
 # 3. Компиляция единого Rust-установщика (release + статический CRT из src/.cargo/config.toml)
 cargo build --manifest-path src\Cargo.toml --release -p open_franken_setup
+Copy-Item src\target\release\setup.exe build_temp\driver_unpacked\uninstaller.exe -Force
+signtool sign /f certs\OpenFrankenDriver.pfx /p 1234 /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 build_temp\driver_unpacked\uninstaller.exe
 
 # 4. Упаковка подготовленного каталога драйвера в поток OFB1 (Brotli q=7)
 python scripts\ofb_pack.py build_temp\driver_unpacked build_temp\payload.ofb --quality 7
@@ -81,9 +86,9 @@ python scripts\ofb_pack.py build_temp\driver_unpacked build_temp\payload.ofb --q
 # 5. Склейка неподписанного setup.exe + блока ;!@OFD@!1 + OFB1 и финальная подпись
 $meta = ";!@OFD@!1`r`nversion=621.47`r`ninstall_dir=%SystemDrive%\NVIDIA\OpenFrankenDriver\621.47`r`n;!@OFD_END@!`r`n"
 [IO.File]::WriteAllText("build_temp\ofd_meta.txt", $meta, [Text.UTF8Encoding]::new($false))
-cmd /c copy /b src\target\release\setup.exe + build_temp\ofd_meta.txt + build_temp\payload.ofb OpenFrankenDriver_v2_Beta_621.47.exe
-signtool sign /f certs\OpenFrankenDriver.pfx /p 1234 /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 OpenFrankenDriver_v2_Beta_621.47.exe
-signtool verify /pa OpenFrankenDriver_v2_Beta_621.47.exe
+cmd /c copy /b src\target\release\setup.exe + build_temp\ofd_meta.txt + build_temp\payload.ofb OpenFrankenDriver_v2_621.47.exe
+signtool sign /f certs\OpenFrankenDriver.pfx /p 1234 /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 OpenFrankenDriver_v2_621.47.exe
+signtool verify /pa OpenFrankenDriver_v2_621.47.exe
 ```
 
 *(Полноценная очистка `Display.Driver` через `prune.py`, извлечение Win32 `Display.NVCPL`, `Phase Guard` и генерация `nv_disp.cdf` / `package_meta.json` реализуются модульно внутри `scripts/build.py`.)*
@@ -97,27 +102,27 @@ signtool verify /pa OpenFrankenDriver_v2_Beta_621.47.exe
    python scripts\build.py --audit-only --nvidia-exe "путь\к\новому_драйверу.exe" --keep-work
    ```
    Проверьте вывод **NVI Phase Guard**, **Container Plugin Guard**, пропуски шаблонов по таблицам ОС (`partial_build_skips`) и **NVCPL PE imports**. При появлении новых фаз/плагинов или смене ID доноров обновите [`data/build_profile.json`](../data/build_profile.json) и [`data/devices.json`](../data/devices.json) — переписывать Rust-код для рутинного обновления драйвера не требуется.
-2. **Быстрая сборка из уже распакованной папки (`--unpacked-dir`, без повторного `7z x`):**
+2. **Быстрая сборка из уже распакованной папки (`--unpacked-dir`, без повторного `7z x`) и быстрый тест-пак (`--brotli-quality 1`):**
    ```cmd
-   python scripts\build.py --unpacked-dir build_temp\driver_unpacked --output "C:\drivers\OpenFrankenDriver_v2_Beta_<ver>.exe"
+   python scripts\build.py --unpacked-dir build_temp\driver_unpacked --brotli-quality 1 --output "C:\drivers\OpenFrankenDriver_v2_<ver>_test.exe"
    ```
-   *(Флаг `--unpacked-dir` также поддерживается в `scripts/release.py`.)*
+   *(Флаги `--unpacked-dir` и `--brotli-quality` также поддерживаются в `scripts/release.py`.)*
 
 ---
 
 ## 6. Релизный пайплайн, тесты, VHD-стенд и публикация
 
 ```cmd
-python scripts\release.py --nvidia-exe C:\drivers\621.47-desktop-win10-win11-64bit-international-dch-whql.exe --output C:\drivers\OpenFrankenDriver_v2_Beta_621.47.exe
+python scripts\release.py --nvidia-exe C:\drivers\621.47-desktop-win10-win11-64bit-international-dch-whql.exe --output C:\drivers\OpenFrankenDriver_v2_621.47.exe
 ```
 
-- `release.py` прогоняет `cargo test --workspace` (включая `VirtualOps`, `ofb_archive` и дымовые тесты рендера UI в memory DC; при неизменном хэше движка кэш помечается штампом `.tested` и повторно не гоняется без `--force-rust-tests`) и Python-тесты (`python -m unittest discover -s tests -v -b`: `test_inf_inject.py`, `test_packaging.py`, `test_build_release.py`, `test_docs_sync.py`, `test_ofb_pack.py`), вызывает `build.run_build`, проверяет `OFB1` TOC (`ofb_pack.inspect_ofb`) + headless `--verify` / `--validate-package` / `--dry-run` / `--dry-run --clean` на самом итоговом `.exe` и пишет `<exe>.release.json` + болванку `<exe>.release_notes.md`.
+- `release.py` прогоняет `cargo test --workspace` (включая `VirtualOps`, `ofb_archive` и дымовые тесты рендера UI в memory DC; при неизменном хэше движка кэш помечается штампом `.tested_<hash>.stamp` и повторно не гоняется без `--force-rust-tests`) и Python-тесты (`python -m unittest discover -s tests -v -b`: `test_inf_inject.py`, `test_packaging.py`, `test_build_release.py`, `test_docs_sync.py`, `test_ofb_pack.py`), вызывает `build.run_build`, проверяет `OFB1` TOC (`ofb_pack.inspect_ofb`) + headless `--verify` и `--validate-package` / `--dry-run` / `--dry-run --clean` / `--uninstall --dry-run` с пробросом `--package-dir` на самом итоговом `.exe` и пишет `<exe>.release.json` + болванку `<exe>.release_notes.md`.
 - Для ручного прогона без пересборки пакета:
   ```powershell
   cargo test --manifest-path src\Cargo.toml --workspace; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; python -m unittest discover -s tests -v -b; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; python scripts\sync_release_docs.py --check
   ```
   *(Для замера реальной скорости `OFB1`/`Brotli` распаковки запускайте `verify_real_monolithic_exe_extracts` только в `--release`: `$env:OFD_TEST_EXE = "..."; cargo test --manifest-path src\Cargo.toml --release --offline -p open_franken_setup ofb_archive::tests::verify_real_monolithic_exe_extracts -- --ignored --nocapture`.)*
 - Живой VHD-тест (из терминала Администратора):
-  - `python scripts\vhd_verify.py prepare --target all` *(откатит `TestWin.vhd`/`TestWin10.vhd` от clean-родителей и поставит `RunOnce` для свежего `.exe`; при коде возврата `3010` гостевой скрипт автоматически ставит `phase2.flag`, перезагружает ВМ/VHD и после ребута довыполняет `--verify-installed` и `--uninstall`; поддерживаются `--target win11` / `--target win10` / `--no-uninstall-after`)*;
+  - `python scripts\vhd_verify.py prepare --target all` *(откатит `TestWin.vhd`/`TestWin10.vhd` от clean-родителей и поставит `RunOnce` для свежего `.exe`; при коде возврата `3010` гостевой скрипт автоматически ставит `phase2.flag`, перезагружает ВМ/VHD и после ребута довыполняет `--verify-installed` и `--uninstall`; поддерживаются `--target win11` / `--target win10` / `--upgrade` (`--no-clean`) / `--no-uninstall-after`)*;
   - после прохождения фаз в тестовых ОС и возврата на хост: `python scripts\vhd_verify.py collect --target all` *(скопирует `vhd_verify_report.txt` + `setup_install.log`/`setup.log` и напечатает вердикт `PASS`/`FAIL`)*.
 - После загрузки `.exe` обновите ссылки v2 и SVG (работает с любым URL без изменения блока `v1 Stable`): `python scripts\sync_release_docs.py --exe "<путь_к_exe>" --download-url "<url>"`.

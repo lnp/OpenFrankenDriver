@@ -140,3 +140,41 @@ fn native_cert_store_error_and_missing_store_delete_are_safe() {
         .expect_err("missing .cer must return Err");
     assert!(err.contains("X.509"), "{err}");
 }
+
+#[test]
+fn multi_gpu_active_nvidia_display_state_requires_all_healthy_gpus_bound() {
+    use super::devnode::{ActiveDisplayProbe, evaluate_active_nvidia_display_state};
+
+    let nv_ok = ActiveDisplayProbe {
+        is_display_gpu: true,
+        is_display_class: true,
+        driver_key_empty: false,
+        healthy_prob0: true,
+        inf_path_lower: "oem3.inf".to_string(),
+        provider_lower: "nvidia".to_string(),
+        driver_version: Some("621.47".to_string()),
+    };
+    let msbda_ok = ActiveDisplayProbe {
+        is_display_gpu: true,
+        is_display_class: true,
+        driver_key_empty: false,
+        healthy_prob0: true,
+        inf_path_lower: "display.inf".to_string(),
+        provider_lower: "microsoft".to_string(),
+        driver_version: None,
+    };
+    let disabled_gpu = ActiveDisplayProbe {
+        is_display_gpu: true,
+        is_display_class: true,
+        driver_key_empty: true,
+        healthy_prob0: false,
+        inf_path_lower: String::new(),
+        provider_lower: String::new(),
+        driver_version: None,
+    };
+
+    assert_eq!(evaluate_active_nvidia_display_state(&[nv_ok.clone()]), (true, Some("621.47".to_string())));
+    assert_eq!(evaluate_active_nvidia_display_state(&[nv_ok.clone(), nv_ok.clone()]), (true, Some("621.47".to_string())));
+    assert_eq!(evaluate_active_nvidia_display_state(&[nv_ok.clone(), msbda_ok]), (false, None));
+    assert_eq!(evaluate_active_nvidia_display_state(&[nv_ok, disabled_gpu]), (true, Some("621.47".to_string())));
+}

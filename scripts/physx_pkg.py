@@ -5,7 +5,7 @@ import os
 import xml.etree.ElementTree as ET
 
 
-def parse_physx_nvi(nvi_path, profile=None):
+def parse_physx_nvi(nvi_path, profile=None, ignore_unknown=False):
     """Parse PhysX/PhysX.nvi into an in-memory declarative manifest dictionary without disk writes."""
     if not os.path.isfile(nvi_path):
         raise RuntimeError(f"Missing {nvi_path}")
@@ -13,11 +13,24 @@ def parse_physx_nvi(nvi_path, profile=None):
     profile = profile or {}
     root = ET.parse(nvi_path).getroot()
     vars_map = {}
-    for s in root.findall(".//strings/string"):
-        if "name" in s.attrib and "value" in s.attrib:
-            vars_map[s.attrib["name"]] = s.attrib["value"]
 
-    version = vars_map.get("version", "9.26.0904")
+    def _collect_strings_filtered(parent_el):
+        for child in parent_el:
+            if child.tag == "if":
+                if (child.attrib.get("filter") or "").strip().lower() in ("arm64", "x86", "arm", "wow64"):
+                    continue
+                _collect_strings_filtered(child)
+            elif child.tag == "string":
+                if "name" in child.attrib and "value" in child.attrib:
+                    vars_map[child.attrib["name"]] = child.attrib["value"]
+            else:
+                _collect_strings_filtered(child)
+
+    for tag_name in ("properties", "strings"):
+        for sec_el in root.findall(tag_name):
+            _collect_strings_filtered(sec_el)
+
+    version = (vars_map.get("version") or root.attrib.get("version", "")).strip() or "0.00"
 
     def expand(val):
         out = val
@@ -45,13 +58,24 @@ def parse_physx_nvi(nvi_path, profile=None):
         if "upgradecode" in pname and pval.startswith("{"):
             nvi_upgrade_codes.append(pval)
 
+    _skip_if_filters = {"arm64", "x86", "arm", "wow64"}
+    _pass_if_filters = {"x64", "amd64", "x86_64", "ok"}
+
     def _iter_phase_elements(parent_el):
         for child in parent_el:
             if child.tag == "if":
                 flt = (child.attrib.get("filter") or "").strip().lower()
-                if flt == "arm64":
-                    print(f"[i] PhysX.nvi skipping arm64 <if filter={child.attrib.get('filter')!r}> block.")
+                when = (child.attrib.get("when") or "").strip().lower()
+                extra_attrs = {k: v for k, v in child.attrib.items() if k not in ("filter", "when")}
+                if flt in _skip_if_filters or when == "uninstall":
+                    print(f"[i] PhysX.nvi skipping <if filter={child.attrib.get('filter')!r} when={child.attrib.get('when')!r}> block.")
                     continue
+                if extra_attrs or (when and when != "install") or (flt and flt not in _pass_if_filters):
+                    attrs = " ".join(f"{k}={v!r}" for k, v in sorted(child.attrib.items()))
+                    msg = f"Unsupported PhysX.nvi conditional <if {attrs}> block."
+                    if not ignore_unknown:
+                        raise RuntimeError(msg)
+                    print(f"[!] {msg} Unwrapping because --ignore-phase-guard is set.")
                 if child.attrib:
                     attrs = " ".join(f"{k}={v!r}" for k, v in sorted(child.attrib.items()))
                     print(f"[i] PhysX.nvi flattening conditional <if {attrs}> block.")
@@ -74,26 +98,37 @@ def parse_physx_nvi(nvi_path, profile=None):
             phase_name = st.attrib.get("phase", "")
             if st.tag in ("custom", "confirm"):
                 if phase_name.strip().lower() not in ignored_phases:
-                    raise RuntimeError(
-                        f"Unsupported PhysX.nvi phase <{st.tag} phase={phase_name!r}> in {nvi_path}"
-                    )
+                    msg = f"Unsupported PhysX.nvi phase <{st.tag} phase={phase_name!r}> in {nvi_path}"
+                    if ignore_unknown:
+                        print(f"[!] WARNING (--ignore-phase-guard): skipping {msg}")
+                        continue
+                    raise RuntimeError(msg)
                 continue
             if st.tag != "standard":
-                raise RuntimeError(
-                    f"Unsupported PhysX.nvi phase element <{st.tag} phase={phase_name!r}> in {nvi_path}"
-                )
+                msg = f"Unsupported PhysX.nvi phase element <{st.tag} phase={phase_name!r}> in {nvi_path}"
+                if ignore_unknown:
+                    print(f"[!] WARNING (--ignore-phase-guard): skipping {msg}")
+                    continue
+                raise RuntimeError(msg)
             if phase_name not in expected_children:
-                raise RuntimeError(
-                    f"Unsupported PhysX.nvi <standard phase={phase_name!r}> in {nvi_path}"
-                )
+                msg = f"Unsupported PhysX.nvi <standard phase={phase_name!r}> in {nvi_path}"
+                if ignore_unknown:
+                    print(f"[!] WARNING (--ignore-phase-guard): skipping {msg}")
+                    continue
+                raise RuntimeError(msg)
             allowed = expected_children[phase_name]
-            for child in st:
+            std_children = list(_iter_phase_elements(st))
+            kept_children = []
+            for child in std_children:
                 if child.tag not in allowed:
-                    raise RuntimeError(
-                        f"Unsupported element <{child.tag}> inside PhysX.nvi phase '{phase_name}'"
-                    )
+                    msg = f"Unsupported element <{child.tag}> inside PhysX.nvi phase '{phase_name}'"
+                    if ignore_unknown:
+                        print(f"[!] WARNING (--ignore-phase-guard): skipping {msg}")
+                        continue
+                    raise RuntimeError(msg)
+                kept_children.append(child)
             if phase_name == "copyFiles":
-                for cf in st.findall("copyFile"):
+                for cf in kept_children:
                     src = expand(cf.attrib.get("source", ""))
                     tgt = expand(cf.attrib.get("target", ""))
                     if tgt.startswith("${InstallLocation}\\") or tgt.startswith("${InstallLocation}/"):
@@ -102,10 +137,14 @@ def parse_physx_nvi(nvi_path, profile=None):
                         tgt = os.path.basename(src)
                     if "${" in tgt:
                         raise RuntimeError(f"Unresolved PhysX copyFile target placeholder: {tgt}")
+                    if tgt.endswith(("\\", "/")):
+                        tgt = tgt + os.path.basename(src.replace("\\", "/"))
+                    if not tgt:
+                        raise RuntimeError(f"Empty PhysX copyFile target for source={src!r}")
                     copy_files.append({"source": src, "target": tgt})
             elif phase_name in ("addRegistries", "addRegistries64"):
                 view = "x64" if phase_name == "addRegistries64" else "x86"
-                for reg in st.findall("addRegistry"):
+                for reg in kept_children:
                     registries.append({
                         "view": view,
                         "key": expand(reg.attrib.get("keyName", "")),
@@ -115,7 +154,7 @@ def parse_physx_nvi(nvi_path, profile=None):
                         "split": reg.attrib.get("split", "|"),
                     })
             elif phase_name == "AddEnvSettings":
-                for ap in st.findall("addPath"):
+                for ap in kept_children:
                     expanded_path = expand(ap.attrib.get("target", "")).strip()
                     if expanded_path and expanded_path not in path_parts:
                         path_parts.append(expanded_path)
@@ -142,11 +181,11 @@ def parse_physx_nvi(nvi_path, profile=None):
     }
 
 
-def generate_physx_manifest(unpack_dir, profile):
+def generate_physx_manifest(unpack_dir, profile, ignore_unknown=False):
     """Convert PhysX/PhysX.nvi into PhysX/physx_manifest.json for the Rust installer."""
     physx_dir = os.path.join(unpack_dir, "PhysX")
     nvi_path = os.path.join(physx_dir, "PhysX.nvi")
-    manifest = parse_physx_nvi(nvi_path, profile=profile)
+    manifest = parse_physx_nvi(nvi_path, profile=profile, ignore_unknown=ignore_unknown)
     out_path = os.path.join(physx_dir, "physx_manifest.json")
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)

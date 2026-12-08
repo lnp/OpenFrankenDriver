@@ -1,10 +1,11 @@
 //! Data-driven NVIDIA PhysX installer & uninstaller backed by `PhysX\physx_manifest.json`.
 //! Handles BOTH 32-bit WOW6432Node and native 64-bit registry views exactly like PhysX.nvi + NVI2.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::i18n::tr;
 use crate::json_mini::{self, JsonValue};
+use crate::package_meta::default_physx_upgrade_codes;
 use crate::sys_ops::SystemOps;
 use crate::win32::RegView;
 
@@ -133,14 +134,38 @@ pub(crate) fn uninstall_legacy_msi_with_ops(ops: &dyn SystemOps, pkg_root: &Path
 
 /// Install PhysX files, dual WOW6432/Native64 registry keys, and System PATH from manifest,
 /// returning `(staged_file_count, msi_reboot_required)`.
+#[cfg(test)]
 pub fn install_with_ops(ops: &dyn SystemOps, pkg_root: &Path) -> Result<(usize, bool), String> {
-    install_with_ops_ex(ops, pkg_root, true)
+    install_with_ops_ex(ops, pkg_root, true, &[])
+}
+
+fn safe_rel_join(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    let trimmed = rel.trim();
+    let norm = trimmed.replace('/', "\\");
+    if norm.is_empty() || norm.starts_with('\\') || norm.ends_with('\\') {
+        return Err(format!("Unsafe PhysX relative path: '{rel}'"));
+    }
+    let mut out = base.to_path_buf();
+    for part in norm.split('\\') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') {
+            return Err(format!("Unsafe PhysX relative path component in '{rel}'"));
+        }
+        out.push(part);
+    }
+    if out == base {
+        return Err(format!("Empty PhysX relative path: '{rel}'"));
+    }
+    Ok(out)
 }
 
 pub(crate) fn install_with_ops_ex(
     ops: &dyn SystemOps,
     pkg_root: &Path,
     run_msi_uninstall: bool,
+    already_uninstalled_codes: &[&str],
 ) -> Result<(usize, bool), String> {
     let physx_dir = pkg_root.join("PhysX");
     let manifest_path = physx_dir.join("physx_manifest.json");
@@ -150,7 +175,12 @@ pub(crate) fn install_with_ops_ex(
     let manifest = parse_manifest(&txt)?;
 
     let msi_reboot = if run_msi_uninstall {
-        let codes: Vec<&str> = manifest.upgrade_codes.iter().map(|s| s.as_str()).collect();
+        let codes: Vec<&str> = manifest
+            .upgrade_codes
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !already_uninstalled_codes.iter().any(|done| done.eq_ignore_ascii_case(c)))
+            .collect();
         if !codes.is_empty() {
             ops.uninstall_msi_by_upgrade_codes(&codes)
         } else {
@@ -165,8 +195,8 @@ pub(crate) fn install_with_ops_ex(
         .map_err(|e| format!("{}: {e}", tr("Ошибка создания папки PhysX", "Failed to create PhysX folder")))?;
 
     for item in &manifest.copy_files {
-        let src = physx_dir.join(&item.source);
-        let dst = dst_root.join(&item.target);
+        let src = safe_rel_join(&physx_dir, &item.source)?;
+        let dst = safe_rel_join(&dst_root, &item.target)?;
         if let Some(parent) = dst.parent() {
             ops.create_dir_all(parent)
                 .map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -196,9 +226,12 @@ pub(crate) fn install_with_ops_ex(
             "REG_DWORD" => {
                 let trim_v = val.trim();
                 let num: u32 = if let Some(hex) = trim_v.strip_prefix("0x").or_else(|| trim_v.strip_prefix("0X")) {
-                    u32::from_str_radix(hex, 16).unwrap_or(0)
+                    u32::from_str_radix(hex, 16)
+                        .map_err(|_| format!("Invalid PhysX REG_DWORD hex value '{trim_v}' for {}\\{}", entry.key, entry.value_name))?
                 } else {
-                    trim_v.parse().unwrap_or(0)
+                    trim_v
+                        .parse()
+                        .map_err(|_| format!("Invalid PhysX REG_DWORD value '{trim_v}' for {}\\{}", entry.key, entry.value_name))?
                 };
                 ops.reg_set_dword(&key, &entry.value_name, num, view)?;
             }
@@ -210,8 +243,11 @@ pub(crate) fn install_with_ops_ex(
                 let parts: Vec<&str> = val.split(delim).filter(|p| !p.is_empty()).collect();
                 ops.reg_set_multi_sz(&key, &entry.value_name, &parts, view)?;
             }
-            _ => {
+            "REG_SZ" => {
                 ops.reg_set_string(&key, &entry.value_name, &val, view)?;
+            }
+            other => {
+                return Err(format!("Unsupported PhysX registry value type '{other}' for {}\\{}", entry.key, entry.value_name));
             }
         }
     }
@@ -263,7 +299,11 @@ fn safe_physx_reg_root(key: &str) -> Option<String> {
     None
 }
 
-pub fn uninstall_with_ops(ops: &dyn SystemOps, pkg_root: Option<&Path>) {
+pub fn uninstall_with_ops(ops: &dyn SystemOps, pkg_root: Option<&Path>) -> bool {
+    uninstall_with_ops_ex(ops, pkg_root).0
+}
+
+pub(crate) fn uninstall_with_ops_ex(ops: &dyn SystemOps, pkg_root: Option<&Path>) -> (bool, Vec<String>) {
     let dst_root = physx_install_root_with_ops(ops);
     let mut path_entries = Vec::new();
     let mut parsed_manifest: Option<PhysxManifest> = None;
@@ -298,12 +338,12 @@ pub fn uninstall_with_ops(ops: &dyn SystemOps, pkg_root: Option<&Path>) {
         ops.broadcast_env_change();
     }
 
-    if let Some(ref m) = parsed_manifest {
-        let codes: Vec<&str> = m.upgrade_codes.iter().map(String::as_str).collect();
-        if !codes.is_empty() {
-            let _ = ops.uninstall_msi_by_upgrade_codes(&codes);
-        }
-    }
+    let executed_codes: Vec<String> = match parsed_manifest.as_ref() {
+        Some(m) if !m.upgrade_codes.is_empty() => m.upgrade_codes.clone(),
+        _ => default_physx_upgrade_codes().to_vec(),
+    };
+    let code_refs: Vec<&str> = executed_codes.iter().map(String::as_str).collect();
+    let msi_reboot = ops.uninstall_msi_by_upgrade_codes(&code_refs);
 
     let mut reg_roots: Vec<(String, RegView)> = Vec::new();
     for view in [RegView::Wow32, RegView::Native64] {
@@ -340,6 +380,7 @@ pub fn uninstall_with_ops(ops: &dyn SystemOps, pkg_root: Option<&Path>) {
         let _ = ops.remove_dir_all(&dst_root);
     }
     ops.log_line("PhysX removed (files, x86/x64 registry, PATH).");
+    (msi_reboot, executed_codes)
 }
 
 const ENV_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
@@ -349,7 +390,10 @@ fn append_system_path_quiet(ops: &dyn SystemOps, entry: &str) -> bool {
         Ok(Some(current)) if !current.trim().is_empty() => {
             let updated = add_path_segment(&current, entry);
             if updated != current {
-                let _ = ops.reg_set_expand_string(ENV_KEY, "Path", &updated, RegView::Native64);
+                if let Err(e) = ops.reg_set_expand_string(ENV_KEY, "Path", &updated, RegView::Native64) {
+                    ops.log_line(&format!("WARNING: Failed to update System PATH for PhysX: {e}"));
+                    return false;
+                }
                 return true;
             }
         }
@@ -368,7 +412,10 @@ fn remove_from_system_path_quiet(ops: &dyn SystemOps, entry: &str) -> bool {
         Ok(Some(current)) if !current.trim().is_empty() => {
             let updated = remove_path_segment(&current, entry);
             if updated != current && !updated.trim().is_empty() {
-                let _ = ops.reg_set_expand_string(ENV_KEY, "Path", &updated, RegView::Native64);
+                if let Err(e) = ops.reg_set_expand_string(ENV_KEY, "Path", &updated, RegView::Native64) {
+                    ops.log_line(&format!("WARNING: Failed to clean System PATH for PhysX: {e}"));
+                    return false;
+                }
                 return true;
             }
         }
@@ -487,5 +534,30 @@ mod tests {
         assert!(trace.contains(r#"UNINSTALL_MSI ["{7E7E6C55-733E-4642-B683-F881016454EC}"]"#), "{trace}");
         assert!(trace.contains(r"REG_DEL_TREE[64] HKLM\SOFTWARE\NVIDIA Corporation\PhysXEngineX"), "{trace}");
         assert!(!trace.contains(r"HKLM\SOFTWARE\NVIDIA Corporation\Display"), "{trace}");
+    }
+
+    #[test]
+    fn rejects_unsafe_paths_bad_dword_and_unknown_reg_type() {
+        let ops = crate::sys_ops::VirtualOps::new_empty();
+        let pkg = Path::new(r"C:\pkg");
+
+        ops.seed_file(
+            &pkg.join("PhysX").join("physx_manifest.json"),
+            br#"{"version":"9.26","copy_files":[{"source":"files\\a.dll","target":"..\\evil.dll"}],"registries":[]}"#,
+        );
+        assert!(install_with_ops_ex(&ops, pkg, false, &[]).is_err());
+
+        ops.seed_file(
+            &pkg.join("PhysX").join("physx_manifest.json"),
+            br#"{"version":"9.26","copy_files":[{"source":"files\\a.dll","target":"Common\\a.dll"}],"registries":[{"view":"x64","key":"HKLM\\SOFTWARE\\AGEIA Technologies","value_name":"BadDword","type":"REG_DWORD","value":"not_a_number"}]}"#,
+        );
+        ops.seed_file(&pkg.join("PhysX").join("files").join("a.dll"), b"MZ");
+        assert!(install_with_ops_ex(&ops, pkg, false, &[]).is_err());
+
+        ops.seed_file(
+            &pkg.join("PhysX").join("physx_manifest.json"),
+            br#"{"version":"9.26","copy_files":[{"source":"files\\a.dll","target":"Common\\a.dll"}],"registries":[{"view":"x64","key":"HKLM\\SOFTWARE\\AGEIA Technologies","value_name":"Weird","type":"REG_BINARY","value":"01"}]}"#,
+        );
+        assert!(install_with_ops_ex(&ops, pkg, false, &[]).is_err());
     }
 }

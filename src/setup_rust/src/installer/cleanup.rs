@@ -7,6 +7,16 @@ use crate::physx_manifest;
 use crate::sys_ops::{ARP_KEY_PATH, SystemOps};
 use crate::win32::{self, RegView};
 
+pub(crate) fn is_preserved_sdk_arp_suffix(suffix: &str) -> bool {
+    let up = suffix.to_ascii_uppercase();
+    up.contains("CUDA")
+        || up.contains("NSIGHT")
+        || up.contains("CUDNN")
+        || up.contains("TENSORRT")
+        || up.contains("OPTIX")
+        || up.contains("NCCL")
+}
+
 pub(super) fn cleanup_official_arp_entries(ops: &dyn SystemOps, meta: &PackageMeta, clean_all: bool) -> usize {
     let uninst_root = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     let official_prefix = meta.official_arp_prefix.to_ascii_uppercase();
@@ -19,6 +29,10 @@ pub(super) fn cleanup_official_arp_entries(ops: &dyn SystemOps, meta: &PackageMe
             continue;
         }
         let suffix = &sub[official_prefix.len()..];
+        if is_preserved_sdk_arp_suffix(suffix) {
+            ops.log_line(&format!("Preserving NVIDIA SDK ARP entry: {sub}"));
+            continue;
+        }
         if clean_all
             || meta
                 .official_arp_conflict_suffixes
@@ -134,7 +148,6 @@ pub(crate) fn cleanup_nvidia_driver_registry(ops: &dyn SystemOps) {
         r"HKCU\SOFTWARE\NVIDIA Corporation\Global\CoProcManager",
         r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NGXCore",
         r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NvApp",
-        r"HKCU\SOFTWARE\NVIDIA Corporation\Global",
         r"HKCU\SOFTWARE\NVIDIA Corporation\NvControlPanel2",
         r"HKCU\SOFTWARE\NVIDIA Corporation\NvCplApi",
         r"HKCU\SOFTWARE\NVIDIA Corporation\NVIDIA Control Panel",
@@ -143,6 +156,7 @@ pub(crate) fn cleanup_nvidia_driver_registry(ops: &dyn SystemOps) {
     ] {
         ops.reg_delete_tree(sub, RegView::Native64);
     }
+    reg_delete_key_if_no_subkeys(ops, r"HKCU\SOFTWARE\NVIDIA Corporation\Global", RegView::Native64);
     reg_delete_key_if_no_subkeys(ops, r"HKCU\SOFTWARE\NVIDIA Corporation", RegView::Native64);
 }
 
@@ -272,12 +286,12 @@ pub(super) fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(
     pkg_root: &Path,
     meta: &PackageMeta,
     on_crt: &mut G,
-) {
+) -> (bool, Vec<String>) {
     ops.log_line("Clean Install (post-stage): purging old PhysX, NVCPL, shortcuts, ARP, services, and NVIDIA leftovers...");
     on_crt("Clean: removing old PhysX/NVCPL");
     // Re-stop services/processes in case PnP auto-started NVDisplay.Container during Step 5 OEM replacement.
     stop_services_and_processes_from_meta(ops, meta);
-    physx_manifest::uninstall_with_ops(ops, Some(pkg_root));
+    let (msi_reboot, msi_codes) = physx_manifest::uninstall_with_ops_ex(ops, Some(pkg_root));
     delete_non_display_nvidia_services(ops, meta);
     cleanup_common_nvidia_dirs(ops, false);
     let _ = ops.remove_dir(&ops.program_files_x86().join("NVIDIA Corporation"));
@@ -297,6 +311,7 @@ pub(super) fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(
 
     let _ = cleanup_official_arp_entries(ops, meta, true);
     cleanup_nvidia_driver_registry(ops);
+    (msi_reboot, msi_codes)
 }
 
 /// Run `pnputil.exe` with periodic CRT heartbeats (every 2s) and disk log heartbeats (every 12s).
@@ -534,13 +549,14 @@ pub(super) fn cleanup_legacy_and_caches(ops: &dyn SystemOps, meta: &PackageMeta,
 
     let temp_nv = ops.temp_dir().join("NVIDIA Corporation").join("NV_Cache");
     let _ = ops.remove_dir_all(&temp_nv);
-    let _ = ops.remove_dir_all(&common_app.join("NVIDIA Corporation").join("NV_Cache"));
     let _ = ops.remove_file(&sys32.join("nvmcumd.dll"));
-
-    let drs_dir = pf64.join("NVIDIA Corporation").join("DRS");
-    let _ = ops.remove_file(&drs_dir.join("dbInstaller.exe"));
-    let _ = ops.remove_file(&drs_dir.join("nvdrsdb.bin"));
-    let _ = ops.remove_dir_all(&drs_dir);
+    if !clean_install {
+        let _ = ops.remove_dir_all(&common_app.join("NVIDIA Corporation").join("NV_Cache"));
+        let drs_dir = pf64.join("NVIDIA Corporation").join("DRS");
+        let _ = ops.remove_file(&drs_dir.join("dbInstaller.exe"));
+        let _ = ops.remove_file(&drs_dir.join("nvdrsdb.bin"));
+        let _ = ops.remove_dir_all(&drs_dir);
+    }
 
     for p in [
         sys32.join("nvinit.dll"),
@@ -557,10 +573,12 @@ pub(super) fn cleanup_legacy_and_caches(ops: &dyn SystemOps, meta: &PackageMeta,
     ] {
         let _ = ops.remove_file(&p);
     }
-    let _ = ops.remove_dir_all(&pf64.join("NVIDIA Corporation").join("coprocmanager"));
-    let _ = ops.remove_dir_all(&pfx86.join("NVIDIA Corporation").join("coprocmanager"));
-    let _ = ops.remove_dir_all(&pf64.join("NVIDIA Corporation").join("nvgsync"));
-    let _ = ops.remove_dir_all(&pfx86.join("NVIDIA Corporation").join("nvgsync"));
+    if !clean_install {
+        let _ = ops.remove_dir_all(&pf64.join("NVIDIA Corporation").join("coprocmanager"));
+        let _ = ops.remove_dir_all(&pfx86.join("NVIDIA Corporation").join("coprocmanager"));
+        let _ = ops.remove_dir_all(&pf64.join("NVIDIA Corporation").join("nvgsync"));
+        let _ = ops.remove_dir_all(&pfx86.join("NVIDIA Corporation").join("nvgsync"));
+    }
 
     cleanup_shader_caches(ops, local_app.as_deref(), roam_app.as_deref(), clean_install);
     if clean_install {

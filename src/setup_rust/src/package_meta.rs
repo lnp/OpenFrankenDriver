@@ -1,29 +1,20 @@
-//! Data-driven package metadata (`Showcase/package_meta.json`) parsing and loading.
+//! Data-driven package metadata (`Showcase/package_meta.json`) parsing and loading,
+//! backed by `data/build_profile.json` as the single source of truth for static defaults.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use crate::json_mini;
 use crate::sys_ops::{LiveWin32Ops, SystemOps};
 
-pub(crate) const DEFAULT_INF_MARKERS_DISPLAY: &[&str] = &["pci\\ven_10de", "nvlddmkm.sys", "nv_disp"];
-pub(crate) const DEFAULT_INF_MARKERS_ALL: &[&str] = &[
-    "pci\\ven_10de",
-    "hdaudio\\func_01&ven_10de",
-    "nvlddmkm.sys",
-    "nvhda64v.sys",
-    "nvvad64v.sys",
-    "ucmcxucsinvppc.sys",
-    "nv_disp.cat",
-    "nvhda.cat",
-    "nvvad.cat",
-    "nvppc.cat",
-    "nvcplui.exe",
-    "nvcpluir.dll",
-    "nvtopps",
-    "nvmoduletracker",
-    "nvvhci",
-    "nv_dispwi",
-];
+const EMBEDDED_BUILD_PROFILE_JSON: &str = include_str!("../../../data/build_profile.json");
+
+struct EmbeddedProfileDefaults {
+    meta: PackageMeta,
+    physx_upgrade_codes: Vec<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentSizesMb {
@@ -82,10 +73,6 @@ pub struct PackageMeta {
     pub mutant_hwids: Vec<String>,
 }
 
-fn default_str_vec(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| (*s).to_string()).collect()
-}
-
 fn parse_str_array_with_default(v: &json_mini::JsonValue, key: &str, fallback: &[String]) -> Vec<String> {
     if let Some(arr) = v.get(key).and_then(|x| x.as_arr()) {
         return arr
@@ -115,58 +102,104 @@ fn parse_non_empty_str(v: &json_mini::JsonValue, key: &str, fallback: &str) -> S
         .to_string()
 }
 
-impl Default for PackageMeta {
-    fn default() -> Self {
-        Self {
+fn embedded_profile_defaults() -> &'static EmbeddedProfileDefaults {
+    static CACHE: OnceLock<EmbeddedProfileDefaults> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let root = json_mini::parse(EMBEDDED_BUILD_PROFILE_JSON)
+            .expect("embedded data/build_profile.json must be valid JSON");
+        let nvcpl = root.get("nvcpl");
+        let nvpi = root.get("nvpi");
+        let vcpp = root.get("vcpp_defaults");
+        let cleanup = root.get("cleanup");
+
+        let meta = PackageMeta {
             driver_version: "0.00".to_string(),
             physx_version: String::new(),
             hdaudio_version: String::new(),
             nvpi_version: String::new(),
             estimated_mb: 500,
             vcpp_version: String::new(),
-            vcpp_min_build: 1,
-            vcpp_x64_exe: String::new(),
-            vcpp_x86_exe: String::new(),
+            vcpp_min_build: vcpp
+                .and_then(|v| v.get("min_build"))
+                .and_then(|n| n.as_i64())
+                .unwrap_or(1)
+                .max(1) as u32,
+            vcpp_x64_exe: vcpp.map(|v| parse_non_empty_str(v, "x64_exe", "")).unwrap_or_default(),
+            vcpp_x86_exe: vcpp.map(|v| parse_non_empty_str(v, "x86_exe", "")).unwrap_or_default(),
             display_inf: "nv_dispi.inf".to_string(),
             catalog_file: "nv_disp.cat".to_string(),
-            nvcpl_files: default_str_vec(&[
-                "nvcplui.exe",
-                "nvcpluir.dll",
-                "NvGpuUtilization.exe",
-                "nvImage.dll",
-                "EULA.txt",
-            ]),
-            nvcpl_required_files: default_str_vec(&["nvcplui.exe", "nvcpluir.dll"]),
-            nvcpl_store_pfn: "NVIDIACorp.NVIDIAControlPanel_56jybvy8sckqj".to_string(),
-            nvcpl_reg_startup_flags: default_str_vec(&[
-                "RemoveControlPanelClient",
-                "RemoveControlPanelClientr",
-                "ShowStoreNvcplNotification",
-                "ShowStoreNvcplUpgradeNotification",
-            ]),
+            nvcpl_files: nvcpl
+                .map(|v| parse_str_array_with_default(v, "files", &[]))
+                .unwrap_or_default(),
+            nvcpl_required_files: nvcpl
+                .map(|v| parse_str_array_with_default(v, "required_files", &[]))
+                .unwrap_or_default(),
+            nvcpl_store_pfn: nvcpl
+                .map(|v| parse_non_empty_str(v, "store_pfn", ""))
+                .unwrap_or_default(),
+            nvcpl_reg_startup_flags: nvcpl
+                .map(|v| parse_str_array_with_default(v, "reg_startup_flags", &[]))
+                .unwrap_or_default(),
             hdaudio_infs: Vec::new(),
-            ppc_infs: default_str_vec(&["nvppc.inf"]),
-            official_arp_prefix: String::new(),
-            official_arp_conflict_suffixes: Vec::new(),
-            nvpi_files: Vec::new(),
-            disable_load_services: default_str_vec(&[
-                r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_nvtopps",
-                r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\NvTopps",
-                r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem\_DisplayDriverRAS",
-                r"HKLM\SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\Session\NvProfileUpdaterPlugin",
-            ]),
-            display_verify_files: default_str_vec(&["nvinfo.pb", "nvapi64.dll"]),
-            ppc_device_ids: default_str_vec(&["DEV_1AD7", "DEV_1AD9", "DEV_1ADB", "DEV_1AED"]),
-            clean_processes: Vec::new(),
-            clean_services: Vec::new(),
-            ngx_model_subdirs: Vec::new(),
-            dangling_root_devices: Vec::new(),
-            inf_markers_display: Vec::new(),
-            inf_markers_all: Vec::new(),
-            inf_bypass_markers: default_str_vec(&["RM1457588"]),
+            ppc_infs: vec!["nvppc.inf".to_string()],
+            official_arp_prefix: parse_non_empty_str(&root, "official_arp_prefix", ""),
+            official_arp_conflict_suffixes: parse_str_array_with_default(
+                &root,
+                "official_arp_conflict_suffixes",
+                &[],
+            ),
+            nvpi_files: nvpi
+                .map(|v| parse_str_array_with_default(v, "files", &[]))
+                .unwrap_or_default(),
+            disable_load_services: parse_str_array_with_default(&root, "disable_load_services", &[]),
+            display_verify_files: parse_str_array_with_default(&root, "display_verify_files", &[]),
+            ppc_device_ids: parse_str_array_with_default(&root, "ppc_device_ids", &[]),
+            clean_processes: cleanup
+                .map(|v| parse_str_array_with_default(v, "processes", &[]))
+                .unwrap_or_default(),
+            clean_services: cleanup
+                .map(|v| parse_str_array_with_default(v, "services", &[]))
+                .unwrap_or_default(),
+            ngx_model_subdirs: cleanup
+                .map(|v| parse_str_array_with_default(v, "ngx_model_subdirs", &[]))
+                .unwrap_or_default(),
+            dangling_root_devices: cleanup
+                .map(|v| parse_str_array_with_default(v, "dangling_root_devices", &[]))
+                .unwrap_or_default(),
+            inf_markers_display: cleanup
+                .map(|v| parse_str_array_with_default(v, "inf_markers_display", &[]))
+                .unwrap_or_default(),
+            inf_markers_all: cleanup
+                .map(|v| parse_str_array_with_default(v, "inf_markers_all", &[]))
+                .unwrap_or_default(),
+            inf_bypass_markers: parse_str_array_with_default(&root, "inf_bypass_markers", &[]),
             component_sizes_mb: ComponentSizesMb::default(),
             mutant_hwids: Vec::new(),
+        };
+        let physx_upgrade_codes = parse_str_array_with_default(&root, "physx_default_upgrade_codes", &[]);
+        EmbeddedProfileDefaults {
+            meta,
+            physx_upgrade_codes,
         }
+    })
+}
+
+pub(crate) fn default_inf_markers(display_only: bool) -> &'static [String] {
+    let meta = &embedded_profile_defaults().meta;
+    if display_only {
+        &meta.inf_markers_display
+    } else {
+        &meta.inf_markers_all
+    }
+}
+
+pub(crate) fn default_physx_upgrade_codes() -> &'static [String] {
+    &embedded_profile_defaults().physx_upgrade_codes
+}
+
+impl Default for PackageMeta {
+    fn default() -> Self {
+        embedded_profile_defaults().meta.clone()
     }
 }
 
@@ -205,7 +238,7 @@ pub fn parse_package_meta_json_str(txt: &str, src_label: &str) -> Result<Package
         physx_version: parse_non_empty_str(&v, "physx_version", &def.physx_version),
         hdaudio_version: parse_non_empty_str(&v, "hdaudio_version", &def.hdaudio_version),
         nvpi_version: parse_non_empty_str(&v, "nvpi_version", &def.nvpi_version),
-        estimated_mb: v.get("estimated_mb").and_then(|n| n.as_i64()).unwrap_or(def.estimated_mb as i64).max(500) as u64,
+        estimated_mb: v.get("estimated_mb").and_then(|n| n.as_i64()).unwrap_or(def.estimated_mb as i64).max(1) as u64,
         vcpp_version: parse_non_empty_str(&v, "vcpp_version", &def.vcpp_version),
         vcpp_min_build: v.get("vcpp_min_build").and_then(|n| n.as_i64()).unwrap_or(def.vcpp_min_build as i64).max(1) as u32,
         vcpp_x64_exe: parse_non_empty_str(&v, "vcpp_x64_exe", &def.vcpp_x64_exe),
@@ -287,6 +320,7 @@ pub fn try_load_package_meta(pkg_root: &Path) -> Result<PackageMeta, String> {
 }
 
 /// Best-effort loader over ordered candidate paths, logging a warning before falling back to compiled defaults.
+#[cfg(test)]
 pub fn load_package_meta_candidates_with_ops(ops: &dyn SystemOps, candidates: &[PathBuf]) -> PackageMeta {
     let Some(chosen) = candidates.iter().find(|p| ops.path_is_file(p)) else {
         return PackageMeta::default();
@@ -311,5 +345,28 @@ pub fn load_package_meta(pkg_root: &Path) -> PackageMeta {
             crate::win32::log_line(&format!("WARNING: {e}; using compiled PackageMeta defaults."));
             PackageMeta::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_matches_embedded_build_profile_json() {
+        let def = PackageMeta::default();
+        assert!(!def.clean_processes.is_empty());
+        assert!(def.clean_services.iter().any(|s| s == "NVDisplay.ContainerLocalSystem"));
+        assert!(def.inf_markers_all.iter().any(|m| m == "nvcpl"));
+        assert!(!def.inf_bypass_markers.is_empty());
+        assert!(!default_physx_upgrade_codes().is_empty());
+        assert!(!def.nvpi_files.is_empty());
+
+        let compact = parse_package_meta_json_str(
+            r#"{"driver_version":"625.10","estimated_mb":12}"#,
+            "compact.json",
+        )
+        .unwrap();
+        assert_eq!(compact.estimated_mb, 12);
     }
 }

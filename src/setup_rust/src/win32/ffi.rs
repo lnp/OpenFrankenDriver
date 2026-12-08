@@ -81,7 +81,6 @@ pub(super) const SHCNE_CREATE: i32 = 0x0000_0002;
 pub(super) const SHCNE_DELETE: i32 = 0x0000_0004;
 pub(super) const SHCNE_UPDATEDIR: i32 = 0x0000_1000;
 pub(super) const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
-pub(super) const SHCNE_UPDATEITEM: i32 = 0x0000_2000;
 pub(super) const SHCNF_PATHW: u32 = 0x0005;
 pub(super) const SHCNF_IDLIST: u32 = 0x0000;
 pub(super) const SHCNF_FLUSHNOWAIT: u32 = 0x2000;
@@ -314,18 +313,8 @@ extern "system" {
     ) -> isize;
 
     pub(super) fn GetSystemMetrics(nIndex: i32) -> i32;
-    pub(super) fn OpenProcessToken(ProcessHandle: HANDLE, DesiredAccess: u32, TokenHandle: *mut HANDLE) -> i32;
-    pub(super) fn GetCurrentProcess() -> HANDLE;
-    pub(super) fn LookupPrivilegeValueW(lpSystemName: *const u16, lpName: *const u16, lpLuid: *mut u64) -> i32;
-    pub(super) fn AdjustTokenPrivileges(
-        TokenHandle: HANDLE, DisableAllPrivileges: i32, NewState: *const c_void,
-        BufferLength: u32, PreviousState: *mut c_void, ReturnLength: *mut u32,
-    ) -> i32;
-    pub(super) fn ExitWindowsEx(uFlags: u32, dwReason: u32) -> i32;
     pub(super) fn GetLastError() -> u32;
     pub(super) fn GetTickCount64() -> u64;
-    pub(super) fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> i32;
-    pub(super) fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
 
     pub(super) fn CreateFileW(
         lpFileName: *const u16, dwDesiredAccess: u32, dwShareMode: u32,

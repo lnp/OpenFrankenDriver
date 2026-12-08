@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 pub use crate::package_meta::{
     load_package_meta, parse_package_meta_json_str, try_load_package_meta, ComponentSizesMb, PackageMeta,
 };
-use crate::package_meta::{DEFAULT_INF_MARKERS_ALL, DEFAULT_INF_MARKERS_DISPLAY};
-use crate::sys_ops::{LiveWin32Ops, SystemOps};
+use crate::package_meta::default_inf_markers;
+#[cfg(test)]
+use crate::sys_ops::LiveWin32Ops;
+use crate::sys_ops::SystemOps;
 use crate::win32::RegView;
 
 #[derive(Debug, Clone, Default)]
@@ -83,17 +85,35 @@ pub fn detect_system_summary_with_ops(ops: &dyn SystemOps, meta: &PackageMeta) -
         RegView::Native64,
     );
 
+    let arp_pref_up = meta.official_arp_prefix.to_ascii_uppercase();
+    let arp_subkeys = if !arp_pref_up.is_empty() {
+        ops.reg_enum_subkeys(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", RegView::Native64)
+    } else {
+        Vec::new()
+    };
+    let has_official_conflict_arp = arp_subkeys.iter().any(|k| {
+        let up = k.to_ascii_uppercase();
+        if !up.starts_with(&arp_pref_up) {
+            return false;
+        }
+        let suffix = &k[arp_pref_up.len()..];
+        !crate::installer::cleanup::is_preserved_sdk_arp_suffix(suffix)
+            && meta
+                .official_arp_conflict_suffixes
+                .iter()
+                .any(|s| suffix.eq_ignore_ascii_case(s))
+    });
+
     let foreign_nvidia_detected = if of_ver.is_some() {
-        false
+        has_official_conflict_arp
     } else if current_ver.is_some() {
         true
     } else {
-        let arp_pref_up = meta.official_arp_prefix.to_ascii_uppercase();
-        let has_official_arp = !arp_pref_up.is_empty()
-            && ops
-                .reg_enum_subkeys(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", RegView::Native64)
-                .iter()
-                .any(|k| k.to_ascii_uppercase().starts_with(&arp_pref_up));
+        let has_official_arp = arp_subkeys.iter().any(|k| {
+            let up = k.to_ascii_uppercase();
+            up.starts_with(&arp_pref_up)
+                && !crate::installer::cleanup::is_preserved_sdk_arp_suffix(&k[arp_pref_up.len()..])
+        });
         let pf64_nv = ops.program_files_64().join("NVIDIA Corporation");
         let pfx86_nv = ops.program_files_x86().join("NVIDIA Corporation");
         let has_official_dirs = ["Installer2", "NVIDIA App", "NVIDIA GeForce Experience"]
@@ -266,13 +286,17 @@ pub fn select_display_inf_with_ops(
         .collect();
     oems.sort();
     for oem in oems {
-        if !inf_uses_catalog_with_ops(ops, &oem, catalog_name) {
+        let Ok(bytes) = ops.read_bytes(&oem) else {
+            continue;
+        };
+        let text = decode_inf_text(&bytes);
+        if !inf_text_uses_catalog(&text, catalog_name) {
             continue;
         }
-        if is_mutant && !inf_has_active_bypass(ops, &oem, bypass_markers) {
+        if is_mutant && !inf_text_has_active_bypass(&text, bypass_markers) {
             continue;
         }
-        let sc = inf_hwid_match_score(ops, &oem, hwids);
+        let sc = inf_text_hwid_match_score(&text, hwids);
         if sc > primary_score {
             if best_oem.as_ref().map(|(bsc, _)| sc > *bsc).unwrap_or(true) {
                 best_oem = Some((sc, oem));
@@ -289,33 +313,45 @@ pub fn select_display_inf_with_ops(
     primary
 }
 
-#[cfg(test)]
-fn inf_uses_catalog(inf_path: &Path, catalog_name: &str) -> bool {
-    inf_uses_catalog_with_ops(&LiveWin32Ops, inf_path, catalog_name)
-}
-
-fn inf_uses_catalog_with_ops(ops: &dyn SystemOps, inf_path: &Path, catalog_name: &str) -> bool {
-    let Ok(bytes) = ops.read_bytes(inf_path) else {
-        return false;
-    };
-    let txt = decode_inf_text(&bytes).to_ascii_lowercase();
+fn inf_text_uses_catalog(text: &str, catalog_name: &str) -> bool {
     let expected = catalog_name.to_ascii_lowercase();
-    for line in txt.lines() {
+    for line in text.lines() {
         let clean = ofd_core::text::strip_inf_comment(line);
         if let Some((k, v)) = clean.split_once('=') {
-            if k.trim().starts_with("catalogfile") && v.trim().trim_matches('"') == expected {
-                return true;
+            if k.trim().eq_ignore_ascii_case("catalogfile") || k.trim().to_ascii_lowercase().starts_with("catalogfile.") {
+                if v.trim().trim_matches('"').eq_ignore_ascii_case(&expected) {
+                    return true;
+                }
             }
         }
     }
     false
 }
 
+#[cfg(test)]
+fn inf_uses_catalog(inf_path: &Path, catalog_name: &str) -> bool {
+    LiveWin32Ops
+        .read_bytes(inf_path)
+        .map(|b| inf_text_uses_catalog(&decode_inf_text(&b), catalog_name))
+        .unwrap_or(false)
+}
+
 pub fn decode_inf_text(bytes: &[u8]) -> String {
     ofd_core::text::decode_utf16le_or_utf8(bytes)
 }
 
-pub fn inf_bytes_have_active_bypass(bytes: &[u8], markers: &[String]) -> bool {
+fn is_inf_dword_one(raw: &str) -> bool {
+    let t = raw.trim();
+    if t == "1" {
+        return true;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return !hex.is_empty() && u32::from_str_radix(hex, 16) == Ok(1);
+    }
+    false
+}
+
+fn inf_text_has_active_bypass(text: &str, markers: &[String]) -> bool {
     let effective: Vec<&str> = if markers.is_empty() {
         vec!["RM1457588"]
     } else {
@@ -324,19 +360,17 @@ pub fn inf_bytes_have_active_bypass(bytes: &[u8], markers: &[String]) -> bool {
     if effective.is_empty() {
         return true;
     }
-    decode_inf_text(bytes).lines().any(|line| {
+    text.lines().any(|line| {
         let clean = ofd_core::text::strip_inf_comment(line);
         let cols: Vec<&str> = clean.split(',').map(|s| s.trim()).collect();
         cols.len() >= 5
             && effective.iter().any(|m| cols[2].eq_ignore_ascii_case(m))
-            && matches!(cols[4].to_ascii_lowercase().as_str(), "1" | "0x1" | "0x00000001")
+            && is_inf_dword_one(cols[4])
     })
 }
 
-fn inf_has_active_bypass(ops: &dyn SystemOps, inf_path: &Path, markers: &[String]) -> bool {
-    ops.read_bytes(inf_path)
-        .map(|b| inf_bytes_have_active_bypass(&b, markers))
-        .unwrap_or(false)
+pub fn inf_bytes_have_active_bypass(bytes: &[u8], markers: &[String]) -> bool {
+    inf_text_has_active_bypass(&decode_inf_text(bytes), markers)
 }
 
 /// Returns match specificity score:
@@ -345,7 +379,11 @@ fn inf_hwid_match_score(ops: &dyn SystemOps, inf_path: &Path, hwids: &[String]) 
     let Ok(bytes) = ops.read_bytes(inf_path) else {
         return 0;
     };
-    let text = decode_inf_text(&bytes).to_ascii_uppercase();
+    inf_text_hwid_match_score(&decode_inf_text(&bytes), hwids)
+}
+
+fn inf_text_hwid_match_score(inf_text: &str, hwids: &[String]) -> u8 {
+    let text = inf_text.to_ascii_uppercase();
     let mut candidates: Vec<String> = Vec::with_capacity(hwids.len() * 2);
     for h in hwids {
         let up = h.to_ascii_uppercase();
@@ -483,13 +521,92 @@ fn is_nvidia_inf_with_markers(inf_path: &Path, display_only: bool, markers: &[St
 }
 
 pub(crate) fn is_nvidia_inf_bytes(bytes: &[u8], display_only: bool, markers: &[String]) -> bool {
-    let raw_txt = decode_inf_text(bytes).to_ascii_lowercase();
     let custom_markers: Vec<String> = markers
         .iter()
         .map(|m| m.trim().to_ascii_lowercase())
         .filter(|m| !m.is_empty())
         .collect();
-    let fallback = if display_only { DEFAULT_INF_MARKERS_DISPLAY } else { DEFAULT_INF_MARKERS_ALL };
+    let fallback = default_inf_markers(display_only);
+    let matches_strict_marker = |line: &str| -> bool {
+        if !custom_markers.is_empty() {
+            custom_markers.iter().any(|m| line.contains(m.as_str()))
+        } else {
+            fallback.iter().any(|m| line.contains(m.as_str()))
+        }
+    };
+
+    // Fast [Version] header pre-check over first ~16 KB to reject large unrelated oem*.inf files without full decode.
+    let head_len = (bytes.len().min(16 * 1024)) & !1;
+    let head_bytes = if head_len > 0 { &bytes[..head_len] } else { bytes };
+    let head_low = decode_inf_text(head_bytes).to_ascii_lowercase();
+    let mut saw_version_sec = false;
+    let mut in_version_sec = false;
+    let mut head_class_known = false;
+    let mut head_class_allowed = false;
+    let mut head_has_marker_or_nv = false;
+    for raw_line in head_low.lines() {
+        let trim = ofd_core::text::strip_inf_comment(raw_line).trim();
+        if trim.is_empty() {
+            continue;
+        }
+        if !head_has_marker_or_nv && matches_strict_marker(trim) {
+            head_has_marker_or_nv = true;
+        }
+        if trim.starts_with('[') && trim.ends_with(']') {
+            let sec = trim[1..trim.len() - 1].trim();
+            if sec == "version" {
+                saw_version_sec = true;
+                in_version_sec = true;
+            } else if in_version_sec {
+                break;
+            }
+            continue;
+        }
+        if !in_version_sec {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = trim.split_once('=') else {
+            continue;
+        };
+        let kl = k_raw.trim();
+        let vl = v_raw.trim().trim_matches('"').trim();
+        if kl == "provider" && vl.contains("nvidia") {
+            head_has_marker_or_nv = true;
+        } else if kl == "catalogfile" || kl.starts_with("catalogfile.") {
+            if vl.starts_with("nv") {
+                head_has_marker_or_nv = true;
+            }
+        } else if kl == "classguid" && !vl.is_empty() {
+            head_class_known = true;
+            if vl == "{4d36e968-e325-11ce-bfc1-08002be10318}"
+                || (!display_only
+                    && matches!(
+                        vl,
+                        "{4d36e96c-e325-11ce-bfc1-08002be10318}"
+                            | "{36fc9e60-c465-11cf-8056-444553540000}"
+                            | "{d48179be-ec20-11d1-b6b8-00c04fa372a7}"
+                            | "{4d36e97d-e325-11ce-bfc1-08002be10318}"
+                            | "{e2f84ce7-8efa-411c-aa69-97454ca4cb57}"
+                            | "{5c4c3332-344d-483c-8739-259e934c9cc8}"
+                    ))
+            {
+                head_class_allowed = true;
+            }
+        } else if kl == "class" && !vl.is_empty() {
+            head_class_known = true;
+            if vl == "display"
+                || (!display_only
+                    && matches!(vl, "extension" | "softwarecomponent" | "media" | "usb" | "ucm" | "system"))
+            {
+                head_class_allowed = true;
+            }
+        }
+    }
+    if saw_version_sec && head_class_known && !head_class_allowed && (display_only || !head_has_marker_or_nv) {
+        return false;
+    }
+
+    let raw_txt = decode_inf_text(bytes).to_ascii_lowercase();
 
     let mut is_display_class = false;
     let mut is_aux_nv_class = false;
@@ -504,11 +621,7 @@ pub(crate) fn is_nvidia_inf_bytes(bytes: &[u8], display_only: bool, markers: &[S
             continue;
         }
         if !has_marker {
-            has_marker = if !custom_markers.is_empty() {
-                custom_markers.iter().any(|m| trim.contains(m.as_str()))
-            } else {
-                fallback.iter().any(|&m| trim.contains(m))
-            };
+            has_marker = matches_strict_marker(trim);
         }
         if !is_display_class && trim.contains("{4d36e968-e325-11ce-bfc1-08002be10318}") {
             is_display_class = true;
@@ -584,10 +697,10 @@ pub(crate) fn is_nvidia_inf_bytes(bytes: &[u8], display_only: bool, markers: &[S
         return has_nvidia_provider || has_marker;
     }
 
-    if !(is_display_class || is_aux_nv_class) {
-        return false;
+    if is_display_class || is_aux_nv_class {
+        return has_nvidia_provider || has_marker;
     }
-    has_nvidia_provider || has_marker
+    has_marker
 }
 
 #[cfg(test)]
@@ -908,6 +1021,8 @@ mod tests {
         meta.vcpp_min_build = 34438;
         meta.mutant_hwids = vec![r"PCI\VEN_10DE&DEV_249D".to_string()];
         meta.inf_bypass_markers = vec!["RM9999999".to_string()];
+        meta.official_arp_prefix = "{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}_".to_string();
+        meta.official_arp_conflict_suffixes = vec!["Display.Driver".to_string()];
 
         let sum = detect_system_summary_with_ops(&ops, &meta);
         assert_eq!(sum.gpu_names, vec!["NVIDIA Virtual Mutant".to_string()]);
@@ -920,6 +1035,20 @@ mod tests {
         ops.reg_set_string(ofd_core::constants::ARP_KEY_PATH, "DisplayVersion", "621.40", RegView::Native64).unwrap();
         let sum_ofd = detect_system_summary_with_ops(&ops, &meta);
         assert!(!sum_ofd.has_foreign_nvidia());
+
+        // CUDA/Nsight SDK ARP keys must not trigger foreign_nvidia_detected over OFD ARP
+        ops.reg_ensure_key(
+            &format!(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{}CUDA_Runtime", meta.official_arp_prefix),
+            RegView::Native64,
+        ).unwrap();
+        assert!(!detect_system_summary_with_ops(&ops, &meta).has_foreign_nvidia());
+
+        // If an official conflict driver ARP (Display.Driver) reappears on top of OFD, flag foreign_nvidia_detected again
+        ops.reg_ensure_key(
+            &format!(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{}Display.Driver", meta.official_arp_prefix),
+            RegView::Native64,
+        ).unwrap();
+        assert!(detect_system_summary_with_ops(&ops, &meta).has_foreign_nvidia());
 
         // Even with no active display GPU driver, leftover NVIDIA App directory triggers foreign_nvidia_detected
         let ops_leftover = VirtualOps::new_empty();
@@ -949,5 +1078,24 @@ mod tests {
             &meta.inf_bypass_markers,
         );
         assert_eq!(picked.file_name().and_then(|n| n.to_str()), Some("nv_oem.inf"));
+
+        let markers = vec!["RM1457588".to_string()];
+        assert!(inf_bytes_have_active_bypass(b"HKR,,RM1457588,0x00010001,0x01\r\n", &markers));
+        assert!(inf_bytes_have_active_bypass(b"HKR,,RM1457588,0x00010001,0X0001\r\n", &markers));
+        assert!(!inf_bytes_have_active_bypass(b"HKR,,RM1457588,0x00010001,0x00\r\n", &markers));
+
+        // Large non-Display Net INF mentioning nvlddmkm late in comments must be rejected fast by [Version] prefix guard
+        let mut net_inf = b"[Version]\r\nClass=Net\r\nClassGUID={4d36e972-e325-11ce-bfc1-08002be10318}\r\n[Strings]\r\n".to_vec();
+        net_inf.extend_from_slice(&vec![b' '; 20_000]);
+        net_inf.extend_from_slice(b"\r\n; nvlddmkm.sys\r\n");
+        assert!(!is_nvidia_inf_bytes(&net_inf, false, &[]));
+
+        // Future auxiliary INF with a novel ClassGUID is accepted when strict inf_markers_all match (and rejected without markers)
+        let novel_aux_ok = b"[Version]\r\nClass=ComputeUnit\r\nClassGUID={aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\r\nCatalogFile=nv_compute.cat\r\nProvider=%NV%\r\n[SourceDisksFiles]\r\nnvcompute.dll=1\r\n[Strings]\r\nNV=\"NVIDIA\"\r\n";
+        let novel_aux_bad_prov = b"[Version]\r\nClass=ComputeUnit\r\nClassGUID={aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\r\nCatalogFile=nv_compute.cat\r\nProvider=\"Acme Corp\"\r\n";
+        let custom_markers = vec!["nv_compute.cat".to_string()];
+        assert!(is_nvidia_inf_bytes(novel_aux_ok, false, &custom_markers));
+        assert!(!is_nvidia_inf_bytes(novel_aux_ok, true, &custom_markers));
+        assert!(!is_nvidia_inf_bytes(novel_aux_bad_prov, false, &custom_markers));
     }
 }

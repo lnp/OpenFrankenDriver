@@ -1,9 +1,25 @@
 """Authenticode signing and PFX/CER certificate resolution helpers."""
 
+import base64
+import hashlib
+import json
 import os
 import subprocess
 import sys
 import time
+
+
+def cer_sha1_hex(cer_path):
+    """Return uppercase SHA-1 thumbprint of a DER or PEM .cer X.509 file."""
+    with open(cer_path, "rb") as f:
+        raw = f.read()
+    if b"-----BEGIN CERTIFICATE-----" in raw:
+        txt = raw.decode("ascii", errors="ignore")
+        b64_lines = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("-----")]
+        der = base64.b64decode("".join(b64_lines))
+    else:
+        der = raw
+    return hashlib.sha1(der).hexdigest().upper()
 
 
 def verify_authenticode_thumbprint(target_file, cer_path):
@@ -14,7 +30,9 @@ def verify_authenticode_thumbprint(target_file, cer_path):
         f"$cer = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{c_q}'); "
         f"$sig = Get-AuthenticodeSignature -FilePath '{t_q}'; "
         "if (-not $sig.SignerCertificate) { throw 'No Authenticode signer certificate' }; "
-        "if ($sig.Status -eq 'HashMismatch' -or $sig.Status -eq 'NotSigned') { throw \"Invalid signature status: $($sig.Status)\" }; "
+        "$msg = [string]$sig.StatusMessage; "
+        "$untrustedRoot = ($sig.Status -eq 'UnknownError') -and ($msg -match '0x800b0109|not trusted|root certificate|доверен|корнев'); "
+        "if ($sig.Status -ne 'Valid' -and -not $untrustedRoot) { throw \"Invalid signature status: $($sig.Status) ($msg)\" }; "
         "if ($sig.SignerCertificate.Thumbprint -ne $cer.Thumbprint) { throw \"Signer thumbprint mismatch: $($sig.SignerCertificate.Thumbprint) != $($cer.Thumbprint)\" }"
     )
     res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True)
@@ -59,9 +77,34 @@ def resolve_signing_certs(repo_dir, pfx_arg=None, pfx_pass="1234"):
 
     pfx_path = os.path.abspath(pfx_path)
     cer_path = os.path.abspath(os.path.splitext(pfx_path)[0] + ".cer")
-    pfx_q = pfx_path.replace("'", "''")
-    pass_q = pfx_pass.replace("'", "''")
+    cache_certs = os.path.join(repo_dir, "build_cache", "certs")
+    stamp_path = os.path.join(cache_certs, f"{os.path.splitext(os.path.basename(pfx_path))[0]}.verified.json")
+    pass_digest = hashlib.sha256(pfx_pass.encode("utf-8")).hexdigest()
+    pfx_st = os.stat(pfx_path)
+
     if os.path.isfile(cer_path):
+        cer_st = os.stat(cer_path)
+        cer_fp = cer_sha1_hex(cer_path)
+        if os.path.isfile(stamp_path):
+            try:
+                with open(stamp_path, "r", encoding="utf-8") as sf:
+                    cached = json.load(sf)
+                if (
+                    cached.get("pfx_path") == os.path.normcase(pfx_path)
+                    and cached.get("pfx_size") == pfx_st.st_size
+                    and cached.get("pfx_mtime_ns") == pfx_st.st_mtime_ns
+                    and cached.get("cer_path") == os.path.normcase(cer_path)
+                    and cached.get("cer_size") == cer_st.st_size
+                    and cached.get("cer_mtime_ns") == cer_st.st_mtime_ns
+                    and cached.get("cer_sha1") == cer_fp
+                    and cached.get("pass_sha256") == pass_digest
+                ):
+                    return pfx_path, cer_path
+            except Exception:
+                pass
+
+        pfx_q = pfx_path.replace("'", "''")
+        pass_q = pfx_pass.replace("'", "''")
         cer_q = cer_path.replace("'", "''")
         ps_chk = (
             f"$p = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{pfx_q}', '{pass_q}'); "
@@ -73,8 +116,28 @@ def resolve_signing_certs(repo_dir, pfx_arg=None, pfx_pass="1234"):
             raise RuntimeError(
                 f"Signing certificate {cer_path} does not match {pfx_path}: {(res_chk.stderr or res_chk.stdout).strip()}"
             )
+        if os.path.isdir(os.path.join(repo_dir, "build_cache")) or os.path.isfile(os.path.join(repo_dir, "data", "build_profile.json")):
+            try:
+                os.makedirs(cache_certs, exist_ok=True)
+                with open(stamp_path, "w", encoding="utf-8") as sf:
+                    json.dump(
+                        {
+                            "pfx_path": os.path.normcase(pfx_path),
+                            "pfx_size": pfx_st.st_size,
+                            "pfx_mtime_ns": pfx_st.st_mtime_ns,
+                            "cer_path": os.path.normcase(cer_path),
+                            "cer_size": cer_st.st_size,
+                            "cer_mtime_ns": cer_st.st_mtime_ns,
+                            "cer_sha1": cer_fp,
+                            "pass_sha256": pass_digest,
+                        },
+                        sf,
+                    )
+            except OSError:
+                pass
     else:
-        cache_certs = os.path.join(repo_dir, "build_cache", "certs")
+        pfx_q = pfx_path.replace("'", "''")
+        pass_q = pfx_pass.replace("'", "''")
         os.makedirs(cache_certs, exist_ok=True)
         exported_cer = os.path.join(cache_certs, os.path.splitext(os.path.basename(pfx_path))[0] + ".cer")
         exp_q = exported_cer.replace("'", "''")

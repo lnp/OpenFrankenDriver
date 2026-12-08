@@ -18,6 +18,7 @@ if _TESTS_DIR not in sys.path:
 from pipeline_helpers import (  # noqa: E402
     REPO_ROOT,
     _make_synthetic_pe,
+    _min_pe_machine,
     audit_guards,
     build,
     inf_utils,
@@ -52,6 +53,10 @@ class TestBetaBuilderAndBuild(unittest.TestCase):
                 with open(os.path.join(drv, fn), "wb") as f:
                     f.write(b"x")
             with open(os.path.join(drv, "Display.NvContainer", "plugins", "LocalSystem", "_nvtopps.dll"), "wb") as f:
+                f.write(b"x")
+            sess_dir = os.path.join(drv, "Display.NvContainer", "plugins", "Session")
+            os.makedirs(sess_dir, exist_ok=True)
+            with open(os.path.join(sess_dir, "_NvGSTPlugin.dll"), "wb") as f:
                 f.write(b"x")
 
             with open(os.path.join(drv, "sibling.inf"), "w", encoding="latin1") as f:
@@ -93,6 +98,7 @@ class TestBetaBuilderAndBuild(unittest.TestCase):
             self.assertIn('Desc = "Keep, _nvtopps.dll, intact"', txt)
             self.assertFalse(os.path.exists(os.path.join(drv, "nvtelemetry64.dll")))
             self.assertFalse(os.path.exists(os.path.join(drv, "libcuda.so.1.1")))
+            self.assertFalse(os.path.exists(os.path.join(drv, "Display.NvContainer", "plugins", "Session", "_NvGSTPlugin.dll")))
 
     def test_verify_inf_source_files_supports_generic_compressed_and_fails_dangling(self):
         with tempfile.TemporaryDirectory() as td:
@@ -166,10 +172,18 @@ class TestBetaBuilderAndBuild(unittest.TestCase):
             with open(os.path.join(ph_dir, "PhysX.nvi"), "w", encoding="utf-8") as f:
                 f.write('<nvi><phases><custom phase="NewFuturePhysxPhase"/></phases></nvi>')
             unknown = audit_guards.check_nvi_phases_guard(td, self.profile)
-            self.assertEqual(sorted(unknown), [("HDAudio/HDAudio.nvi", ["NewFutureHdAudioPhase"])])
+            self.assertEqual([lbl for lbl, _ in unknown], ["PhysX/PhysX.nvi"])
+            self.assertIn("NewFuturePhysxPhase", unknown[0][1][0])
             with self.assertRaises(RuntimeError) as ctx_phx_custom:
                 physx_pkg.parse_physx_nvi(os.path.join(ph_dir, "PhysX.nvi"), profile=self.profile)
             self.assertIn("NewFuturePhysxPhase", str(ctx_phx_custom.exception))
+            # ignore_unknown=True (--ignore-phase-guard) skips unsupported PhysX phases cleanly
+            parsed_ignored = physx_pkg.parse_physx_nvi(
+                os.path.join(ph_dir, "PhysX.nvi"),
+                profile=self.profile,
+                ignore_unknown=True,
+            )
+            self.assertEqual(parsed_ignored["copy_files"], [])
             with open(os.path.join(ph_dir, "PhysX.nvi"), "w", encoding="utf-8") as f:
                 f.write('<nvi><phases><standard phase="unsupportedPhysxAction"/></phases></nvi>')
             with self.assertRaises(RuntimeError) as ctx_phx_std:
@@ -238,7 +252,7 @@ class TestPackagingAndGuards(unittest.TestCase):
             with open(os.path.join(td, "NvApp", "App.nvi"), "w", encoding="utf-8") as f:
                 f.write('<nvi><phases><custom phase="ignoredBloatPhase"/></phases></nvi>')
 
-            # DisplayDriver.nvi unknown phases and unlisted .nvi manifests both trigger Phase Guard
+            # Standard DisplayDriver.nvi is ignored; unlisted .nvi manifests and unsupported PhysX.nvi phases trigger Phase Guard
             os.makedirs(os.path.join(td, "Display.Driver"), exist_ok=True)
             os.makedirs(os.path.join(td, "HDAudio"), exist_ok=True)
             with open(os.path.join(td, "Display.Driver", "DisplayDriver.nvi"), "w", encoding="utf-8") as f:
@@ -248,13 +262,7 @@ class TestPackagingAndGuards(unittest.TestCase):
 
             profile = build.load_build_profile(REPO_ROOT)
             bad_phases = audit_guards.check_nvi_phases_guard(td, profile)
-            self.assertEqual(
-                sorted(bad_phases),
-                sorted([
-                    ("HDAudio/NewSpy.nvi", ["installAudioDriver"]),
-                    ("MSVCRT/MSVCRuntime_2019.nvi", ["newWeirdPhase"]),
-                ]),
-            )
+            self.assertEqual([lbl for lbl, _ in bad_phases], ["HDAudio/NewSpy.nvi", "PhysX/PhysX.nvi"])
             with self.assertRaises(RuntimeError):
                 physx_pkg.generate_physx_manifest(td, profile)
 
@@ -270,7 +278,7 @@ class TestPackagingAndGuards(unittest.TestCase):
             self.assertEqual(kept_plugs, ["LocalSystem/MysteryNewPlugin.dll", "LocalSystem/NvXDCore.dll"])
             for dead_key in ("keep_container_plugins", "known_container_plugins", "known_stripped_top_dirs"):
                 self.assertNotIn(dead_key, profile.get("prune", {}))
-            self.assertNotIn("PhysX", profile.get("known_phases", {}))
+            self.assertNotIn("known_phases", profile)
 
 
     def test_physx_unexpanded_macro_raises_and_nvcpl_msixbundle_plus_pe_imports(self):
@@ -394,14 +402,14 @@ class TestPackagingAndGuards(unittest.TestCase):
         struct.pack_into("<H", trunc_pe, pe_off + 20, 40)  # SizeOfOptionalHeader smaller than DataDirectory
         self.assertEqual(nvcpl_pkg.read_pe_imports(bytes(trunc_pe)), [])
 
-    def test_nvi_phase_guard_does_not_inherit_whitelist_by_folder(self):
+    def test_nvi_phase_guard_detects_unexpected_nvi_without_folder_whitelist(self):
         with tempfile.TemporaryDirectory() as td:
             os.makedirs(os.path.join(td, "HDAudio"), exist_ok=True)
             with open(os.path.join(td, "HDAudio", "NewSpy.nvi"), "w", encoding="utf-8") as f:
                 f.write('<nvi><phases><custom phase="installAudioDriver"/></phases></nvi>')
             prof = build.load_build_profile(REPO_ROOT)
             bad = audit_guards.check_nvi_phases_guard(td, prof)
-            self.assertEqual(bad, [("HDAudio/NewSpy.nvi", ["installAudioDriver"])])
+            self.assertEqual(bad, [("HDAudio/NewSpy.nvi", ["<unlisted-nvi-manifest>"])])
 
     def test_inject_handles_eof_without_newline_and_rm_zero(self):
         with tempfile.TemporaryDirectory() as td:
@@ -462,7 +470,6 @@ class TestPackagingAndGuards(unittest.TestCase):
                 f.write(b"x" * (3 * 1024 * 1024))
             build.prepare_showcase_and_meta(
                 fake_unpack,
-                fake_repo,
                 {"driver_version": "621.40", "component_sizes_mb": {"nvpi": 1}},
             )
             with open(os.path.join(fake_unpack, "Showcase", "package_meta.json"), "r", encoding="utf-8") as f:
@@ -601,8 +608,8 @@ class TestPackagingAndGuards(unittest.TestCase):
                 zf.writestr("Assets/subB/Icon.png", b"B")
             prof = build.load_build_profile(REPO_ROOT)
             extracted = nvcpl_pkg.extract_nvcpl_files(td, dst_nvcpl, prof)
-            self.assertIn("nvsplithelper.dll", extracted)
-            self.assertTrue(os.path.isfile(os.path.join(dst_nvcpl, "nvsplithelper.dll")))
+            self.assertIn("NvSplitHelper.dll", extracted)
+            self.assertIn("NvSplitHelper.dll", os.listdir(dst_nvcpl))
             self.assertEqual(
                 nvcpl_pkg.verify_nvcpl_pe_imports({"nvcplui.exe": _make_synthetic_pe(["nv_host_leak.dll"])}),
                 [("nvcplui.exe", "nv_host_leak.dll")],
@@ -689,25 +696,17 @@ class TestPackagingAndGuards(unittest.TestCase):
 
 
     def test_stage2_nvcpl_completeness_secondary_catalog_sdf_priority_and_ntamd64_inject(self):
-        def _min_pe(mach):
-            b = bytearray(0xC0)
-            b[0:2] = b"MZ"
-            struct.pack_into("<I", b, 0x3C, 0x80)
-            b[0x80:0x84] = b"PE\x00\x00"
-            struct.pack_into("<H", b, 0x84, mach)
-            return bytes(b)
-
         # 1. select_nvcpl_appx picks more complete x64 package over minimal earlier one
         with tempfile.TemporaryDirectory() as td:
             nvcpl_src = os.path.join(td, "Display.Driver", "NVCPL")
             os.makedirs(nvcpl_src, exist_ok=True)
             with zipfile.ZipFile(os.path.join(nvcpl_src, "01_min_x64.appx"), "w") as z1:
-                z1.writestr("nvcplui.exe", _min_pe(0x8664))
-                z1.writestr("nvcpluir.dll", _min_pe(0x8664))
+                z1.writestr("nvcplui.exe", _min_pe_machine(0x8664))
+                z1.writestr("nvcpluir.dll", _min_pe_machine(0x8664))
             with zipfile.ZipFile(os.path.join(nvcpl_src, "02_full_x64.appx"), "w") as z2:
-                z2.writestr("nvcplui.exe", _min_pe(0x8664))
-                z2.writestr("nvcpluir.dll", _min_pe(0x8664))
-                z2.writestr("nvImage.dll", _min_pe(0x8664))
+                z2.writestr("nvcplui.exe", _min_pe_machine(0x8664))
+                z2.writestr("nvcpluir.dll", _min_pe_machine(0x8664))
+                z2.writestr("nvImage.dll", _min_pe_machine(0x8664))
             prof = build.load_build_profile(REPO_ROOT)
             chosen, names = nvcpl_pkg.select_nvcpl_appx(td, prof)
             self.assertEqual(os.path.basename(chosen), "02_full_x64.appx")
@@ -756,6 +755,19 @@ class TestPackagingAndGuards(unittest.TestCase):
         self.assertEqual(inject._find_sec_rm_addregs("inst", secs), {"nv_miscbase_addreg__09"})
         bat = vhd_verify.build_guest_verify_cmd(uninstall_after=True)
         self.assertIn("setup_install.log", bat)
+
+        # 6. verify_authenticode_thumbprint rejects bad statuses while still allowing UnknownError on untrusted root (0x800b0109)
+        with mock.patch.object(
+            signing.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=1, stderr="Invalid signature status: NotTrusted", stdout=""),
+        ) as m_run:
+            with self.assertRaises(RuntimeError) as ctx:
+                signing.verify_authenticode_thumbprint(__file__, __file__)
+            self.assertIn("NotTrusted", str(ctx.exception))
+            ps_cmd = m_run.call_args[0][0][-1]
+            self.assertIn("$untrustedRoot", ps_cmd)
+            self.assertIn("$sig.Status -ne 'Valid' -and -not $untrustedRoot", ps_cmd)
 
 
 if __name__ == "__main__":

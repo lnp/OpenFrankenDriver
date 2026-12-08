@@ -1,8 +1,5 @@
 //! Slide deck selection and baked V12+ RLE binary decoder.
 
-use std::fs;
-use std::path::Path;
-
 use crate::i18n;
 
 const EMBEDDED_V12_PACK: &[u8] = include_bytes!("../../../data/showcase_v12.bin");
@@ -69,10 +66,16 @@ fn decode_cells_rle(rle: &[u8], expected_cells: usize) -> Result<Vec<u8>, String
         i += 1;
         if tag < 128 {
             let run = (tag as usize) + 1;
+            if cells_done.saturating_add(run) > expected_cells {
+                return Err(format!("V12+ RLE overflow: {cells_done} + {run} > {expected_cells}"));
+            }
             cells_done += run;
             out.resize(out.len() + run * 6, 0);
         } else {
             let run = (tag as usize - 128) + 1;
+            if cells_done.saturating_add(run) > expected_cells {
+                return Err(format!("V12+ RLE overflow: {cells_done} + {run} > {expected_cells}"));
+            }
             let bytes_need = run * 6;
             if i + bytes_need > rle.len() {
                 return Err("Truncated V12+ RLE literal block".to_string());
@@ -186,15 +189,9 @@ pub fn select_deck(all: &[SlideItem], seed: u64) -> Vec<SlideItem> {
     deck
 }
 
-/// Load slides from `Showcase\showcase_v12.bin` (if overridden) or embedded V12+ dataset.
-pub fn load_from_package(pkg_root: &Path, seed: u64) -> Vec<SlideItem> {
+/// Load slides from embedded V12+ showcase dataset.
+pub fn load_from_package(seed: u64) -> Vec<SlideItem> {
     let is_ru = i18n::is_ru();
-    let bin_path = pkg_root.join("Showcase").join("showcase_v12.bin");
-    if let Ok(raw) = fs::read(&bin_path) {
-        if let Ok(items) = decode_v12_pack(&raw, is_ru) {
-            return select_deck(&items, seed);
-        }
-    }
     if let Ok(items) = decode_v12_pack(EMBEDDED_V12_PACK, is_ru) {
         return select_deck(&items, seed);
     }
@@ -251,5 +248,11 @@ mod tests {
         let sea_en = items_en.iter().find(|s| s.id == "sea_legends").unwrap();
         assert_eq!(sea_ru.title, "Морские легенды");
         assert_eq!(sea_en.title, "Sea Legends");
+    }
+
+    #[test]
+    fn decode_cells_rle_rejects_overflow_before_allocation() {
+        let err = decode_cells_rle(&[127], 4).expect_err("expected RLE overflow");
+        assert!(err.contains("overflow"), "{err}");
     }
 }

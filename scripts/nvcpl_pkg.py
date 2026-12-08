@@ -18,7 +18,7 @@ _KNOWN_WIN_SYSTEM_DLLS = {
     "psapi.dll", "rpcrt4.dll", "sechost.dll", "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll",
     "shlwapi.dll", "ucrtbase.dll", "uiautomationcore.dll", "user32.dll",
     "userenv.dll", "uxtheme.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll",
-    "version.dll", "winbrand.dll", "windowscodecs.dll", "winhttp.dll", "winmm.dll", "winspool.drv",
+    "version.dll", "winbrand.dll", "windowscodecs.dll", "winhttp.dll", "wininet.dll", "winmm.dll", "winspool.drv",
     "wintrust.dll", "ws2_32.dll", "wtsapi32.dll", "xmllite.dll",
     # System32 / DriverStore NVIDIA user-mode libraries
     "nvcpl.dll", "nvapi64.dll", "nvapi.dll",
@@ -129,14 +129,6 @@ def _pe_machine(raw):
     return None
 
 
-def _is_host_system32_dll(dll_name):
-    low = dll_name.lower()
-    if low.startswith(("nv", "cuda")):
-        return False
-    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
-    return os.path.isfile(os.path.join(sys_root, "System32", dll_name))
-
-
 def _is_x64_core_map(files_map, req_core):
     for req_name in req_core:
         raw = files_map.get(req_name)
@@ -160,6 +152,7 @@ def verify_nvcpl_pe_imports(file_bytes_by_name):
         imports_by_file[fname] = imps
         code_dlls.update(imps)
 
+    host_sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
     missing = []
     for fname, raw in sorted(file_bytes_by_name.items()):
         low = fname.lower()
@@ -170,9 +163,11 @@ def verify_nvcpl_pe_imports(file_bytes_by_name):
             if (mach := _pe_machine(raw)) is not None and mach != 0x8664:
                 missing.append((fname, f"non-x64 Machine=0x{mach:04X}"))
         for dll in imports_by_file.get(fname, []):
-            if dll in present or dll in _KNOWN_WIN_SYSTEM_DLLS or _is_host_system32_dll(dll):
+            if dll in present or dll in _KNOWN_WIN_SYSTEM_DLLS:
                 continue
             if dll.startswith(("api-ms-win-", "ext-ms-win-")):
+                continue
+            if os.name == "nt" and not dll.startswith(("nv", "cuda")) and os.path.isfile(os.path.join(host_sys32, dll)):
                 continue
             missing.append((fname, dll))
     return missing
@@ -196,8 +191,9 @@ def _zip_member_prio(norm):
     return 2
 
 
-def _collect_zip_members(zf, wanted_basenames=None):
+def _collect_zip_members_with_names(zf, wanted_basenames=None, orig_names=None):
     files_map = {}
+    orig_map = orig_names if orig_names is not None else {}
     seen_meta = {}
     wanted_set = {w.lower() for w in wanted_basenames} if wanted_basenames is not None else None
     members = []
@@ -217,7 +213,8 @@ def _collect_zip_members(zf, wanted_basenames=None):
     members.sort(key=_sort_key)
     for m in members:
         norm = m.filename.replace("\\", "/")
-        key = norm.rsplit("/", 1)[-1].lower()
+        base_orig = norm.rsplit("/", 1)[-1]
+        key = base_orig.lower()
         prio = _zip_member_prio(norm)
         raw = zf.read(m)
         if key in files_map:
@@ -228,7 +225,13 @@ def _collect_zip_members(zf, wanted_basenames=None):
                 )
             continue
         files_map[key] = raw
+        orig_map[key] = base_orig
         seen_meta[key] = (prio, norm)
+    return files_map, orig_map
+
+
+def _collect_zip_members(zf, wanted_basenames=None):
+    files_map, _ = _collect_zip_members_with_names(zf, wanted_basenames=wanted_basenames)
     return files_map
 
 
@@ -250,7 +253,7 @@ def _iter_inner_zip_files(pkg_path):
             yield pkg_path, zf
 
 
-def _resolve_transitive_pe_members(izf, seed_map):
+def _resolve_transitive_pe_members(izf, seed_map, orig_names=None):
     """Pull any transitive DLL imports present inside `izf` alongside seeded NVCPL binaries."""
     resolved = dict(seed_map)
     scanned = set()
@@ -272,17 +275,13 @@ def _resolve_transitive_pe_members(izf, seed_map):
         query = needed | needed_optional
         if not query:
             break
-        extra = _collect_zip_members(izf, wanted_basenames=query)
+        extra, extra_orig = _collect_zip_members_with_names(izf, wanted_basenames=query)
         if not extra:
             break
         resolved.update(extra)
+        if orig_names is not None:
+            orig_names.update(extra_orig)
     return resolved
-
-
-def iter_inner_nvcpl_archives(pkg_path, wanted_basenames=None):
-    """Yield (label, file_bytes_dict_lower) for flat .appx/.msix or nested .msixbundle/.appxbundle."""
-    for label, izf in _iter_inner_zip_files(pkg_path):
-        yield label, _collect_zip_members(izf, wanted_basenames=wanted_basenames)
 
 
 _DEFAULT_APPX_GLOBS = [
@@ -318,36 +317,68 @@ def _inspect_best_nvcpl_candidate(unpack_dir, profile, resolve_imports=True):
     best_path = appx_sorted[0]
     best_names = set()
     best_map = {}
+    best_orig_names = {}
     best_score = (0, -1, -1)
     for cand in appx_sorted:
         try:
+            merged_bundle_map = {}
+            merged_orig_names = {}
             for _label, izf in _iter_inner_zip_files(cand):
-                files_map = _collect_zip_members(izf, wanted_basenames=wanted_low)
-                if not _is_x64_core_map(files_map, req_core):
-                    continue
-                names = set(files_map.keys())
-                has_req = 1 if all(r in names for r in req_core) else 0
-                has_all = 1 if all(w in names for w in wanted_low) else 0
-                score = (has_req, has_all, len(names))
-                if score > best_score:
-                    best_path = cand
-                    best_names = names
-                    best_score = score
-                    best_map = _resolve_transitive_pe_members(izf, files_map) if resolve_imports else files_map
-                    if has_req and has_all:
-                        break
+                files_map, cand_orig = _collect_zip_members_with_names(izf, wanted_basenames=wanted_low)
+                is_x64 = _is_x64_core_map(files_map, req_core)
+                if is_x64:
+                    names = set(files_map.keys())
+                    has_req = 1 if all(r in names for r in req_core) else 0
+                    has_all = 1 if all(w in names for w in wanted_low) else 0
+                    score = (has_req, has_all, len(names))
+                    if score > best_score:
+                        best_path = cand
+                        best_names = names
+                        best_score = score
+                        best_orig_names = dict(cand_orig)
+                        best_map = (
+                            _resolve_transitive_pe_members(izf, files_map, orig_names=best_orig_names)
+                            if resolve_imports
+                            else files_map
+                        )
+                        if has_req and has_all:
+                            break
+                if cand.lower().endswith("bundle"):
+                    rank = _arch_rank(os.path.basename(_label.split("::", 1)[-1]))
+                    if rank in (0, 1) and files_map:
+                        merged_orig_names.update(cand_orig)
+                        merged_bundle_map.update(
+                            _resolve_transitive_pe_members(izf, files_map, orig_names=merged_orig_names)
+                            if resolve_imports
+                            else files_map
+                        )
             else:
+                if merged_bundle_map and _is_x64_core_map(merged_bundle_map, req_core):
+                    m_names = set(merged_bundle_map.keys())
+                    m_has_req = 1 if all(r in m_names for r in req_core) else 0
+                    m_has_all = 1 if all(w in m_names for w in wanted_low) else 0
+                    m_score = (m_has_req, m_has_all, len(m_names))
+                    if m_score > best_score:
+                        best_path = cand
+                        best_names = m_names
+                        best_score = m_score
+                        best_map = merged_bundle_map
+                        best_orig_names = merged_orig_names
                 continue
             break
         except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
             print(f"[!] Warning: skipping NVCPL candidate {cand}: {exc}")
             continue
 
+    if best_score[0] == 0 and not best_names:
+        return None
+
     missing_imports = verify_nvcpl_pe_imports(best_map) if (resolve_imports and best_map) else []
     return {
         "appx_path": best_path,
         "names": best_names,
         "files_map": best_map,
+        "orig_names": best_orig_names,
         "missing_imports": missing_imports,
         "cpl_files": cpl_files,
         "req_core": req_core,
@@ -372,9 +403,12 @@ def extract_nvcpl_files(unpack_dir, dst_dir, profile):
     info = inspect_nvcpl_package(unpack_dir, profile, resolve_imports=True)
     if not info:
         raise RuntimeError("No Control Panel .appx/.msix/.bundle found under Display.Driver/NVCPL/!")
+    if info["missing_imports"]:
+        raise RuntimeError(f"Unbundled NVCPL PE DLL import(s) detected: {info['missing_imports']}")
 
     appx_path = info["appx_path"]
     files_map = info["files_map"]
+    orig_names = info.get("orig_names", {})
     cpl_files = info["cpl_files"]
     req_core = info["req_core"]
     wanted_low = [f.lower() for f in cpl_files]
@@ -382,7 +416,6 @@ def extract_nvcpl_files(unpack_dir, dst_dir, profile):
     if os.path.isdir(dst_dir):
         shutil.rmtree(dst_dir)
     os.makedirs(dst_dir, exist_ok=True)
-    extracted_bytes = {}
     extracted_names = []
     req_set = set(req_core)
     cpl_low_set = set(wanted_low)
@@ -396,19 +429,14 @@ def extract_nvcpl_files(unpack_dir, dst_dir, profile):
             continue
         with open(os.path.join(dst_dir, name), "wb") as dst_f:
             dst_f.write(raw)
-        extracted_bytes[name] = raw
         extracted_names.append(name)
 
     for extra_low in sorted(k for k in files_map if k not in cpl_low_set):
         raw = files_map[extra_low]
-        with open(os.path.join(dst_dir, extra_low), "wb") as dst_f:
+        extra_name = orig_names.get(extra_low, extra_low)
+        with open(os.path.join(dst_dir, extra_name), "wb") as dst_f:
             dst_f.write(raw)
-        extracted_bytes[extra_low] = raw
-        extracted_names.append(extra_low)
-        print(f"[+] Auto-bundled transitive NVCPL DLL dependency: {extra_low}")
+        extracted_names.append(extra_name)
+        print(f"[+] Auto-bundled transitive NVCPL DLL dependency: {extra_name}")
 
-    missing_imp = verify_nvcpl_pe_imports(extracted_bytes)
-    if missing_imp:
-        shutil.rmtree(dst_dir, ignore_errors=True)
-        raise RuntimeError(f"Unbundled NVCPL PE DLL import(s) detected: {missing_imp}")
     return extracted_names

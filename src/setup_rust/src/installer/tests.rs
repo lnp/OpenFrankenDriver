@@ -1258,6 +1258,7 @@ fn upgrade_prevalidates_nvcpl_before_svc_stop_and_creates_nested_subdirs() {
     }
     meta2.nvcpl_files.push(r"en-US\nvcplui.exe.mui".to_string());
     ops2.seed_file(&root2.join("Display.NVCPL").join("en-US").join("nvcplui.exe.mui"), b"MUI");
+    meta2.nvpi_files.clear();
     meta2.nvpi_files.push("nvidiaProfileInspector.exe".to_string());
     meta2.nvpi_files.push(r"profiles\Default.nip".to_string());
     ops2.seed_file(&root2.join("NVProfileInspector").join("nvidiaProfileInspector.exe"), b"MZ");
@@ -1390,6 +1391,42 @@ fn upgrade_skips_export_and_pre_purge_downgrade_aborts_on_export_err_and_pfn_ski
     assert!(
         tr_dg.iter().any(|t| t.contains("/delete-driver") && t.contains("oem99.inf")),
         "must roll back staged oem99.inf: {tr_dg:?}"
+    );
+
+    // 2b. Direct upgrade failing in Step 9 (NVCPL) must NOT purge prior active oem5.inf prematurely
+    let ops_late_fail = VirtualOps::new_empty();
+    ops_late_fail.nv_display_oems.borrow_mut().push("oem5.inf".to_string());
+    let (root_lf, mut meta_lf, mut sys_lf) = make_pkg(&ops_late_fail);
+    meta_lf.driver_version = "621.40".to_string();
+    sys_lf.current_driver_version = Some("566.36".to_string());
+    let nvcpl_exe_lf = root_lf.join("Display.NVCPL").join("nvcplui.exe");
+    *ops_late_fail.cmd_hook.borrow_mut() = Box::new(move |exe, args, v| {
+        let exe_l = exe.to_string_lossy().to_ascii_lowercase();
+        if exe_l.ends_with("pnputil.exe") && args.contains(&"/add-driver") && args.contains(&"/install") {
+            v.seed_file(Path::new(r"C:\Windows\System32\nvinfo.pb"), b"pb");
+            v.seed_file(Path::new(r"C:\Windows\System32\nvapi64.dll"), b"dll");
+            v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+            v.nv_display_oems.borrow_mut().push("oem99.inf".to_string());
+            v.driver_store_dirs.borrow_mut().insert(
+                r"c:\windows\inf\oem99.inf".to_string(),
+                PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_sim"),
+            );
+            let _ = v.remove_file(&nvcpl_exe_lf);
+            return Ok((0, "Published Name: oem99.inf".to_string(), false));
+        }
+        Ok((0, String::new(), false))
+    });
+    let err_lf = run_install_with_ops(&ops_late_fail, &root_lf, &meta_lf, &sys_lf, &opts, |_, _| {}, |_| {})
+        .expect_err("missing NVCPL file at Step 9 must fail install");
+    assert!(err_lf.contains("nvcplui.exe") || err_lf.contains("Display.NVCPL"), "{err_lf}");
+    let tr_lf = ops_late_fail.trace.borrow();
+    assert!(
+        !tr_lf.iter().any(|t| t.contains("/delete-driver") && t.contains("oem5.inf")),
+        "direct upgrade failing in Step 9 must leave prior oem5.inf intact: {tr_lf:?}"
+    );
+    assert!(
+        tr_lf.iter().any(|t| t.contains("/delete-driver") && t.contains("oem99.inf")),
+        "direct upgrade failing in Step 9 must roll back staged oem99.inf: {tr_lf:?}"
     );
 
     // 3. Stale InstalledPfns without AppxAllUserStore skips powershell.exe AND Step 9 NVCPL skips container stop
@@ -1680,4 +1717,361 @@ fn unpack_barrier_waits_core_skips_optional_and_logs_timings() {
         "missing [UNPACK] timings log line: {:?}",
         ops.trace.borrow()
     );
+}
+
+#[test]
+fn clean_install_preserves_cuda_nsight_arp_keys() {
+    let ops = VirtualOps::new_empty();
+    let mut meta = PackageMeta::default();
+    meta.official_arp_prefix = "{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}_".to_string();
+    meta.official_arp_conflict_suffixes = vec!["Display.Driver".to_string()];
+    let uninst = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    let pfx = &meta.official_arp_prefix;
+    for suffix in ["Display.Driver", "NvTelemetry", "CUDA_Runtime_12.6", "NsightCompute_2024", "cuDNN_9"] {
+        ops.reg_ensure_key(&format!(r"{uninst}\{pfx}{suffix}"), RegView::Native64).unwrap();
+    }
+
+    let removed = cleanup::cleanup_official_arp_entries(&ops, &meta, true);
+    assert_eq!(removed, 2);
+    assert!(!ops.reg_key_exists(&format!(r"{uninst}\{pfx}Display.Driver"), RegView::Native64));
+    assert!(!ops.reg_key_exists(&format!(r"{uninst}\{pfx}NvTelemetry"), RegView::Native64));
+    assert!(ops.reg_key_exists(&format!(r"{uninst}\{pfx}CUDA_Runtime_12.6"), RegView::Native64));
+    assert!(ops.reg_key_exists(&format!(r"{uninst}\{pfx}NsightCompute_2024"), RegView::Native64));
+    assert!(ops.reg_key_exists(&format!(r"{uninst}\{pfx}cuDNN_9"), RegView::Native64));
+}
+
+#[test]
+fn upgrade_rollback_restores_nested_nvcpl_subdirs_and_removes_new_nvpi_shortcut() {
+    let ops = VirtualOps::new_empty();
+    let (root, mut meta, sys) = make_pkg(&ops);
+    let nvcpl_dst = Path::new(r"C:\Program Files\NVIDIA Corporation\Control Panel Client");
+    ops.seed_file(&nvcpl_dst.join("nvcplui.exe"), b"OLD_NVCPL_EXE");
+    ops.seed_file(&nvcpl_dst.join("en-US").join("nvcplui.exe.mui"), b"OLD_MUI");
+    ops.seed_file(&nvcpl_dst.join("legacy_only.dll"), b"LEGACY_TO_REMOVE");
+
+    meta.nvcpl_files.push(r"en-US\nvcplui.exe.mui".to_string());
+    ops.seed_file(&root.join("Display.NVCPL").join("nvcplui.exe"), b"NEW_NVCPL_EXE");
+    ops.seed_file(&root.join("Display.NVCPL").join("en-US").join("nvcplui.exe.mui"), b"NEW_MUI");
+
+    meta.nvpi_files.push("nvidiaProfileInspector.exe".to_string());
+    ops.seed_file(&root.join("NVProfileInspector").join("nvidiaProfileInspector.exe"), b"MZ");
+    // Fail at Step 10 ARP copy so both NVPI shortcut and nested NVCPL backup rollback execute.
+    ops.remove_file(&ops.cur_exe).unwrap();
+
+    let mut opts = InstallOptions::default();
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    let _ = run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect_err("Step 10 failure should trigger rollback");
+
+    let files = ops.files.borrow();
+    assert_eq!(files.get(r"c:\program files\nvidia corporation\control panel client\nvcplui.exe").map(|v| v.as_slice()), Some(b"OLD_NVCPL_EXE".as_slice()));
+    assert_eq!(files.get(r"c:\program files\nvidia corporation\control panel client\en-us\nvcplui.exe.mui").map(|v| v.as_slice()), Some(b"OLD_MUI".as_slice()));
+    assert!(files.contains_key(r"c:\program files\nvidia corporation\control panel client\legacy_only.dll"));
+    drop(files);
+    assert!(!ops.path_is_file(Path::new(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\NVIDIA Corporation\NVIDIA Profile Inspector.lnk")));
+}
+
+#[test]
+fn hotfix_downgrade_non_clean_triggers_prestage_and_3010_defers_old_oem_purge() {
+    // 1. Hotfix downgrade: 625.14.1 over OFD 625.14.2 (where registry DriverVersion only shows 625.14) must NOT skip pre-stage.
+    let mut meta = PackageMeta::default();
+    meta.driver_version = "625.14.1".to_string();
+    let mut sys = SystemSummary::default();
+    sys.current_driver_version = Some("625.14".to_string());
+    sys.openfranken_installed_version = Some("625.14.2".to_string());
+    sys.foreign_nvidia_detected = false;
+    assert!(!is_direct_upgrade_install(&meta, &sys, &InstallOptions::default()));
+
+    // Same-branch OFD upgrade: 625.14.3 over 625.14.2 remains a fast direct upgrade.
+    meta.driver_version = "625.14.3".to_string();
+    assert!(is_direct_upgrade_install(&meta, &sys, &InstallOptions::default()));
+
+    // 2. Direct upgrade where pnputil /install returns 3010 must keep prior OEM until reboot AND skip extra SVC_STOP when policy flags already match.
+    let ops = VirtualOps::new_empty();
+    let (root, mut meta2, mut sys2) = make_pkg(&ops);
+    meta2.driver_version = "625.14.3".to_string();
+    sys2.current_driver_version = Some("625.14".to_string());
+    sys2.openfranken_installed_version = Some("625.14.2".to_string());
+    ops.nv_display_oems.borrow_mut().push("oem3.inf".to_string());
+    ops.reg_set_dword(r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\NVTweak", "EnableNvcplUIOnDCH", 1, RegView::Native64).unwrap();
+    ops.reg_set_dword(r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak", "EnableNvcplUIOnDCH", 1, RegView::Native64).unwrap();
+    for flag in &meta2.nvcpl_reg_startup_flags {
+        ops.reg_set_dword(&format!(r"HKLM\SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\Global\Startup\{flag}"), "", 1, RegView::Native64).unwrap();
+    }
+    ops.running_services.borrow_mut().insert("nvdisplay.containerlocalsystem".to_string());
+    *ops.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
+        if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") && args.contains(&"/install") {
+            v.oem_infs.borrow_mut().insert("oem8.inf".to_string());
+            return Ok((3010, "Published Name: oem8.inf".to_string(), false));
+        }
+        Ok((0, String::new(), false))
+    });
+
+    let mut opts = InstallOptions::default();
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    let rep = run_install_with_ops(&ops, &root, &meta2, &sys2, &opts, |_, _| {}, |_| {})
+        .expect("3010 upgrade should succeed");
+    assert!(rep.reboot_required);
+    let tr = ops.trace.borrow();
+    // Should NOT have run /delete-driver on oem3.inf while 3010 reboot is pending
+    assert!(!tr.iter().any(|l| l.contains("/delete-driver") && l.contains("oem3.inf")), "{tr:?}");
+    // Only pre-stage SVC_STOP (no duplicate Step 6 SVC_STOP when policy flags already equalled 1)
+    assert_eq!(tr.iter().filter(|l| *l == "SVC_STOP NVDisplay.ContainerLocalSystem").count(), 1, "{tr:?}");
+    drop(tr);
+
+    // 3. Positive branch: if policy flags were missing when container was running (e.g. PnP auto-started container on official->OFD upgrade), Step 6 MUST stop container before applying flags.
+    let ops_pol = VirtualOps::new_empty();
+    let (root3, mut meta3, mut sys3) = make_pkg(&ops_pol);
+    meta3.driver_version = "625.14.3".to_string();
+    sys3.current_driver_version = Some("625.14".to_string());
+    sys3.openfranken_installed_version = Some("625.14.2".to_string());
+    ops_pol.nv_display_oems.borrow_mut().push("oem3.inf".to_string());
+    for f in &meta3.display_verify_files {
+        ops_pol.seed_file(&ops_pol.system_directory().join(f), b"verified");
+    }
+    *ops_pol.active_nv_version.borrow_mut() = Some("625.14.3".to_string());
+    *ops_pol.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
+        if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") && args.contains(&"/install") {
+            v.running_services.borrow_mut().insert("nvdisplay.containerlocalsystem".to_string());
+        }
+        Ok((0, String::new(), false))
+    });
+    run_install_with_ops(&ops_pol, &root3, &meta3, &sys3, &opts, |_, _| {}, |_| {})
+        .expect("upgrade with PnP auto-started container should succeed");
+    assert_eq!(
+        ops_pol.trace.borrow().iter().filter(|l| *l == "SVC_STOP NVDisplay.ContainerLocalSystem").count(),
+        2,
+        "expected Step 1 + Step 6 SVC_STOP when policy changed while PnP restarted container: {:?}",
+        ops_pol.trace.borrow()
+    );
+}
+
+#[test]
+fn direct_upgrade_rollback_rebinds_prior_oem_and_removes_nvcpl_shortcuts() {
+    let ops = VirtualOps::new_empty();
+    let (root, mut meta, mut sys) = make_pkg(&ops);
+    meta.driver_version = "625.14".to_string();
+    sys.current_driver_version = Some("621.40".to_string());
+    sys.openfranken_installed_version = Some("621.40".to_string());
+    sys.foreign_nvidia_detected = false;
+
+    let prior_inf = Path::new(r"C:\Windows\INF\oem3.inf");
+    let prior_store_inf = Path::new(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_prior\nv_dispi.inf");
+    ops.seed_file(prior_inf, b"[Version]\r\nProvider=NVIDIA\r\n");
+    ops.seed_file(prior_store_inf, b"[Version]\r\nProvider=NVIDIA\r\n");
+    ops.driver_store_infs
+        .borrow_mut()
+        .insert(r"c:\windows\inf\oem3.inf".to_string(), prior_store_inf.to_path_buf());
+    ops.nv_display_oems.borrow_mut().push("oem3.inf".to_string());
+    ops.oem_infs.borrow_mut().insert("oem3.inf".to_string());
+    for f in &meta.display_verify_files {
+        ops.seed_file(&ops.system_directory().join(f), b"verified");
+    }
+    *ops.active_nv_version.borrow_mut() = Some("621.40".to_string());
+
+    ops.seed_file(&root.join("Display.NVCPL").join("nvcplui.exe"), b"NEW_NVCPL_EXE");
+    *ops.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
+        if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe")
+            && args.contains(&"/add-driver")
+            && args.contains(&"/install")
+            && !args.iter().any(|a| a.to_ascii_lowercase().contains("filerepository"))
+            && args.iter().any(|a| a.contains("nv_dispi.inf"))
+        {
+            v.oem_infs.borrow_mut().insert("oem9.inf".to_string());
+            *v.active_nv_version.borrow_mut() = Some("625.14".to_string());
+            return Ok((0, "Published Name: oem9.inf".to_string(), false));
+        }
+        Ok((0, String::new(), false))
+    });
+    // Fail Step 10 ARP copy (remove cur_exe) so direct-upgrade + NVCPL shortcuts roll back cleanly.
+    ops.remove_file(&ops.cur_exe).unwrap();
+
+    let mut opts = InstallOptions::default();
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    let _ = run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect_err("Step 10 failure should roll back direct upgrade");
+
+    let desktop_lnk = Path::new(r"C:\Users\Public\Desktop\NVIDIA Control Panel.lnk");
+    let start_lnk = Path::new(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\NVIDIA Corporation\NVIDIA Control Panel.lnk");
+    assert!(!ops.path_is_file(desktop_lnk), "new NVCPL Desktop shortcut must be removed on rollback");
+    assert!(!ops.path_is_file(start_lnk), "new NVCPL Start Menu shortcut must be removed on rollback");
+
+    let tr = ops.trace.borrow();
+    assert!(
+        tr.iter().any(|l| l.contains("/delete-driver") && l.contains("oem9.inf")),
+        "expected new staged INF oem9.inf rollback delete: {tr:?}"
+    );
+    assert!(
+        tr.iter().any(|l| {
+            l.contains("/add-driver")
+                && l.contains("nv_dispi.inf_amd64_prior")
+                && l.contains("/install")
+        }),
+        "expected prior DriverStore FileRepository INF to be re-bound on direct-upgrade rollback: {tr:?}"
+    );
+}
+
+#[test]
+fn physx_early_vcpp_prevalidates_before_legacy_msi_uninstall_and_preserves_hkcu_cuda() {
+    let ops = VirtualOps::new_empty();
+    let (root, mut meta, mut sys) = make_pkg(&ops);
+    meta.official_arp_prefix = "{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}_".to_string();
+    sys.vc_x64_ok = false;
+
+    // Seed HKCU CUDA + TensorRT ARP + fake legacy PhysX MSI that must stay untouched if PhysX payload is invalid.
+    ops.reg_ensure_key(r"HKCU\SOFTWARE\NVIDIA Corporation\Global\CUDA\v12.8", RegView::Native64).unwrap();
+    ops.reg_ensure_key(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}_TensorRT_10",
+        RegView::Native64,
+    ).unwrap();
+    ops.reg_set_string(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{C40CFCD4-C757-4139-A4DA-7CB51A8DBF80}",
+        "DisplayName",
+        "NVIDIA PhysX System Software",
+        RegView::Wow32,
+    ).unwrap();
+    ops.seed_file(
+        &root.join("PhysX").join("physx_manifest.json"),
+        br#"{"version":"9.23","upgrade_codes":["{C40CFCD4-C757-4139-A4DA-7CB51A8DBF80}"],"copy_files":[{"source":"PhysXCore.dll","target":"PhysXCore.dll"}],"confirm_files":["PhysXCore.dll"],"registries":[],"path_add":""}"#,
+    );
+    // Intentionally omit PhysXCore.dll so validate_physx_inputs fails BEFORE legacy MSI uninstall.
+
+    let mut opts = InstallOptions::default();
+    opts.clean_install = true;
+    opts.install_hdaudio = false;
+    opts.install_nvcpl = false;
+    let err = run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect_err("missing PhysXCore.dll must abort install");
+    assert!(err.contains("PhysXCore.dll"), "unexpected error: {err}");
+
+    let tr = ops.trace.borrow();
+    assert!(
+        !tr.iter().any(|l| l.contains("msiexec.exe")),
+        "legacy PhysX MSI must NOT be uninstalled when PhysX payload validation fails: {tr:?}"
+    );
+    assert!(ops.reg_key_exists(r"HKCU\SOFTWARE\NVIDIA Corporation\Global\CUDA\v12.8", RegView::Native64));
+    assert!(ops.reg_key_exists(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{B2FE1952-0186-46C3-BAEC-A80AA35AC5B8}_TensorRT_10",
+        RegView::Native64
+    ));
+}
+
+#[test]
+fn clean_late_component_failure_preserves_verified_display_driver() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    ops.nv_display_oems.borrow_mut().push("oem3.inf".to_string());
+    ops.oem_infs.borrow_mut().insert("oem3.inf".to_string());
+    ops.seed_file(&ops.windows_inf_dir().join("oem3.inf"), b"nv_dispi");
+    ops.seed_file(&root.join("Display.NVCPL").join("nvcplui.exe"), b"NEW_CPL");
+    // Fail Step 10 ARP copy AFTER --clean already purged old oem3.inf with no backup.
+    ops.remove_file(&ops.cur_exe).unwrap();
+
+    let mut opts = InstallOptions::default();
+    opts.clean_install = true;
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    let err = run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect_err("Step 10 failure must still return Err");
+    assert!(!err.is_empty());
+
+    let tr = ops.trace.borrow();
+    assert!(
+        tr.iter().any(|l| l.contains("/delete-driver") && l.contains("oem3.inf")),
+        "expected prior oem3.inf to be deleted during --clean purge: {tr:?}"
+    );
+    assert!(
+        !tr.iter().any(|l| l.contains("/delete-driver") && l.contains("oem99.inf")),
+        "newly confirmed display INF oem99.inf must NOT be deleted after --clean purge: {tr:?}"
+    );
+    assert!(ops.cert_stores.borrow().contains(&("root".to_string(), "0000000000000000000000000000000000000000".to_string())));
+}
+
+#[test]
+fn clean_no_physx_uninstalls_legacy_msi_and_clean_with_physx_runs_once() {
+    let ops_no_phx = VirtualOps::new_empty();
+    let (root1, meta1, sys1) = make_pkg(&ops_no_phx);
+    let mut opts1 = InstallOptions::default();
+    opts1.clean_install = true;
+    opts1.install_physx = false;
+    opts1.install_hdaudio = false;
+    opts1.install_nvcpl = false;
+    run_install_with_ops(&ops_no_phx, &root1, &meta1, &sys1, &opts1, |_, _| {}, |_| {})
+        .expect("--clean --no-physx should succeed");
+    let msi_calls_1 = ops_no_phx
+        .trace
+        .borrow()
+        .iter()
+        .filter(|l| l.starts_with("UNINSTALL_MSI "))
+        .count();
+    assert_eq!(msi_calls_1, 1, "--clean --no-physx must still run default PhysX MSI uninstall once");
+
+    let ops_with_phx = VirtualOps::new_empty();
+    let (root2, meta2, mut sys2) = make_pkg(&ops_with_phx);
+    sys2.vc_x64_ok = false;
+    ops_with_phx.seed_file(&root2.join("PhysX").join("PhysXCore.dll"), b"MZ");
+    ops_with_phx.seed_file(
+        &root2.join("PhysX").join("physx_manifest.json"),
+        br#"{"version":"9.23","upgrade_codes":["{C40CFCD4-C757-4139-A4DA-7CB51A8DBF80}"],"copy_files":[{"source":"PhysXCore.dll","target":"Common\\PhysXCore.dll"}],"confirm_files":["Common\\PhysXCore.dll"],"registries":[],"path_add":""}"#,
+    );
+    let mut opts2 = InstallOptions::default();
+    opts2.clean_install = true;
+    opts2.install_physx = true;
+    opts2.install_hdaudio = false;
+    opts2.install_nvcpl = false;
+    run_install_with_ops(&ops_with_phx, &root2, &meta2, &sys2, &opts2, |_, _| {}, |_| {})
+        .expect("--clean with PhysX should succeed");
+    let msi_calls_2 = ops_with_phx
+        .trace
+        .borrow()
+        .iter()
+        .filter(|l| l.starts_with("UNINSTALL_MSI "))
+        .count();
+    assert_eq!(msi_calls_2, 1, "--clean + PhysX must NOT invoke UNINSTALL_MSI more than once");
+}
+
+#[test]
+fn nvcpl_container_start_failure_emits_warning() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    ops.active_nv_display.set(true);
+    ops.start_service_fail.set(true);
+    let mut opts = InstallOptions::default();
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    opts.install_nvpi = false;
+    let rep = run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect("container start warning must not abort install");
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("NVDisplay.ContainerLocalSystem")),
+        "expected container start warning in InstallReport: {:?}",
+        rep.warnings
+    );
+}
+
+#[test]
+fn clean_install_with_hdaudio_scans_phantoms_once_and_nvcpl_empty_list_requires_nvcplui() {
+    let ops = VirtualOps::new_empty();
+    let (root, mut meta, sys) = make_pkg(&ops);
+    ops.active_nv_display.set(true);
+    let mut opts = InstallOptions::default();
+    opts.clean_install = true;
+    opts.install_physx = false;
+    opts.install_nvpi = false;
+    opts.install_hdaudio = true;
+    run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect("--clean + HDAudio should succeed");
+    let phantom_calls = ops.trace.borrow().iter().filter(|l| l.as_str() == "RM_PHANTOMS").count();
+    assert_eq!(phantom_calls, 1, "--clean + HDAudio must NOT call RM_PHANTOMS twice");
+
+    meta.nvcpl_required_files.clear();
+    let ops_miss = VirtualOps::new_empty();
+    let (root_m, _, _) = make_pkg(&ops_miss);
+    let _ = ops_miss.remove_file(&root_m.join("Display.NVCPL").join("nvcplui.exe"));
+    let err = validate_nvcpl_required_files(&ops_miss, &root_m.join("Display.NVCPL"), &meta)
+        .expect_err("empty nvcpl_required_files must still require nvcplui.exe");
+    assert!(err.contains("nvcplui.exe"), "unexpected error: {err}");
 }

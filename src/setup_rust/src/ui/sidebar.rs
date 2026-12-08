@@ -533,11 +533,11 @@ pub(super) unsafe fn draw_stage_block(hdc: HDC, st: &AppState, sb_w: i32, stage_
     const SHOCK_DECAY_MS: u64 = 600;
     let y0 = stage_rc.top;
     let box_h = stage_rc.h();
-    let (cur_idx, prog) = if st.unpack_active && st.error_text.is_none() && !st.started_in_uninstall {
+    let (cur_idx, prog) = if st.unpack_active && st.error_text.is_none() && st.unpack_error.is_none() && !st.started_in_uninstall {
         (6, (st.unpack_pct.min(100) as f64) / 100.0)
     } else {
         (
-            screen_to_word_idx(st.screen, st.error_text.is_some()),
+            screen_to_word_idx(st.screen, st.error_text.is_some() || st.unpack_error.is_some()),
             (st.progress.min(100) as f64) / 100.0,
         )
     };
@@ -1011,13 +1011,14 @@ pub(super) unsafe fn paint_crt_panel(hdc: HDC, st: &mut AppState, sb_w: i32, ch:
             if st.unpack_error.is_some() {
                 draw_shatterable_line(hdc, st, 106, cx0, status_y, st.s(16), "> UNPACK ERR!", f_log, rgb(226, 68, 74), cx1);
             } else if st.unpack_active || !st.unpack_all_done {
+                let done_b = st.unpack_done_bytes.min(st.unpack_total_bytes);
                 let msg = if st.unpack_total_bytes >= 1024 * 1024 * 1024 {
-                    let done_g = (st.unpack_done_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                    let done_g = (done_b as f64) / (1024.0 * 1024.0 * 1024.0);
                     let tot_g = (st.unpack_total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
                     let unit = tr("ГБ", "GB");
                     format!("> UNPACK: {}% ({done_g:.1}/{tot_g:.1} {unit})", st.unpack_pct)
                 } else {
-                    let done_m = st.unpack_done_bytes / (1024 * 1024);
+                    let done_m = done_b / (1024 * 1024);
                     let tot_m = (st.unpack_total_bytes / (1024 * 1024)).max(1);
                     let unit = tr("МБ", "MB");
                     format!("> UNPACK: {}% ({done_m}/{tot_m} {unit})", st.unpack_pct)

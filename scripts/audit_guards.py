@@ -8,33 +8,21 @@ import xml.etree.ElementTree as ET
 import inf_utils
 import inject as inf_inject
 import nvcpl_pkg
+import physx_pkg
 
 
-def _classify_nvi_manifest(rel_path, profile):
-    """Return ('executed', whitelist_set), ('skipped', None), or ('unlisted', None)."""
-    kp = profile.get("known_phases", {})
-    norm = rel_path.replace("\\", "/")
-    norm_l = norm.lower()
-    if norm_l in ("display.driver/displaydriver.nvi", "physx/physx.nvi"):
-        return "skipped", None
-    top = norm_l.split("/", 1)[0]
-    stem = os.path.splitext(os.path.basename(norm))[0]
-    stem_l = stem.lower()
+_STANDARD_NON_EXEC_NVIS = {
+    "display.driver/displaydriver.nvi",
+    "hdaudio/hdaudio.nvi",
+    "ppc/usbc.nvi",
+}
 
-    for key, vals in kp.items():
-        if key.lower() == stem_l:
-            return "executed", set(vals)
-    mapped_key = None
-    if top == "msvcrt" and stem_l.startswith("msvcruntime"):
-        mapped_key = "msvcrt"
-    elif top == "ppc" and stem_l == "usbc":
-        mapped_key = "ppc"
-    if mapped_key:
-        for key, vals in kp.items():
-            if key.lower() == mapped_key:
-                return "executed", set(vals)
 
-    return "unlisted", None
+def _is_expected_nvi_manifest(rel_path):
+    norm_l = rel_path.replace("\\", "/").lower()
+    if norm_l in _STANDARD_NON_EXEC_NVIS or norm_l == "physx/physx.nvi":
+        return True
+    return norm_l.startswith("msvcrt/msvcruntime") and norm_l.endswith(".nvi")
 
 
 def iter_kept_nvi_manifests(unpack_dir, profile):
@@ -61,41 +49,31 @@ def iter_kept_nvi_manifests(unpack_dir, profile):
 
 
 def check_nvi_phases_guard(unpack_dir, profile, verbose=False):
-    """Audit kept/translated .nvi manifests for unknown phases or unexpected .nvi files (skipping deleted DisplayDriver.nvi)."""
+    """Audit kept `.nvi` manifests: validate executable `PhysX.nvi` and flag unexpected `.nvi` files."""
     scanned_paths = iter_kept_nvi_manifests(unpack_dir, profile)
 
     unknown_total = []
     checked_count = 0
     for path, label in scanned_paths:
-        kind, known = _classify_nvi_manifest(label, profile)
-        root = ET.parse(path).getroot()
-        phase_details = {}
-        for el in root.findall(".//phases//*"):
-            ph = el.attrib.get("phase")
-            if ph:
-                phase_details.setdefault(ph, []).append(
-                    f"<{el.tag} {' '.join(f'{k}={v!r}' for k, v in el.attrib.items() if k != 'phase')}>"
-                )
-        if kind == "skipped":
+        norm_l = label.replace("\\", "/").lower()
+        if norm_l == "physx/physx.nvi":
+            checked_count += 1
+            try:
+                physx_pkg.parse_physx_nvi(path, profile=profile, ignore_unknown=False)
+                if verbose:
+                    print(f"[+] {label}: all executable phases/elements supported.")
+            except RuntimeError as exc:
+                unknown_total.append((label, [str(exc)]))
+                print(f"[!] PHASE GUARD WARNING ({label}): {exc}")
+            continue
+        if _is_expected_nvi_manifest(label):
             if verbose:
-                print(f"[i] {label}: skipped by phase audit ({len(phase_details)} phase(s); pruned or validated elsewhere).")
+                print(f"[i] {label}: standard metadata-only NVI (phases not executed by setup_rust).")
             continue
-        checked_count += 1
-        if kind == "unlisted":
-            unknown = sorted(phase_details) or ["<unlisted-nvi-manifest>"]
-            unknown_total.append((label, unknown))
-            print(f"[!] PHASE GUARD WARNING ({label}): unexpected .nvi manifest inside kept package dir: {unknown}")
-            continue
-        unknown = sorted(set(phase_details) - known)
-        if unknown:
-            unknown_total.append((label, unknown))
-            print(f"[!] PHASE GUARD WARNING ({label}): new unknown NVI phase(s) detected: {unknown}")
-            for u in unknown:
-                print(f"    -> {u}: {' ; '.join(phase_details[u][:4])}")
-        elif verbose:
-            print(f"[+] {label}: {len(phase_details)} phase(s), all match whitelist.")
+        unknown_total.append((label, ["<unlisted-nvi-manifest>"]))
+        print(f"[!] PHASE GUARD WARNING ({label}): unexpected .nvi manifest inside kept package dir")
     if not unknown_total:
-        print(f"[+] Phase Guard passed: {checked_count} active NVI manifest(s) verified cleanly.")
+        print(f"[+] Phase Guard passed: {checked_count} executable NVI manifest(s) verified cleanly.")
     return unknown_total
 
 
@@ -115,6 +93,36 @@ def list_container_plugins(unpack_dir):
                         rel = rel[:-1] + "e"
                     out.append(rel)
     return sorted(out)
+
+
+def find_unexpected_container_plugins(kept_plugins, profile):
+    """Return kept Display.NvContainer plugins whose basename is outside prune.expected_container_plugins."""
+    expected_raw = profile.get("prune", {}).get("expected_container_plugins", [])
+    if not expected_raw:
+        return []
+    expected_set = {x.lower() for x in expected_raw}
+    return [rel for rel in kept_plugins if os.path.basename(rel).lower() not in expected_set]
+
+
+def find_unknown_archive_top_dirs(top_dirs, profile):
+    """Return (stripped_top, new_unknown_top) comparing `top_dirs` against keep_top_dirs + known_nv_bloat_top."""
+    prune_cfg = profile.get("prune", {})
+    keep_top = {x.lower() for x in prune_cfg.get("keep_top_dirs", [])}
+    known_bloat = {
+        x.lower()
+        for x in prune_cfg.get(
+            "known_nv_bloat_top",
+            [
+                "nvi2", "nvapp", "nvapp.messagebus", "nvbackend", "nvcontainer", "nvcpl",
+                "nvdlisr", "nvpcf", "nvtelemetry", "nvvad", "frameviewsdk", "shadowplay",
+                "display.optimus", "display.update", "update.core",
+            ],
+        )
+    }
+    sorted_top = sorted(top_dirs or [])
+    stripped_top = sorted(d for d in sorted_top if keep_top and d.lower() not in keep_top)
+    new_unknown_top = sorted(d for d in stripped_top if d.lower() not in known_bloat)
+    return stripped_top, new_unknown_top
 
 
 def check_container_plugins_guard(unpack_dir, profile, verbose=False):
@@ -142,9 +150,9 @@ def parse_msvcrt_metadata(unpack_dir, profile):
     if not nvi_files:
         return vcpp_ver, min_bld, x64_exe, x86_exe
 
+    roots_to_scan = [ET.parse(nf).getroot() for nf in nvi_files]
     root = None
-    for nf in nvi_files:
-        cand_root = ET.parse(nf).getroot()
+    for cand_root in roots_to_scan:
         if any(
             tag.attrib.get("name") == "MSVCRTVersion"
             for tag in cand_root.findall(".//properties/string") + cand_root.findall(".//strings/string")
@@ -152,7 +160,7 @@ def parse_msvcrt_metadata(unpack_dir, profile):
             root = cand_root
             break
     if root is None:
-        root = ET.parse(nvi_files[0]).getroot()
+        root = roots_to_scan[0]
     for tag in root.findall(".//properties/string") + root.findall(".//strings/string"):
         if tag.attrib.get("name") == "MSVCRTVersion" and "value" in tag.attrib:
             raw = tag.attrib["value"].strip()
@@ -164,15 +172,16 @@ def parse_msvcrt_metadata(unpack_dir, profile):
 
     parsed_x64 = None
     parsed_x86 = None
-    for exe_el in root.findall(".//phases//exe"):
-        ph = exe_el.attrib.get("phase", "").lower()
-        nm = exe_el.attrib.get("name", "").strip()
-        if not nm:
-            continue
-        if "x64" in ph and "repair" not in ph:
-            parsed_x64 = nm
-        elif "x86" in ph and "repair" not in ph:
-            parsed_x86 = nm
+    for r in roots_to_scan:
+        for exe_el in r.findall(".//phases//exe"):
+            ph = exe_el.attrib.get("phase", "").lower()
+            nm = exe_el.attrib.get("name", "").strip()
+            if not nm or "repair" in ph:
+                continue
+            if "x64" in ph or "amd64" in ph:
+                parsed_x64 = parsed_x64 or nm
+            elif "x86" in ph:
+                parsed_x86 = parsed_x86 or nm
 
     if parsed_x64 is not None or parsed_x86 is not None:
         x64_exe = parsed_x64 or ""
@@ -205,14 +214,14 @@ def find_mutant_oem_collisions(driver_dir, mutant_hwids, display_inf="nv_dispi.i
     return collisions
 
 
-def run_driver_audit(unpack_dir, repo_dir, orig_exe, profile, display_inf="nv_dispi.inf"):
+def run_driver_audit(unpack_dir, repo_dir, orig_exe, profile, display_inf="nv_dispi.inf", archive_top_dirs=None):
     """Run non-destructive pre-flight audit for future NVIDIA driver compatibility."""
     print("\n" + "=" * 75)
     print(" OpenFrankenDriver v2 - Driver Package Audit (--audit-only)")
     print("=" * 75)
 
     target_inf = os.path.join(unpack_dir, "Display.Driver", display_inf)
-    inf_rep = inf_inject.inject(target_inf, dry_run=True)
+    inf_rep = inf_inject.inject(target_inf, dry_run=True, profile=profile, allow_partial_os_skip=True)
 
     unknown_phases = check_nvi_phases_guard(unpack_dir, profile, verbose=True)
 
@@ -238,10 +247,34 @@ def run_driver_audit(unpack_dir, repo_dir, orig_exe, profile, display_inf="nv_di
     else:
         print("[!] NVCPL AppX NOT found under Display.Driver/NVCPL/")
 
+    if inf_rep.get("skipped_optional_templates"):
+        print(f"[i] Optional legacy GPU template(s) skipped (not in driver INF): {inf_rep['skipped_optional_templates']}")
     if inf_rep.get("partial_build_skips"):
         print(f"[!] ALERT: Mutant template(s) unmapped in OS build table(s): {inf_rep['partial_build_skips']}")
+    degraded_donors = {
+        k: v for k, v in (inf_rep.get("donor_modes") or {}).items()
+        if not str(v).startswith("exact")
+    }
+    if degraded_donors:
+        print(f"[i] INF donor match fallback summary: {degraded_donors}")
+    drv_dir_audit = os.path.join(unpack_dir, "Display.Driver")
+    extra_disp_infs = sorted(
+        fn for fn in os.listdir(drv_dir_audit)
+        if fn.lower().startswith("nv_disp") and fn.lower().endswith(".inf")
+        and fn.lower() not in {display_inf.lower(), "nv_dispwi.inf"}
+    )
+    if extra_disp_infs:
+        print(f"[i] Extra Display.Driver/nv_disp*.inf files detected: {extra_disp_infs}")
 
     kept_plugins = check_container_plugins_guard(unpack_dir, profile, verbose=True)
+    unexpected_plugins = find_unexpected_container_plugins(kept_plugins, profile)
+    if unexpected_plugins:
+        print(f"[!] ALERT: Unexpected Display.NvContainer plugin(s) kept (not in expected list): {unexpected_plugins}")
+    strip_plug_names = {x.lower() for x in profile.get("prune", {}).get("strip_container_plugins", [])}
+    all_plugs = list_container_plugins(unpack_dir)
+    stripped_plugins = [rel for rel in all_plugs if os.path.basename(rel).lower() in strip_plug_names]
+    if stripped_plugins:
+        print(f"[+] Display.NvContainer plugins stripped ({len(stripped_plugins)}): {stripped_plugins}")
 
     collisions = find_mutant_oem_collisions(
         os.path.join(unpack_dir, "Display.Driver"),
@@ -255,13 +288,20 @@ def run_driver_audit(unpack_dir, repo_dir, orig_exe, profile, display_inf="nv_di
     else:
         print("[+] Zero mutant HWID collisions inside laptop OEM INFs.")
 
+    if archive_top_dirs is not None:
+        top_dirs = sorted(archive_top_dirs)
+    else:
+        top_dirs = sorted(e for e in os.listdir(unpack_dir) if os.path.isdir(os.path.join(unpack_dir, e)))
+    stripped_top, new_unknown_top = find_unknown_archive_top_dirs(top_dirs, profile)
     keep_top = {x.lower() for x in profile.get("prune", {}).get("keep_top_dirs", [])}
-    top_dirs = sorted(e for e in os.listdir(unpack_dir) if os.path.isdir(os.path.join(unpack_dir, e)))
-    stripped_top = sorted(d for d in top_dirs if keep_top and d.lower() not in keep_top)
     print(f"[+] Top-level directories ({len(top_dirs)}): kept={sorted(d for d in top_dirs if d.lower() in keep_top)}, stripped={stripped_top}")
+    if new_unknown_top:
+        print(f"[!] NEW top-level NVIDIA folder(s) outside known list (will be stripped): {new_unknown_top}")
     print("=" * 75)
     return {
         "unknown_phases": unknown_phases,
         "kept_plugins": kept_plugins,
+        "unexpected_plugins": unexpected_plugins,
         "stripped_top_dirs": stripped_top,
+        "new_unknown_top_dirs": new_unknown_top,
     }

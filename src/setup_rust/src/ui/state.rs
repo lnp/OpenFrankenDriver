@@ -344,6 +344,7 @@ impl Default for ComponentAvailability {
 }
 
 impl ComponentAvailability {
+    #[cfg(test)]
     pub(crate) fn detect(pkg_root: &std::path::Path) -> Self {
         Self::detect_with_ops(&crate::sys_ops::LiveWin32Ops, pkg_root)
     }
@@ -503,19 +504,27 @@ impl AppState {
         if !self.had_overlay_unpack {
             return false;
         }
-        let Some(ref u) = self.unpack_shared else {
+        let Some(u) = self.unpack_shared.clone() else {
             return false;
         };
+        let (want_physx, want_vcpp) = if self.screen == Screen::Components {
+            let wp = self.avail.physx && self.opts.install_physx;
+            let wv = self.avail.vcpp && self.opts.install_vcpp && !(self.sys.vc_x64_ok && self.sys.vc_x86_ok);
+            u.skip_physx.store(!wp, std::sync::atomic::Ordering::Release);
+            u.skip_vcpp.store(!wv, std::sync::atomic::Ordering::Release);
+            (wp, wv)
+        } else {
+            (
+                !u.skip_physx.load(std::sync::atomic::Ordering::Acquire),
+                !u.skip_vcpp.load(std::sync::atomic::Ordering::Acquire),
+            )
+        };
         let pct = u.progress_pct();
-        let done_b = u.bytes_done.load(std::sync::atomic::Ordering::Relaxed);
         let tot_b = u.active_total_bytes();
+        let done_b = u.bytes_done.load(std::sync::atomic::Ordering::Relaxed).min(tot_b);
         let core_done = u.core_done.load(std::sync::atomic::Ordering::Acquire);
         let all_done = u.all_done.load(std::sync::atomic::Ordering::Acquire);
-        let err_opt = if (core_done || all_done) && self.unpack_error.is_none() {
-            u.take_error()
-        } else {
-            None
-        };
+        let err_opt = u.take_error_for(want_physx, want_vcpp);
         let mut changed = false;
 
         if pct != self.unpack_pct || done_b != self.unpack_done_bytes || tot_b != self.unpack_total_bytes {
@@ -524,16 +533,24 @@ impl AppState {
             self.unpack_total_bytes = tot_b;
             changed = true;
         }
+        if err_opt.is_none() && self.unpack_error.is_some() {
+            self.unpack_error = None;
+            if self.screen == Screen::Components {
+                self.trigger_stage_morph(5, 0, now_ms);
+            }
+            changed = true;
+        }
         if let Some(err) = err_opt {
-            self.unpack_error = Some(err);
-            self.unpack_all_done = false;
-            if self.unpack_active {
+            if self.unpack_error.as_deref() != Some(err.as_str()) {
+                let from_word = if self.unpack_active { 6 } else { 0 };
+                self.unpack_error = Some(err);
+                self.unpack_all_done = false;
                 self.unpack_active = false;
                 if self.screen == Screen::Components {
-                    self.trigger_stage_morph(6, 5, now_ms);
+                    self.trigger_stage_morph(from_word, 5, now_ms);
                 }
+                return true;
             }
-            return true;
         }
 
         let finished_stage = if self.screen == Screen::Installing { core_done } else { all_done };

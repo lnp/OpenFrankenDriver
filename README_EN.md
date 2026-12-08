@@ -31,11 +31,11 @@
 
 <br>
 
-<a href="https://drive.google.com/file/d/1RhDJZRgJ7ka5-DEX22umMKV4FpNrhfwt/view?usp=sharing"><img src="assets/btn_download_en.svg" alt="Download OpenFrankenDriver 621.47 v2 Beta (Google Drive, ~912 MiB)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_half.svg" alt="Support on Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_en_half.svg" alt="Donate via YooMoney (410012971644163)" height="48"></a>
+<a href="https://disk.yandex.ru/d/Z8H0s2wQKBtYcg"><img src="assets/btn_download_en.svg" alt="Download OpenFrankenDriver 621.47 v2 (Yandex Disk, ~911 MiB)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_half.svg" alt="Support on Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_en_half.svg" alt="Donate via YooMoney (410012971644163)" height="48"></a>
 <br>
 <a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_en.svg" alt="Download OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Yandex Disk" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) on GitHub" height="48"></a>
 <br>
-<sub><em><b>v1 Stable</b> — classic proven NVI2 installer &nbsp;•&nbsp; <b>v2 Beta</b> — new fast pure-Rust installer under active testing</em></sub>
+<sub><em><b>v2</b> — primary fast native Rust installer &nbsp;•&nbsp; <b>v1</b> — classic legacy NVI2 installer</em></sub>
 
 <br><br>
 
@@ -48,7 +48,7 @@
 <a id="openfrankendriver-v2--engineering-blueprint"></a>
 
 <p align="center">
-  <img src="assets/hero_benefits_v2_en.svg" alt="OpenFrankenDriver v2 Beta — 6 Key Advantages" width="100%">
+  <img src="assets/hero_benefits_v20_en.svg" alt="OpenFrankenDriver v2 — 6 Key Advantages" width="100%">
 </p>
 
 ### Why We Replaced NVIDIA's Official Installer (`NVI2`)
@@ -65,17 +65,17 @@ NVIDIA's stock installer carries a 2000s-era COM legacy stack bundled with moder
 
 ## Quick Install
 
-1. **Download the installer** via the button above or directly from [Google Drive (~912 MiB / 956 MB)](https://drive.google.com/file/d/1RhDJZRgJ7ka5-DEX22umMKV4FpNrhfwt/view?usp=sharing).
+1. **Download the installer** via the button above or directly from <!--OFD:DL_LINK_EN-->[Yandex Disk (~911 MiB / 955 MB)](https://disk.yandex.ru/d/Z8H0s2wQKBtYcg)<!--/OFD:DL_LINK_EN-->.
 2. *(If switching from broken builds or persistent Error 43)* Run **DDU (Display Driver Uninstaller)** in Windows Safe Mode first.
-3. Launch `OpenFrankenDriver_v2_Beta_621.47.exe` *(if Windows SmartScreen prompts, click More info -> Run anyway — the package is signed with the project's local code-signing certificate; Windows `testsigning` mode is never required)*.
+3. Launch `OpenFrankenDriver_v2_621.47.exe` *(if Windows SmartScreen prompts, click More info -> Run anyway — the package is signed with the project's local code-signing certificate; Windows `testsigning` mode is never required)*.
 4. The setup window opens instantaneously (`< 50 ms`) while unpacking completes in the background (~**2–4 seconds**):
    - Select components (Display Driver + Classic Win32 Control Panel, HD Audio, PhysX, VC++ Runtime, **NVIDIA Profile Inspector v3.0.2.1** — checked by default).
-   - **Recommended when coming from official NVIDIA drivers:** check **Clean Install** (`Чистая установка`) — after validating the new INF and exporting the previous Display OEM (`pnputil /export-driver`) for rollback, it stops stock `NVIDIA App`/`NvTelemetry` services, removes their directories, old OEM INFs, and shader caches (if Windows needs a reboot to unload the previous kernel driver, setup asks once at the end).
+   - **When coming from official NVIDIA drivers**, **Clean Install** (`Чистая установка`) is checked automatically by default — after staging and validating the new INF, it stops stock `NVIDIA App`/`NvTelemetry` services, removes their directories, old OEM INFs, and shader caches while skipping the slow >2 GB export (`pnputil /export-driver` rollback backup is taken on non-clean replace/downgrade installs; if Windows needs a reboot to unload the previous kernel driver, setup offers a one-click reboot at the end).
    - **Block Windows Update driver overwrites** is enabled by default, snapshots pre-existing policies before blocking, and restores them automatically when unchecked or uninstalled.
 5. In **~1.5 minutes**, your mutant GPU initializes without Error 43, with the classic **NVIDIA Control Panel** added to your desktop context menu, Desktop, and Start Menu. The temporary unpack directory is removed automatically when setup exits (or on reboot via `MoveFileExW`).
 
 > **CLI & Logs:**
-> - Unattended install: `OpenFrankenDriver_v2_Beta_621.47.exe --silent` (`-s`, `/s`, `/q`, `--clean`, `--no-clean` / `--upgrade`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=en|ru`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>` are also supported; exits with `3010` when a reboot is required).
+> - Unattended install: `OpenFrankenDriver_v2_621.47.exe --silent` (`-s`, `/s`, `/q`, `--clean`, `--no-clean` / `--upgrade`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=en|ru`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>` are also supported; exits with `3010` when a reboot is required).
 > - Diagnostics & automation (unified `.exe` or extracted `setup.exe`): `--verify` (`OFB1` CRC32 overlay check), `--dry-run` (full virtual simulation with zero OS mutations), `--validate-package`, `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
 > - Uninstall: **Settings -> Installed apps -> OpenFrankenDriver**, or `"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` for silent uninstall).
 > - Installer logs: `%ProgramData%\OpenFrankenDriver\setup.log` (fallback `%TEMP%\OpenFrankenDriver_setup.log`, or the **`Copy log`** button in setup UI). See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) *(documentation in `docs/` is currently in Russian)*.
@@ -137,9 +137,9 @@ You can build OpenFrankenDriver v2 cleanly from any official NVIDIA DCH WHQL ins
    - Injects <!--OFD:MUTANT_GPUS_EN-->**70 mutant GPU entries**<!--/OFD:MUTANT_GPUS_EN--> from [`data/devices.json`](data/devices.json) with dynamic INF `SectionXXX` resolution (5- & 6-digit OS sections such as `17134` / `26200`) and Code 43 bypass (`RM1457588=1`);
    - Runs **NVI Phase Guard** across official `.nvi` manifests and builds a declarative `PhysX\physx_manifest.json`;
    - Extracts the standalone Win32 Control Panel (`nvcplui.exe`) from `Display.Driver\NVCPL\*.appx|*.msix|*.msixbundle|*.appxbundle`;
-   - Prunes dead NVI2 remnants (`DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), telemetry (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`), laptop OEM INFs (stripped by default; pass `--keep-oem-infs` to retain them), and **~610–640 MiB** of Linux/WSL2 GPU libraries (`*.so`, `nvidia-smi` ELF) inside `Display.Driver` cleanly from all INFs (pass `--keep-wsl` if you need WSL2 GPU compute);
+   - Prunes dead NVI2 remnants (`DisplayDriverExt.dll`, `DisplayDriverExt64.dll`), telemetry (`NvTelemetry64.dll`, `_nvtopps.dll`, `_DisplayDriverRAS.dll`, `nvprofileupdaterplugin.dll`, `_NvGSTPlugin.dll`), laptop OEM INFs (stripped by default; pass `--keep-oem-infs` to retain them), and **~610–640 MiB** of Linux/WSL2 GPU libraries (`*.so`, `nvidia-smi` ELF) inside `Display.Driver` cleanly from all INFs (pass `--keep-wsl` if you need WSL2 GPU compute);
    - Compiles and signs `nv_disp.cat` (`CatalogVersion=2`, `SHA256`) with an RFC3161 timestamp (or honest offline Authenticode when `--offline` is set);
-   - Compiles and signs clean [`src/setup_rust`](src/setup_rust) (bundling signed `uninstaller.exe` in bootstrap, with the embedded V12 unpacking animation screen, content-hash cache `build_cache/engine/<hash>/` + `--prebuilt-engine`), trims `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, bundles NVPI, runs pre-pack **Smoke Checks** (including WDK `infverif.exe` and dangling `AddReg`/`Services`/`RegisterDlls` validation across all package INFs), packs the `OFB1` (`Brotli q=7`) overlay onto unsigned `setup.exe`, and verifies signatures via `signtool verify /pa`.
+   - Compiles and signs clean [`src/setup_rust`](src/setup_rust) (bundling signed `uninstaller.exe` in the package, with the embedded V12 unpacking animation screen, content-hash cache `build_cache/engine/<hash>/` + `--prebuilt-engine`), trims `NVI2` / `NvApp` / `NvTelemetry` / `ShadowPlay` / `FrameViewSDK`, bundles NVPI, runs pre-pack **Smoke Checks** (including WDK `infverif.exe` and dangling `AddReg`/`Services`/`RegisterDlls` validation across all package INFs), packs the `OFB1` (`Brotli q=7`) overlay onto unsigned `setup.exe`, and verifies signatures via `signtool verify /pa`.
 
 ---
 

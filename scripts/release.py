@@ -80,9 +80,10 @@ def run_release(args, repo_dir=REPO_ROOT):
         raise FileNotFoundError(f"Signing PFX specified via --pfx not found: {args.pfx}")
     if not getattr(args, "no_headless_smoke", False):
         smoke_check.ensure_admin_for_headless()
-    sz_pre = inf_utils.find_seven_zip(getattr(args, "seven_zip", None))
-    if not sz_pre:
-        raise RuntimeError("7z.exe not found; pass --seven-zip.")
+    if not unpacked_dir:
+        sz_pre = inf_utils.find_seven_zip(getattr(args, "seven_zip", None))
+        if not sz_pre:
+            raise RuntimeError("7z.exe not found; pass --seven-zip.")
 
     py = sys.executable
     cargo_manifest = os.path.join(repo_dir, "src", "Cargo.toml")
@@ -91,7 +92,7 @@ def run_release(args, repo_dir=REPO_ROOT):
     rust_already_tested = (
         not force_rust_tests
         and not getattr(args, "prebuilt_engine", None)
-        and rust_build.are_engines_cached_and_tested(repo_dir, cache_dir=resolved_cache)
+        and rust_build.is_engine_cached_and_tested(repo_dir, cache_dir=resolved_cache)
     )
 
     if not args.skip_tests:
@@ -113,88 +114,94 @@ def run_release(args, repo_dir=REPO_ROOT):
             cwd=repo_dir,
         )
 
-    build_args = argparse.Namespace(
-        nvidia_exe=os.path.abspath(nvidia_exe) if nvidia_exe else None,
-        unpacked_dir=os.path.abspath(unpacked_dir) if unpacked_dir else None,
-        output=os.path.abspath(args.output) if args.output else None,
-        work_dir=getattr(args, "work_dir", None),
-        cache_dir=getattr(args, "cache_dir", None),
-        offline=bool(getattr(args, "offline", False)),
-        audit_only=False,
-        pfx=args.pfx,
-        pfx_pass=args.pfx_pass,
-        seven_zip=getattr(args, "seven_zip", None),
-        signtool=getattr(args, "signtool", None),
-        makecat=getattr(args, "makecat", None),
-        infverif=getattr(args, "infverif", None),
-        ignore_phase_guard=bool(getattr(args, "ignore_phase_guard", False)),
-        keep_wsl=bool(getattr(args, "keep_wsl", False)),
-        keep_oem_infs=bool(getattr(args, "keep_oem_infs", False)),
-        sync_docs=False,
-        prebuilt_engine=getattr(args, "prebuilt_engine", None),
-        rebuild_engine=bool(getattr(args, "rebuild_engine", False)),
-        keep_work=bool(getattr(args, "keep_work", False)),
-    )
+    build_args = argparse.Namespace(**vars(args))
+    build_args.nvidia_exe = os.path.abspath(nvidia_exe) if nvidia_exe else None
+    build_args.unpacked_dir = os.path.abspath(unpacked_dir) if unpacked_dir else None
+    build_args.output = os.path.abspath(args.output) if getattr(args, "output", None) else None
+    build_args.audit_only = False
+    build_args.sync_docs = False
+    build_args.pfx_pass = getattr(args, "pfx_pass", None) if getattr(args, "pfx_pass", None) is not None else "1234"
+    build_args.offline = bool(getattr(args, "offline", False))
+    build_args.ignore_phase_guard = bool(getattr(args, "ignore_phase_guard", False))
+    build_args.keep_wsl = bool(getattr(args, "keep_wsl", False))
+    build_args.keep_oem_infs = bool(getattr(args, "keep_oem_infs", False))
+    build_args.rebuild_engine = bool(getattr(args, "rebuild_engine", False))
+    build_args.keep_work = bool(getattr(args, "keep_work", False))
+    def _verify_built_artifact(res, pkg_dir=None):
+        artifact_exe = res["output_exe"]
+        artifact_meta = res["pkg_meta"]
+
+        print("\n==> [4/4] Verifying OFB1 overlay, Brotli TOC integrity & payload index")
+        ov = rust_build.verify_sfx_overlay_structure(artifact_exe)
+        print(f"    overlay archive_offset={ov['archive_offset']}")
+        toc_info = ofb_pack.inspect_ofb(artifact_exe, offset=ov["archive_offset"])
+        paths_in_ofb = toc_info["paths_lower"]
+        disp_inf = str(artifact_meta.get("display_inf", "nv_dispi.inf")).lower()
+        cat_file = str(artifact_meta.get("catalog_file", "nv_disp.cat")).lower()
+        nvcpl_req = [f"display.nvcpl/{str(fn).lower()}" for fn in artifact_meta.get("nvcpl_required_files", ["nvcplui.exe"])]
+        req_entries = [
+            "uninstaller.exe",
+            "showcase/package_meta.json",
+            f"display.driver/{disp_inf}",
+            f"display.driver/{cat_file}",
+            "frankendriver/frankendriver.cer",
+            *nvcpl_req,
+        ]
+        if str(artifact_meta.get("physx_version", "")).strip():
+            req_entries.append("physx/physx_manifest.json")
+        for req_entry in req_entries:
+            if req_entry not in paths_in_ofb:
+                raise RuntimeError(f"OFB1 archive TOC missing required entry: {req_entry}")
+        print(f"[+] OFB1 overlay & archive index check passed for {artifact_exe} ({len(toc_info['files'])} files, {len(toc_info['chunks'])} chunks)")
+
+        if getattr(args, "full_extract_test", False):
+            ofb_env = os.environ.copy()
+            ofb_env["OFD_TEST_EXE"] = artifact_exe
+            full_cmd = [
+                "cargo", "test",
+                "--manifest-path", cargo_manifest,
+                "--release",
+                "-p", "open_franken_setup",
+                "ofb_archive::tests::verify_real_monolithic_exe_extracts",
+            ]
+            if getattr(args, "offline", False):
+                full_cmd.append("--offline")
+            full_cmd.extend(["--", "--ignored", "--nocapture"])
+            _run_step(
+                "[+] Verifying full OFB1 archive extraction & payload integrity (--full-extract-test)",
+                full_cmd,
+                cwd=repo_dir,
+                env=ofb_env,
+            )
+
+        if not getattr(args, "no_headless_smoke", False):
+            headless_kwargs = {"built_sfx_exe": artifact_exe}
+            if pkg_dir and os.path.isdir(pkg_dir):
+                headless_kwargs["package_dir"] = pkg_dir
+                headless_kwargs["skip_overlay_check"] = True
+            if getattr(args, "cache_dir", None):
+                headless_kwargs["cache_dir"] = args.cache_dir
+            if getattr(args, "prebuilt_engine", None):
+                headless_kwargs["prebuilt_engine_dir"] = args.prebuilt_engine
+            if rust_already_tested:
+                headless_kwargs["skip_static_cli"] = True
+            smoke_check.run_local_headless(**headless_kwargs)
+
     print("\n==> [3/4] Building signed monolithic installer (in-process)")
-    build_res = build_mod.run_build(build_args, repo_dir=repo_dir)
+    build_res = build_mod.run_build(
+        build_args,
+        repo_dir=repo_dir,
+        post_build_hook=lambda res, udir: _verify_built_artifact(res, pkg_dir=udir),
+    )
     out_exe = build_res["output_exe"]
     built_ver = build_res["driver_version"]
     pkg_meta = build_res["pkg_meta"]
 
-    print("\n==> [4/4] Verifying OFB1 overlay, Brotli TOC integrity & payload index")
-    ov = rust_build.verify_sfx_overlay_structure(out_exe)
-    print(f"    overlay archive_offset={ov['archive_offset']}")
-    toc_info = ofb_pack.inspect_ofb(out_exe, offset=ov["archive_offset"])
-    paths_in_ofb = toc_info["paths_lower"]
-    disp_inf = str(pkg_meta.get("display_inf", "nv_dispi.inf")).lower()
-    cat_file = str(pkg_meta.get("catalog_file", "nv_disp.cat")).lower()
-    nvcpl_req = [f"display.nvcpl/{str(fn).lower()}" for fn in pkg_meta.get("nvcpl_required_files", ["nvcplui.exe"])]
-    req_entries = [
-        "uninstaller.exe",
-        "showcase/package_meta.json",
-        f"display.driver/{disp_inf}",
-        f"display.driver/{cat_file}",
-        "frankendriver/frankendriver.cer",
-        *nvcpl_req,
-    ]
-    if str(pkg_meta.get("physx_version", "")).strip():
-        req_entries.append("physx/physx_manifest.json")
-    for req_entry in req_entries:
-        if req_entry not in paths_in_ofb:
-            raise RuntimeError(f"OFB1 archive TOC missing required entry: {req_entry}")
-    print(f"[+] OFB1 overlay & archive index check passed for {out_exe} ({len(toc_info['files'])} files, {len(toc_info['chunks'])} chunks)")
-
-    if getattr(args, "full_extract_test", False):
-        ofb_env = os.environ.copy()
-        ofb_env["OFD_TEST_EXE"] = out_exe
-        full_cmd = [
-            "cargo", "test",
-            "--manifest-path", cargo_manifest,
-            "-p", "open_franken_setup",
-            "ofb_archive::tests::verify_real_monolithic_exe_extracts",
-        ]
-        if getattr(args, "offline", False):
-            full_cmd.append("--offline")
-        full_cmd.extend(["--", "--ignored", "--nocapture"])
-        _run_step(
-            "[+] Verifying full OFB1 archive extraction & payload integrity (--full-extract-test)",
-            full_cmd,
-            cwd=repo_dir,
-            env=ofb_env,
-        )
-
-    if not getattr(args, "no_headless_smoke", False):
-        headless_kwargs = {"built_sfx_exe": out_exe, "seven_zip": getattr(args, "seven_zip", None)}
-        if getattr(args, "cache_dir", None):
-            headless_kwargs["cache_dir"] = args.cache_dir
-        if getattr(args, "prebuilt_engine", None):
-            headless_kwargs["prebuilt_engine_dir"] = args.prebuilt_engine
-        if rust_already_tested:
-            headless_kwargs["skip_static_cli"] = True
-        smoke_check.run_local_headless(**headless_kwargs)
+    if not build_res.get("_post_build_ran"):
+        _verify_built_artifact(build_res, pkg_dir=None)
 
     if not args.skip_tests and not getattr(args, "prebuilt_engine", None) and not rust_already_tested:
-        rust_build.mark_engines_tested(repo_dir, cache_dir=resolved_cache)
+        rust_build.mark_engine_tested(repo_dir, cache_dir=resolved_cache)
 
     if getattr(args, "sync_docs", False):
         dl_url = getattr(args, "download_url", None)
@@ -233,32 +240,16 @@ def run_release(args, repo_dir=REPO_ROOT):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="OpenFrankenDriver v2 1-command release builder and verifier")
-    parser.add_argument("--nvidia-exe", help="Path to official NVIDIA DCH installer EXE")
-    parser.add_argument("--unpacked-dir", help="Pre-extracted NVIDIA driver folder (skips 7z x in build step)")
-    parser.add_argument("--output", help="Output installer EXE path (defaults to ../OpenFrankenDriver_v2_Beta_<ver>.exe)")
-    parser.add_argument("--work-dir", help="Temporary working directory for build artifacts")
-    parser.add_argument("--offline", action="store_true", help="Use offline mode for Cargo and build_cache")
-    parser.add_argument("--keep-wsl", action="store_true", help="Retain WSL2 compute libraries")
-    parser.add_argument("--keep-oem-infs", action="store_true", help="Retain laptop OEM INFs")
-    parser.add_argument("--sync-docs", action="store_true", help="Automatically update README*.md / SVG assets after build")
+    parser = argparse.ArgumentParser(
+        description="OpenFrankenDriver v2 1-command release builder and verifier",
+        parents=[build_mod.build_common_arg_parser(add_help=False)],
+    )
     parser.add_argument("--download-url", help="Optional public download URL passed to sync_release_docs when --sync-docs is set")
     parser.add_argument("--check-docs", action="store_true", help="Fail build if README*.md / SVG assets differ from this release")
-    parser.add_argument("--ignore-phase-guard", action="store_true", help="Allow unknown NVI phases or unlisted NVI manifests with warnings")
-    parser.add_argument("--pfx", help="Custom PFX signing certificate path")
-    parser.add_argument("--pfx-pass", help="PFX certificate password")
-    parser.add_argument("--seven-zip", help="Path to 7z.exe")
-    parser.add_argument("--signtool", help="Path to signtool.exe")
-    parser.add_argument("--makecat", help="Path to makecat.exe")
-    parser.add_argument("--cache-dir", help="Persistent cache dir for NVPI + compiled Rust engines")
-    parser.add_argument("--prebuilt-engine", help="Directory containing prebuilt unsigned setup.exe")
-    parser.add_argument("--rebuild-engine", action="store_true", help="Force Cargo recompilation instead of reusing engine cache")
     parser.add_argument("--force-rust-tests", action="store_true", help="Always re-run cargo test even when cached Rust engine hash is already stamped")
-    parser.add_argument("--infverif", help="Optional path to WDK infverif.exe")
     parser.add_argument("--no-headless-smoke", action="store_true", help="Skip default local headless CLI & OFB1 verification")
     parser.add_argument("--full-extract-test", action="store_true", help="Run full multi-GB OFB1 Brotli extraction test")
     parser.add_argument("--skip-tests", action="store_true", help="Skip pre-build unit tests (not recommended for releases)")
-    parser.add_argument("--keep-work", action="store_true", help="Preserve build_temp temporary directories on failure/completion")
     args = parser.parse_args(argv)
     if not args.nvidia_exe and not args.unpacked_dir:
         parser.error("either --nvidia-exe or --unpacked-dir is required")

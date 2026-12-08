@@ -319,7 +319,7 @@ fn restart_device_by_instance(instance_id: &str) -> bool {
     }
 }
 
-pub fn resolve_driver_store_location(inf_path_or_oem: &str) -> Option<PathBuf> {
+pub fn resolve_driver_store_inf_path(inf_path_or_oem: &str) -> Option<PathBuf> {
     let w = to_wide(inf_path_or_oem);
     let mut buf = [0u16; 520];
     let mut req = 0u32;
@@ -331,13 +331,18 @@ pub fn resolve_driver_store_location(inf_path_or_oem: &str) -> Option<PathBuf> {
     };
     if ok != 0 {
         let p = PathBuf::from(from_wide(&buf));
-        if let Some(parent) = p.parent() {
-            if parent.is_dir() {
-                return Some(parent.to_path_buf());
-            }
+        if p.is_file() || p.parent().is_some_and(|parent| parent.is_dir()) {
+            return Some(p);
         }
     }
     None
+}
+
+pub fn resolve_driver_store_location(inf_path_or_oem: &str) -> Option<PathBuf> {
+    resolve_driver_store_inf_path(inf_path_or_oem).and_then(|p| {
+        let parent = p.parent()?;
+        parent.is_dir().then(|| parent.to_path_buf())
+    })
 }
 
 pub fn uninstall_msi_by_upgrade_codes(upgrade_codes: &[&str]) -> bool {
@@ -404,39 +409,86 @@ pub fn read_windows_diag_info() -> (String, String, Option<u32>) {
     (format!("{build}.{ubr}"), disp, sb)
 }
 
-/// Returns `(has_active, formatted_nvidia_version)` for healthy (`Problem == 0`) PCI VEN_10DE Display GPUs
-/// (device Class == "Display", has a bound `driver_key`, and not Microsoft Basic Display Adapter).
-pub fn active_nvidia_display_state() -> (bool, Option<String>) {
-    for dev in enum_pci_nvidia_devices(true) {
-        if !dev.is_display_gpu {
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone)]
+pub(super) struct ActiveDisplayProbe {
+    pub is_display_gpu: bool,
+    pub is_display_class: bool,
+    pub driver_key_empty: bool,
+    pub healthy_prob0: bool,
+    pub inf_path_lower: String,
+    pub provider_lower: String,
+    pub driver_version: Option<String>,
+}
+
+pub(super) fn evaluate_active_nvidia_display_state(probes: &[ActiveDisplayProbe]) -> (bool, Option<String>) {
+    let mut any_active = false;
+    let mut first_ver: Option<String> = None;
+    for p in probes {
+        if !p.is_display_gpu || !p.healthy_prob0 {
             continue;
         }
-        if !(dev.is_display_class_guid || dev.class_name.trim().eq_ignore_ascii_case("Display")) || dev.driver_key.trim().is_empty() {
+        if !p.is_display_class || p.driver_key_empty {
+            return (false, None);
+        }
+        if p.inf_path_lower.contains("display.inf") || p.provider_lower.contains("microsoft") {
+            return (false, None);
+        }
+        if p.provider_lower.contains("nvidia") || (p.provider_lower.is_empty() && p.inf_path_lower.starts_with("oem")) {
+            any_active = true;
+            if first_ver.is_none() {
+                first_ver = p.driver_version.clone();
+            }
+        } else {
+            return (false, None);
+        }
+    }
+    if any_active {
+        (true, first_ver)
+    } else {
+        (false, None)
+    }
+}
+
+/// Returns `(has_active, formatted_nvidia_version)` when every healthy (`Problem == 0`) PCI VEN_10DE Display GPU
+/// (device Class == "Display", bound `driver_key`, and not Microsoft Basic Display Adapter) is bound to NVIDIA.
+pub fn active_nvidia_display_state() -> (bool, Option<String>) {
+    let mut probes = Vec::new();
+    for dev in enum_pci_nvidia_devices(true) {
+        if !dev.is_display_gpu {
             continue;
         }
         let mut st = 0u32;
         let mut prob = 0u32;
         let cr = unsafe { CM_Get_DevNode_Status(&mut st, &mut prob, dev.dev_inst, 0) };
-        if cr != 0 || prob != 0 {
-            continue;
-        }
-        let drv_reg = format!(r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{}", dev.driver_key);
-        let inf_path = reg_read_string(&drv_reg, "InfPath", RegView::Native64)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let prov = reg_read_string(&drv_reg, "ProviderName", RegView::Native64)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if inf_path.contains("display.inf") || prov.contains("microsoft") {
-            continue;
-        }
-        if inf_path.starts_with("oem") || prov.contains("nvidia") {
+        let healthy_prob0 = cr == 0 && prob == 0;
+        let is_display_class = dev.is_display_class_guid || dev.class_name.trim().eq_ignore_ascii_case("Display");
+        let driver_key_empty = dev.driver_key.trim().is_empty();
+        let (inf_path_lower, provider_lower, driver_version) = if healthy_prob0 && !driver_key_empty {
+            let drv_reg = format!(r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{}", dev.driver_key);
+            let inf = reg_read_string(&drv_reg, "InfPath", RegView::Native64)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let prov = reg_read_string(&drv_reg, "ProviderName", RegView::Native64)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             let ver = reg_read_string(&drv_reg, "DriverVersion", RegView::Native64)
                 .map(|raw| crate::gpu::format_nvidia_version(&raw));
-            return (true, ver);
-        }
+            (inf, prov, ver)
+        } else {
+            (String::new(), String::new(), None)
+        };
+        probes.push(ActiveDisplayProbe {
+            is_display_gpu: dev.is_display_gpu,
+            is_display_class,
+            driver_key_empty,
+            healthy_prob0,
+            inf_path_lower,
+            provider_lower,
+            driver_version,
+        });
     }
-    (false, None)
+    evaluate_active_nvidia_display_state(&probes)
 }
 
 /// Query CM_Get_DevNode_Status for present PCI Display VEN_10DE GPUs (excluding Audio/USB-C functions).

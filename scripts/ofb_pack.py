@@ -1,12 +1,14 @@
 """OFB1 chunked Brotli archive packer and TOC inspector for OpenFrankenDriver."""
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 
@@ -30,11 +32,7 @@ CODEC_STORE = 0
 CODEC_BROTLI = 1
 
 BOOTSTRAP_REL_PATHS = frozenset({
-    "setup.exe",
-    "uninstaller.exe",
     "showcase/package_meta.json",
-    "frankendriver/frankendriver.cer",
-    "physx/physx_manifest.json",
 })
 
 
@@ -89,30 +87,55 @@ def _encode_str(buf: bytearray, s: str):
     buf.extend(b)
 
 
-def pack_ofb(src_dir: str, out_path: str, quality: int = DEFAULT_BROTLI_QUALITY, chunk_size: int = DEFAULT_CHUNK_SIZE, max_workers: int = 16, offline: bool = False):
-    """Pack `src_dir` into an OFB1 chunked Brotli archive at `out_path` and return stats dict."""
+def pack_ofb(
+    src_dir: str,
+    out_path: str,
+    quality: int = DEFAULT_BROTLI_QUALITY,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    max_workers: int = 16,
+    offline: bool = False,
+    prefix_bytes: bytes = b"",
+):
+    """Pack `src_dir` into an OFB1 chunked Brotli archive (optionally preceded by `prefix_bytes`) and return stats dict."""
+    if chunk_size <= 0 or chunk_size > 64 * 1024 * 1024:
+        raise ValueError(f"chunk_size must be in 1..67108864 bytes, got {chunk_size}")
     if quality > 0 and _brotli is None:
         uv_exe = shutil.which("uv")
         if uv_exe:
-            cmd = [
-                uv_exe,
-                "run",
-                *(["--offline"] if offline else []),
-                "--with",
-                "brotli",
-                "python",
-                os.path.abspath(__file__),
-                src_dir,
-                out_path,
-                "--quality",
-                str(quality),
-                "--chunk-size",
-                str(chunk_size),
-                "--workers",
-                str(max_workers),
-            ]
-            subprocess.run(cmd, check=True)
-            return inspect_ofb(out_path)
+            prefix_tmp = None
+            try:
+                cmd = [
+                    uv_exe,
+                    "run",
+                    *(["--offline"] if offline else []),
+                    "--with",
+                    "brotli",
+                    "python",
+                    os.path.abspath(__file__),
+                    src_dir,
+                    out_path,
+                    "--quality",
+                    str(quality),
+                    "--chunk-size",
+                    str(chunk_size),
+                    "--workers",
+                    str(max_workers),
+                ]
+                if prefix_bytes:
+                    out_dir = os.path.dirname(os.path.abspath(out_path))
+                    os.makedirs(out_dir, exist_ok=True)
+                    fd, prefix_tmp = tempfile.mkstemp(dir=out_dir, prefix="ofd_stub_")
+                    with os.fdopen(fd, "wb") as pf:
+                        pf.write(prefix_bytes)
+                    cmd.extend(["--prefix-file", prefix_tmp])
+                subprocess.run(cmd, check=True)
+                return inspect_ofb(out_path, offset=len(prefix_bytes))
+            finally:
+                if prefix_tmp and os.path.isfile(prefix_tmp):
+                    try:
+                        os.remove(prefix_tmp)
+                    except OSError:
+                        pass
         raise RuntimeError(
             "Python module 'brotli' is required to pack OFB1 archives (install via `pip install brotli` or install `uv`)."
         )
@@ -120,87 +143,131 @@ def pack_ofb(src_dir: str, out_path: str, quality: int = DEFAULT_BROTLI_QUALITY,
     t0 = time.perf_counter()
     dirs, files = collect_entries(src_dir)
 
-    raw_chunks = []  # (group, bytes, [(file_id, file_off, chunk_off, len)])
-    for grp in (GROUP_BOOTSTRAP, GROUP_CORE, GROUP_PHYSX, GROUP_VCPP):
-        cur_buf = bytearray()
-        cur_slices = []
+    def _iter_raw_chunks():
+        idx = 0
+        for grp in (GROUP_BOOTSTRAP, GROUP_CORE, GROUP_PHYSX, GROUP_VCPP):
+            cur_buf = bytearray()
+            cur_slices = []
 
-        def flush_grp(g=grp):
-            nonlocal cur_buf, cur_slices
+            for fid, (_, full, sz, fg) in enumerate(files):
+                if fg != grp or sz == 0:
+                    continue
+                pos = 0
+                with open(full, "rb") as f:
+                    while pos < sz:
+                        space = chunk_size - len(cur_buf)
+                        if space == 0:
+                            yield idx, grp, bytes(cur_buf), cur_slices
+                            idx += 1
+                            cur_buf = bytearray()
+                            cur_slices = []
+                            space = chunk_size
+                        block = f.read(min(space, sz - pos))
+                        if not block:
+                            break
+                        coff = len(cur_buf)
+                        cur_buf.extend(block)
+                        take = len(block)
+                        cur_slices.append((fid, pos, coff, take))
+                        pos += take
+                        if len(cur_buf) >= chunk_size:
+                            yield idx, grp, bytes(cur_buf), cur_slices
+                            idx += 1
+                            cur_buf = bytearray()
+                            cur_slices = []
             if cur_slices or cur_buf:
-                raw_chunks.append((g, bytes(cur_buf), cur_slices))
-                cur_buf = bytearray()
-                cur_slices = []
-
-        for fid, (_, full, sz, fg) in enumerate(files):
-            if fg != grp or sz == 0:
-                continue
-            with open(full, "rb") as f:
-                data = f.read()
-            pos = 0
-            while pos < sz:
-                space = chunk_size - len(cur_buf)
-                if space == 0:
-                    flush_grp()
-                    space = chunk_size
-                take = min(space, sz - pos)
-                coff = len(cur_buf)
-                cur_buf.extend(data[pos : pos + take])
-                cur_slices.append((fid, pos, coff, take))
-                pos += take
-                if len(cur_buf) >= chunk_size:
-                    flush_grp()
-        flush_grp()
+                yield idx, grp, bytes(cur_buf), cur_slices
+                idx += 1
 
     def _work(item):
-        idx, (grp, raw, slices) = item
+        idx, grp, raw, slices = item
         comp, codec, ulen, raw_crc = _compress_brotli_or_store(raw, quality=quality)
         return idx, grp, comp, codec, ulen, raw_crc, slices
 
-    compressed = [None] * len(raw_chunks)
-    if len(raw_chunks) <= 1 or max_workers <= 1:
-        for item in enumerate(raw_chunks):
-            res = _work(item)
-            compressed[res[0]] = res[1:]
-    else:
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(raw_chunks))) as ex:
-            for res in ex.map(_work, enumerate(raw_chunks)):
-                compressed[res[0]] = res[1:]
+    # Bound in-flight chunks & spill compressed blocks to temp file so peak RAM stays ~250 MiB.
+    chunk_meta = {}
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(out_dir, exist_ok=True)
+    with tempfile.TemporaryFile(dir=out_dir, prefix="ofd_pack_") as tmp_data:
+        if max_workers <= 1:
+            for item in _iter_raw_chunks():
+                idx, grp, comp, codec, ulen, raw_crc, slices = _work(item)
+                tmp_data.write(comp)
+                chunk_meta[idx] = (grp, len(comp), ulen, raw_crc, codec, slices)
+        else:
+            max_in_flight = max(2, max_workers * 2)
+            with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                pending = deque()
+                chunk_iter = iter(_iter_raw_chunks())
+                exhausted = False
+                while not exhausted or pending:
+                    while not exhausted and len(pending) < max_in_flight:
+                        try:
+                            item = next(chunk_iter)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        pending.append(ex.submit(_work, item))
+                    if pending:
+                        idx, grp, comp, codec, ulen, raw_crc, slices = pending.popleft().result()
+                        tmp_data.write(comp)
+                        chunk_meta[idx] = (grp, len(comp), ulen, raw_crc, codec, slices)
 
-    toc = bytearray()
-    toc.extend(struct.pack("<I", len(dirs)))
-    for d in dirs:
-        _encode_str(toc, d)
+        toc = bytearray()
+        toc.extend(struct.pack("<I", len(dirs)))
+        for d in dirs:
+            _encode_str(toc, d)
 
-    toc.extend(struct.pack("<I", len(files)))
-    for rel, _, sz, grp in files:
-        _encode_str(toc, rel)
-        toc.extend(struct.pack("<QB", sz, grp))
+        toc.extend(struct.pack("<I", len(files)))
+        file_entries = []
+        for rel, _, sz, grp in files:
+            _encode_str(toc, rel)
+            toc.extend(struct.pack("<QB", sz, grp))
+            file_entries.append({"path": rel, "size": sz, "group": grp})
 
-    toc.extend(struct.pack("<I", len(compressed)))
-    offset = 0
-    for grp, comp, codec, ulen, raw_crc, slices in compressed:
-        clen = len(comp)
-        toc.extend(struct.pack("<QIIIBBI", offset, clen, ulen, raw_crc, codec, grp, len(slices)))
-        for fid, foff, coff, slen in slices:
-            toc.extend(struct.pack("<IQII", fid, foff, coff, slen))
-        offset += clen
+        chunk_count = len(chunk_meta)
+        toc.extend(struct.pack("<I", chunk_count))
+        chunk_entries = []
+        offset = 0
+        for idx in range(chunk_count):
+            grp, clen, ulen, raw_crc, codec, slices = chunk_meta[idx]
+            toc.extend(struct.pack("<QIIIBBI", offset, clen, ulen, raw_crc, codec, grp, len(slices)))
+            for fid, foff, coff, slen in slices:
+                toc.extend(struct.pack("<IQII", fid, foff, coff, slen))
+            chunk_entries.append({
+                "offset": offset,
+                "clen": clen,
+                "ulen": ulen,
+                "crc32": raw_crc,
+                "codec": codec,
+                "group": grp,
+                "slices": len(slices),
+            })
+            offset += clen
 
-    toc_bytes = bytes(toc)
-    toc_crc = zlib.crc32(toc_bytes) & 0xFFFFFFFF
-    total_len = OFB1_HEADER_LEN + len(toc_bytes) + offset
+        toc_bytes = bytes(toc)
+        toc_crc = zlib.crc32(toc_bytes) & 0xFFFFFFFF
+        total_len = OFB1_HEADER_LEN + len(toc_bytes) + offset
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "wb") as fout:
-        fout.write(struct.pack("<4sIIIQ", OFB1_MAGIC, OFB1_VERSION, toc_crc, len(toc_bytes), total_len))
-        fout.write(toc_bytes)
-        for _, comp, *_ in compressed:
-            fout.write(comp)
+        with open(out_path, "wb") as fout:
+            if prefix_bytes:
+                fout.write(prefix_bytes)
+            fout.write(struct.pack("<4sIIIQ", OFB1_MAGIC, OFB1_VERSION, toc_crc, len(toc_bytes), total_len))
+            fout.write(toc_bytes)
+            tmp_data.seek(0)
+            shutil.copyfileobj(tmp_data, fout, length=4 * 1024 * 1024)
 
     elapsed = time.perf_counter() - t0
     sz_mb = os.path.getsize(out_path) / (1024 * 1024)
-    print(f"[+] Packed OFB1 archive (Brotli q={quality}, {len(compressed)} chunks): {sz_mb:.1f} MiB in {elapsed:.1f}s")
-    return inspect_ofb(out_path)
+    print(f"[+] Packed OFB1 archive (Brotli q={quality}, {chunk_count} chunks): {sz_mb:.1f} MiB in {elapsed:.1f}s")
+    return {
+        "version": OFB1_VERSION,
+        "total_len": total_len,
+        "dirs": dirs,
+        "files": file_entries,
+        "chunks": chunk_entries,
+        "paths_lower": {fe["path"].lower() for fe in file_entries},
+    }
 
 
 def inspect_ofb(file_path: str, offset: int = 0) -> dict:
@@ -284,8 +351,21 @@ def main(argv=None):
     p.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--offline", action="store_true")
+    p.add_argument("--prefix-file")
     args = p.parse_args(argv)
-    pack_ofb(args.src_dir, args.out_ofb, quality=args.quality, chunk_size=args.chunk_size, max_workers=args.workers, offline=args.offline)
+    prefix = b""
+    if args.prefix_file:
+        with open(args.prefix_file, "rb") as pf:
+            prefix = pf.read()
+    pack_ofb(
+        args.src_dir,
+        args.out_ofb,
+        quality=args.quality,
+        chunk_size=args.chunk_size,
+        max_workers=args.workers,
+        offline=args.offline,
+        prefix_bytes=prefix,
+    )
 
 
 if __name__ == "__main__":

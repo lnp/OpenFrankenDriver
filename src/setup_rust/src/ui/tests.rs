@@ -194,7 +194,7 @@ fn render_three_stage_screenshots() {
         let sys = gpu::detect_system_summary(&meta);
         let now_ms = win32::tick_count();
 
-        let mut slides = crate::slides::load_from_package(&pkg_root, 1);
+        let mut slides = crate::slides::load_from_package(1);
         if let Some(pos) = slides.iter().position(|s| s.id == "homm3") {
             slides.swap(0, pos);
         }
@@ -357,7 +357,7 @@ fn render_all_showcase_covers() {
         .unwrap_or_else(|| std::env::temp_dir().join("ofd_screenshots").join("all_covers_bmp"));
     std::fs::create_dir_all(&out_dir).expect("mkdir out_dir");
 
-    let slides = crate::slides::load_from_package(&pkg_root, 1);
+    let slides = crate::slides::load_from_package(1);
     assert_eq!(slides.len(), 17, "expected all 17 baked V12+ showcase slides");
 
     let cw = 900i32;
@@ -722,7 +722,7 @@ fn ui_renders_all_screens_to_memory_dc() {
         let meta = gpu::PackageMeta::default();
         let sys = gpu::detect_system_summary(&meta);
         let now_ms = win32::tick_count();
-        let slides = crate::slides::load_from_package(&PathBuf::from("."), 1);
+        let slides = crate::slides::load_from_package(1);
         let mut st = make_test_app_state(
             PathBuf::from("."),
             meta,
@@ -736,9 +736,20 @@ fn ui_renders_all_screens_to_memory_dc() {
 
         let cr = RECT { left: 0, top: 0, right: cw, bottom: ch };
         let px_bytes = (cw * ch * 4) as usize;
-        for (idx, screen) in [Screen::Components, Screen::Installing, Screen::Done].into_iter().enumerate() {
+        for (idx, screen) in [
+            Screen::Components,
+            Screen::Installing,
+            Screen::Done,
+            Screen::UninstallConfirm,
+            Screen::Uninstalling,
+            Screen::UninstallDone,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             st.screen = screen;
-            st.progress = if matches!(screen, Screen::Installing) { 55 } else { 100 };
+            st.progress = if matches!(screen, Screen::Installing | Screen::Uninstalling) { 55 } else { 100 };
+            st.error_text = None;
             st.hits.clear();
             fill_rect(mem, cr, COL_BG);
             paint_header(mem, &mut st, sb_w, cw);
@@ -749,6 +760,14 @@ fn ui_renders_all_screens_to_memory_dc() {
             let px = std::slice::from_raw_parts(bits_ptr as *const u8, px_bytes);
             assert!(px.iter().any(|&b| b != 0), "blank frame rendered for screen #{idx}");
         }
+        st.screen = Screen::Done;
+        st.error_text = Some("Synthetic error card render check".to_string());
+        st.hits.clear();
+        fill_rect(mem, cr, COL_BG);
+        paint_content(mem, &mut st, sb_w, cw, ch);
+        GdiFlush();
+        assert!(st.hits.iter().any(|h| h.id == HitId::BtnDoneClose), "error card should expose BtnDoneClose");
+        st.error_text = None;
 
         // Verify Boosty speech bubble + Ambush/Pounce cat poses render and register BtnBoosty hit rect
         st.cat.boosty_banner_t = 3.5;
@@ -959,7 +978,7 @@ fn showcase_drag_cache_expires_for_live_animation() {
     let meta = gpu::PackageMeta::default();
     let sys = gpu::SystemSummary::default();
     let now_ms = win32::tick_count();
-    let slides = crate::slides::load_from_package(&PathBuf::from("."), 1);
+    let slides = crate::slides::load_from_package(1);
     if slides.is_empty() {
         return;
     }
@@ -1078,4 +1097,93 @@ fn unpack_stage_word_morphs_and_renders_sidebar_cleanly() {
     assert_eq!(st.unpack_elapsed_ms, 2100);
     assert!(st.crt_stream.contains("OFB1:UNPACK_OK[2.1s]"), "got: {}", st.crt_stream);
     assert_eq!(st.crt_stream.matches("OFB1:CORE.OK").count(), 1);
+}
+
+#[test]
+fn compute_window_pos_preserves_suggested_pos_during_dpi_drag() {
+    let work = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+    let suggested = RECT { left: 1420, top: 210, right: 2320, bottom: 790 };
+    // Mid-drag first move across monitors: drag_start_pos.is_some() makes user_moved_effective = true
+    let (wx, wy) = super::compute_window_pos(work, 900, 580, Some(suggested), false, true);
+    assert_eq!((wx, wy), (1420, 210));
+    // Initial auto-center without drag/move centers inside work area
+    let (cx, cy) = super::compute_window_pos(work, 900, 580, Some(suggested), false, false);
+    assert_eq!((cx, cy), ((2560 - 900) / 2, (1440 - 580) / 2));
+}
+
+#[test]
+fn unpack_error_on_components_locks_stage_5_and_clears_when_optional_physx_unchecked() {
+    use crate::ofb_archive::{OfbFileEntry, OfbToc, UnpackShared, GROUP_CORE, GROUP_PHYSX};
+    use std::sync::atomic::Ordering;
+
+    extern "system" {
+        fn GetDC(hwnd: HWND) -> HDC;
+        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+        fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+    }
+
+    let toc = OfbToc {
+        dirs: vec![],
+        files: vec![
+            OfbFileEntry { rel_path: "Display.Driver/nv_dispi.inf".into(), size: 1000, group: GROUP_CORE },
+            OfbFileEntry { rel_path: "PhysX/physx_manifest.json".into(), size: 500, group: GROUP_PHYSX },
+        ],
+        chunks: vec![],
+    };
+    let shared = UnpackShared::from_toc(&toc);
+    let mut avail = ComponentAvailability::default();
+    avail.physx = true;
+
+    let mut st = make_test_app_state(
+        PathBuf::from("."),
+        gpu::PackageMeta::default(),
+        gpu::SystemSummary::default(),
+        avail,
+        Vec::new(),
+        1000,
+    );
+    st.opts.install_physx = true;
+    st.unpack_shared = Some(Arc::clone(&shared));
+    st.had_overlay_unpack = true;
+    st.unpack_active = false;
+    shared.core_done.store(true, Ordering::Release);
+    shared.bytes_done.store(1200, Ordering::Relaxed);
+    shared.set_group_error(GROUP_PHYSX, "corrupt physx chunk".into());
+
+    assert!(st.poll_unpack_state(1200));
+    assert_eq!(st.unpack_error.as_deref(), Some("corrupt physx chunk"));
+    assert_eq!(st.morph_to_idx, 5);
+
+    // Even after morph duration (>410ms), stage word stays at ERROR (5) and BtnInstall is disabled.
+    unsafe {
+        let scr_dc = GetDC(std::ptr::null_mut());
+        let mem = CreateCompatibleDC(scr_dc);
+        let bmp = CreateCompatibleBitmap(scr_dc, 900, 580);
+        let old = SelectObject(mem, bmp as HGDIOBJ);
+        SetBkMode(mem, TRANSPARENT);
+        st.hits.clear();
+        paint_sidebar(mem, &mut st, 284, 580);
+        super::screens::paint_content(mem, &mut st, 306, 900, 580);
+        assert!(
+            !st.hits.iter().any(|h| h.id == HitId::BtnInstall),
+            "BtnInstall must be disabled while unpack_error is active"
+        );
+
+        // Unchecking failed optional PhysX clears error, clamps bytes_done <= total, and re-enables Install.
+        st.opts.install_physx = false;
+        assert!(st.poll_unpack_state(1900));
+        assert!(st.unpack_error.is_none());
+        assert!(st.unpack_done_bytes <= st.unpack_total_bytes);
+        st.hits.clear();
+        super::screens::paint_content(mem, &mut st, 306, 900, 580);
+        assert!(
+            st.hits.iter().any(|h| h.id == HitId::BtnInstall),
+            "BtnInstall should be enabled once optional failed group is unchecked"
+        );
+
+        SelectObject(mem, old);
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), scr_dc);
+    }
 }

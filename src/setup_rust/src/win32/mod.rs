@@ -24,7 +24,7 @@ pub use devnode::{
     active_nvidia_display_state, check_and_fix_msi_interrupt_mode,
     check_nvidia_gpu_devnode_status, enum_pci_nvidia_devices, EnumDevice,
     read_windows_diag_info, remove_dangling_root_devices, remove_phantom_nvidia_devices,
-    resolve_driver_store_location, uninstall_msi_by_upgrade_codes,
+    resolve_driver_store_inf_path, resolve_driver_store_location, uninstall_msi_by_upgrade_codes,
 };
 pub use ffi::{
     CSIDL_APPDATA, CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_COMMON_PROGRAMS,
@@ -43,7 +43,7 @@ pub use registry::{
     reg_set_expand_string, reg_set_multi_sz, reg_set_string, reg_value_exists,
 };
 
-pub use ofd_core::gdi_shared::{confirm_yesno_warning_box, show_error_box};
+pub use ofd_core::gdi_shared::{confirm_yesno_warning_box, show_error_box, show_error_box_owned};
 
 /// Open an external URL without inheriting admin rights directly into a browser child when possible
 /// (Explorer delegates URL launch at desktop user integrity level).

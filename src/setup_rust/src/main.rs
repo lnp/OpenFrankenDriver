@@ -155,7 +155,10 @@ fn run_verify_installed_mode_with_ops(
     let mut errors: Vec<String> = Vec::new();
     let mut details: Vec<(&str, String)> = Vec::new();
 
-    let expected_meta = package_meta::try_load_package_meta_with_ops(ops, pkg_root);
+    let expected_meta = package_meta::try_load_package_meta_with_ops(ops, pkg_root).or_else(|_| {
+        let installed_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);
+        package_meta::try_load_package_meta_with_ops(ops, &installed_dir)
+    });
     let expected_ver = expected_meta
         .as_ref()
         .map(|m| m.driver_version.clone())
@@ -262,6 +265,26 @@ fn run_verify_installed_mode_with_ops(
     code
 }
 
+fn is_uninstaller_exe(exe_path: Option<&Path>) -> bool {
+    exe_path
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("uninstaller"))
+}
+
+fn should_probe_ofb(cli: &ofd_core::cli::CliArgs) -> bool {
+    cli.verify || cli.version || (!cli.uninstall && cli.package_dir.is_none() && !cli.verify_installed)
+}
+
+fn resolve_is_uninstall_mode(
+    cli_uninstall: bool,
+    has_ofb: bool,
+    package_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> bool {
+    cli_uninstall || (!has_ofb && package_dir.is_none() && is_uninstaller_exe(exe_path))
+}
+
 fn resolve_initial_clean_install(cli_clean: bool, cli_no_clean: bool, is_uninstall: bool, sys: &gpu::SystemSummary) -> bool {
     if cli_clean {
         true
@@ -314,13 +337,18 @@ fn main() {
         ofd_core::logging::set_custom_log_path(custom_log);
     }
 
+    if cli.help {
+        ofd_core::cli::write_console(setup_usage_text());
+        std::process::exit(0);
+    }
+
     let cur_exe_opt = std::env::current_exe().ok();
-    let probe_ofb = cli.verify || (cli.package_dir.is_none() && !cli.verify_installed);
+    let probe_ofb = should_probe_ofb(&cli);
     let ofb_meta = if probe_ofb {
         if let Some(ref cur_exe) = cur_exe_opt {
             match ofb_archive::inspect_ofb_exe(cur_exe) {
                 Ok(m) => m,
-                Err(e) if !cli.help => {
+                Err(e) => {
                     let msg = format!("{e}");
                     win32::log_line(&format!("FATAL OFB1: {msg}"));
                     write_json_report(cli.report_json.as_deref(), "ofb-error", false, 1, "", &[], &[msg.clone()]);
@@ -331,7 +359,6 @@ fn main() {
                     }
                     std::process::exit(1);
                 }
-                Err(_) => None,
             }
         } else {
             None
@@ -340,10 +367,6 @@ fn main() {
         None
     };
 
-    if cli.help {
-        ofd_core::cli::write_console(setup_usage_text());
-        std::process::exit(0);
-    }
     if cli.version {
         let pkg_ver = ofb_meta
             .as_ref()
@@ -436,7 +459,7 @@ fn main() {
         let temp_root = std::env::temp_dir().join(format!("ofd_cli_{}", std::process::id()));
         ofb_archive::cleanup_partial_unpack_dir(&temp_root);
         let skip_px = cli.no_physx || cli.uninstall;
-        let skip_vc = cli.no_vcpp || cli.uninstall;
+        let skip_vc = cli.no_vcpp || cli.uninstall || cli.dry_run;
         if let Err(e) = ofb_archive::extract_all_sync(cur_exe, meta_ofb, &toc, &temp_root, skip_px, skip_vc) {
             ofb_archive::cleanup_partial_unpack_dir(&temp_root);
             ofd_core::cli::write_console(&format!("OFB1 EXTRACT FAILED: {e}"));
@@ -459,24 +482,13 @@ fn main() {
         std::process::exit(code);
     }
 
-    let is_uninstall = cli.uninstall;
+    let is_uninstall = resolve_is_uninstall_mode(
+        cli.uninstall,
+        ofb_meta.is_some(),
+        cli.package_dir.as_deref(),
+        cur_exe_opt.as_deref(),
+    );
     let is_silent = cli.silent;
-
-    if ofb_meta.is_none()
-        && std::env::var_os("OFD_SFX_PARENT").is_none()
-        && ofd_core::logging::is_mutex_present(ofd_core::constants::SFX_MUTEX)
-    {
-        let msg = tr(
-            "Распаковщик OpenFrankenDriver уже запущен.",
-            "OpenFrankenDriver extractor is already running.",
-        );
-        win32::log_line(msg);
-        write_json_report(cli.report_json.as_deref(), "mutex-busy", false, 1, "", &[], &[msg.to_string()]);
-        if !is_silent {
-            win32::show_error_box("openfrankendriver", msg);
-        }
-        std::process::exit(1);
-    }
 
     let _instance_mutex = match win32::acquire_single_instance_mutex(ofd_core::constants::SETUP_MUTEX) {
         Ok(h) => h,
@@ -503,7 +515,7 @@ fn main() {
     }
 
     let mut ofb_rt: Option<OfbRuntime> = None;
-    if !cli.dry_run {
+    if !cli.dry_run && !is_uninstall {
         if let (Some(ref cur_exe), Some(ref meta_ofb)) = (&cur_exe_opt, &ofb_meta) {
             pkg_root = meta_ofb.install_dir.clone();
             let toc = match ofb_archive::load_toc(cur_exe, meta_ofb) {
@@ -518,6 +530,15 @@ fn main() {
                 }
             };
             let shared = ofb_archive::UnpackShared::from_toc(&toc);
+            {
+                use std::sync::atomic::Ordering;
+                if is_silent && cli.no_physx {
+                    shared.skip_physx.store(true, Ordering::Release);
+                }
+                if is_silent && cli.no_vcpp {
+                    shared.skip_vcpp.store(true, Ordering::Release);
+                }
+            }
             let created_dirs = match ofb_archive::extract_bootstrap(cur_exe, meta_ofb, &toc, &pkg_root, &shared) {
                 Ok(d) => d,
                 Err(e) => {
@@ -577,7 +598,9 @@ fn main() {
                 if !is_silent {
                     win32::show_error_box("openfrankendriver", &msg);
                 }
-                if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
+                if ofb_rt.is_some() {
+                    ofb_archive::cleanup_partial_unpack_dir(&pkg_root);
+                } else {
                     installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
                 }
                 std::process::exit(1);
@@ -628,7 +651,7 @@ fn main() {
 
     if let Some(ref rt) = ofb_rt {
         use std::sync::atomic::Ordering;
-        if is_uninstall || !opts.install_vcpp || (sys.vc_x64_ok && sys.vc_x86_ok) {
+        if is_uninstall || (is_silent && !opts.install_vcpp) || (sys.vc_x64_ok && sys.vc_x86_ok) {
             rt.shared.skip_vcpp.store(true, Ordering::Release);
         }
         if is_uninstall || (is_silent && !opts.install_physx) {
@@ -755,7 +778,7 @@ fn main() {
         };
         if has_self_ofb {
             ofb_archive::cleanup_partial_unpack_dir(&pkg_root);
-        } else if std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_none() {
+        } else {
             installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, false);
         }
         write_json_report(
@@ -788,9 +811,7 @@ fn main() {
         ui::OfbBackgroundUnpack { shared, join }
     });
 
-    let seed = win32::tick_count() ^ (std::process::id() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-    let slides = slides::load_from_package(&pkg_root, seed);
-    let code = ui::run_gui(pkg_root, meta, sys, avail, slides, is_uninstall, opts, cli.report_json.as_deref(), bg_unpack);
+    let code = ui::run_gui(pkg_root, meta, sys, avail, Vec::new(), is_uninstall, opts, cli.report_json.as_deref(), bg_unpack);
     std::process::exit(code);
 }
 
@@ -870,6 +891,17 @@ mod tests {
         *ops.active_nv_version.borrow_mut() = Some("566.36".to_string());
         assert_eq!(run_verify_installed_mode_with_ops(&ops, root, true, None), 1);
 
+        // Fallback to Program Files\OpenFrankenDriver\package_meta.json when pkg_root lacks metadata
+        let pf_meta_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);
+        ops.seed_file(
+            &pf_meta_dir.join("package_meta.json"),
+            &ops.read_bytes(&root.join("Showcase").join("package_meta.json")).unwrap(),
+        );
+        assert_eq!(run_verify_installed_mode_with_ops(&ops, Path::new(r"C:\Downloads"), true, None), 1);
+        *ops.active_nv_version.borrow_mut() = Some("621.40".to_string());
+        assert_eq!(run_verify_installed_mode_with_ops(&ops, Path::new(r"C:\Downloads"), true, None), 0);
+        *ops.active_nv_version.borrow_mut() = Some("566.36".to_string());
+
         // Code 22 all-disabled succeeds only when Display OEM INF is installed
         *ops.active_nv_version.borrow_mut() = None;
         *ops.devnodes.borrow_mut() = vec![(r"PCI\VEN_10DE&DEV_249D\1".to_string(), 0x0180_2400, 22)];
@@ -893,5 +925,25 @@ mod tests {
         sys.openfranken_installed_version = Some("621.40".to_string());
         sys.foreign_nvidia_detected = false;
         assert!(!resolve_initial_clean_install(false, false, false, &sys));
+    }
+
+    #[test]
+    fn uninstaller_exe_and_ofb_probe_guards_work() {
+        let base = ofd_core::cli::parse_cli_args(&[], true);
+        assert!(should_probe_ofb(&base));
+
+        let uninst_cli = ofd_core::cli::parse_cli_args(&["--uninstall".to_string()], true);
+        assert!(!should_probe_ofb(&uninst_cli));
+
+        let uninst_ver = ofd_core::cli::parse_cli_args(&["--uninstall".to_string(), "--version".to_string()], true);
+        assert!(should_probe_ofb(&uninst_ver));
+
+        let uninst_exe = Path::new(r"C:\Program Files\OpenFrankenDriver\uninstaller.exe");
+        let setup_exe = Path::new(r"C:\Temp\OpenFrankenDriver_v2_Beta_621.47.exe");
+        assert!(resolve_is_uninstall_mode(false, false, None, Some(uninst_exe)));
+        assert!(!resolve_is_uninstall_mode(false, true, None, Some(uninst_exe)));
+        assert!(!resolve_is_uninstall_mode(false, false, Some(Path::new(r"C:\Pkg")), Some(uninst_exe)));
+        assert!(!resolve_is_uninstall_mode(false, false, None, Some(setup_exe)));
+        assert!(resolve_is_uninstall_mode(true, true, None, Some(setup_exe)));
     }
 }

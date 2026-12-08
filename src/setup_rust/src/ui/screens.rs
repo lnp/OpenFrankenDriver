@@ -79,7 +79,11 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkHdaudio,
         st.avail.hdaudio && st.opts.install_hdaudio, !st.avail.hdaudio, RowTone::Normal,
-        &format!("{} ({})", tr("Аудиодрайвер NVIDIA HD Audio", "NVIDIA HD Audio Driver"), st.meta.hdaudio_version),
+        &if st.meta.hdaudio_version.trim().is_empty() {
+            tr("Аудиодрайвер NVIDIA HD Audio", "NVIDIA HD Audio Driver").to_string()
+        } else {
+            format!("{} ({})", tr("Аудиодрайвер NVIDIA HD Audio", "NVIDIA HD Audio Driver"), st.meta.hdaudio_version)
+        },
         &hda_sub,
         f_row_t, f_row_s,
     );
@@ -88,7 +92,11 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkPhysx,
         st.avail.physx && st.opts.install_physx, !st.avail.physx, RowTone::Normal,
-        &format!("NVIDIA PhysX ({})", st.meta.physx_version),
+        &if st.meta.physx_version.trim().is_empty() {
+            "NVIDIA PhysX".to_string()
+        } else {
+            format!("NVIDIA PhysX ({})", st.meta.physx_version)
+        },
         if st.avail.physx {
             tr("Игровой физический движок (32+64 реестр, снос старого MSI)", "Physics engine runtime (x86+x64 registry, cleans legacy MSI)")
         } else {
@@ -110,7 +118,11 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkVcpp,
         st.avail.vcpp && (vc_already_ok || st.opts.install_vcpp), vc_disabled, RowTone::Normal,
-        &format!("Visual C++ Runtime 2015–2022 ({})", st.meta.vcpp_version),
+        &if st.meta.vcpp_version.trim().is_empty() {
+            "Visual C++ Runtime 2015–2022".to_string()
+        } else {
+            format!("Visual C++ Runtime 2015–2022 ({})", st.meta.vcpp_version)
+        },
         vc_sub,
         f_row_t, f_row_s,
     );
@@ -119,7 +131,11 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::ChkNvpi,
         st.avail.nvpi && st.opts.install_nvpi, !st.avail.nvpi, RowTone::Normal,
-        &format!("NVIDIA Profile Inspector (v{})", st.meta.nvpi_version),
+        &if st.meta.nvpi_version.trim().is_empty() {
+            "NVIDIA Profile Inspector".to_string()
+        } else {
+            format!("NVIDIA Profile Inspector (v{})", st.meta.nvpi_version)
+        },
         if st.avail.nvpi {
             tr("Продвинутая настройка профилей игр и скрытых флагов (ярлык в Пуск -> NVIDIA)", "Advanced per-game profiles & hidden flags (Start Menu -> NVIDIA)")
         } else {
@@ -182,11 +198,39 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
 
     let btn_y1 = ch - st.s(54);
     let btn_y2 = ch - st.s(18);
+    if let Some(ref unpack_err) = st.unpack_error {
+        let err_rc = RECT {
+            left,
+            top: y + rh + st.s(10),
+            right,
+            bottom: btn_y1 - st.s(8),
+        };
+        draw_square_box(hdc, err_rc, COL_CARD, COL_RED_HOVER);
+        draw_text(
+            hdc,
+            &format!("{} {unpack_err}", tr("Ошибка распаковки:", "Unpack error:")),
+            RECT {
+                left: err_rc.left + st.s(10),
+                top: err_rc.top + st.s(6),
+                right: err_rc.right - st.s(10),
+                bottom: err_rc.bottom - st.s(6),
+            },
+            f_row_s,
+            COL_RED_HOVER,
+            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
+        );
+    }
     let cancel_lbl = tr("Отмена", "Cancel");
     let inst_lbl = tr("Установить", "Install");
     let bw_cancel = btn_width(hdc, f_btn, cancel_lbl, 108, st);
     let bw_inst = btn_width(hdc, f_btn, inst_lbl, 146, st);
-    draw_button(hdc, st, RECT { left: right - bw_inst, top: btn_y1, right, bottom: btn_y2 }, HitId::BtnInstall, inst_lbl, true, false, f_btn);
+    let inst_rc = RECT { left: right - bw_inst, top: btn_y1, right, bottom: btn_y2 };
+    if st.unpack_error.is_some() {
+        draw_square_box(hdc, inst_rc, COL_CARD, COL_BORDER);
+        draw_text(hdc, inst_lbl, inst_rc, f_btn, COL_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        draw_button(hdc, st, inst_rc, HitId::BtnInstall, inst_lbl, true, false, f_btn);
+    }
     draw_button(hdc, st, RECT { left: right - bw_inst - st.s(10) - bw_cancel, top: btn_y1, right: right - bw_inst - st.s(10), bottom: btn_y2 }, HitId::BtnCancel, cancel_lbl, false, false, f_btn);
 }
 

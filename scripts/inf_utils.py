@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 
 
 VER_RX = re.compile(r"(?<![0-9])(\d{3}\.\d{2}(?:\.\d+)?)(?![0-9])")
@@ -28,7 +29,7 @@ def resolve_cache_dir(repo_dir, explicit_cache=None):
 
 
 def default_output_exe_path(ver_str, repo_dir):
-    return os.path.join(os.path.dirname(os.path.abspath(repo_dir)), f"OpenFrankenDriver_v2_Beta_{ver_str}.exe")
+    return os.path.join(os.path.dirname(os.path.abspath(repo_dir)), f"OpenFrankenDriver_v2_{ver_str}.exe")
 
 
 def file_sha256(path):
@@ -69,6 +70,27 @@ def find_seven_zip(explicit_path=None):
         "7z.exe",
         [r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"],
     )
+
+
+def list_archive_top_dirs(seven_zip, archive_path):
+    """List sorted top-level directory names inside an archive via fast `7z l -ba`."""
+    res = subprocess.run(
+        [seven_zip, "l", "-ba", archive_path],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=True,
+    )
+    tops = set()
+    for line in (res.stdout or "").splitlines():
+        if len(line) <= 53:
+            continue
+        rel = line[53:].strip().replace("/", "\\")
+        if "\\" in rel:
+            top = rel.split("\\", 1)[0].strip()
+            if top:
+                tops.add(top)
+    return sorted(tops)
 
 
 def find_infverif(explicit_path=None, makecat_path=None):
@@ -257,6 +279,27 @@ _SDF_SUFFIX_MAP = {
 }
 
 
+def add_sdf_decompressed_entries(sections, direct_out, by_stem):
+    """Populate SourceDisksFiles target maps from already-parsed INF sections."""
+    for sec_name, rows in sections.items():
+        if not sec_name.startswith("sourcedisksfiles"):
+            continue
+        for row in rows:
+            if "=" not in row:
+                continue
+            lhs = row.split("=", 1)[0].strip().strip('"')
+            if not lhs:
+                continue
+            low = lhs.lower()
+            tgt_stem, tgt_ext = os.path.splitext(low)
+            if low.endswith("_") and (not tgt_ext or len(tgt_ext) >= 5):
+                direct_out.setdefault(low, lhs[:-1])
+            if tgt_stem:
+                cands = by_stem.setdefault(tgt_stem, [])
+                if lhs not in cands:
+                    cands.append(lhs)
+
+
 def collect_sdf_decompressed_map(driver_dir):
     """Collect SourceDisksFiles target names (and compressed aliases) for arbitrary .??_ catalog expansion."""
     direct_out = {}
@@ -270,24 +313,7 @@ def collect_sdf_decompressed_map(driver_dir):
             lines, _ = read_inf_lines_auto(os.path.join(driver_dir, fn))
         except OSError:
             continue
-        sections = parse_inf_sections(lines)
-        for sec_name, rows in sections.items():
-            if not sec_name.startswith("sourcedisksfiles"):
-                continue
-            for row in rows:
-                if "=" not in row:
-                    continue
-                lhs = row.split("=", 1)[0].strip().strip('"')
-                if not lhs:
-                    continue
-                low = lhs.lower()
-                tgt_stem, tgt_ext = os.path.splitext(low)
-                if low.endswith("_") and (not tgt_ext or len(tgt_ext) >= 5):
-                    direct_out.setdefault(low, lhs[:-1])
-                if tgt_stem:
-                    cands = by_stem.setdefault(tgt_stem, [])
-                    if lhs not in cands:
-                        cands.append(lhs)
+        add_sdf_decompressed_entries(parse_inf_sections(lines), direct_out, by_stem)
     return direct_out, by_stem
 
 

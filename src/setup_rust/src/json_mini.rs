@@ -163,8 +163,16 @@ impl<'a> Parser<'a> {
                 c if c < 0x80 => out.push(c as char),
                 _ => {
                     self.pos -= 1;
-                    let s = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                    let end = (self.pos + 4).min(self.bytes.len());
+                    let slice = &self.bytes[self.pos..end];
+                    let s = match std::str::from_utf8(slice) {
+                        Ok(s) => s,
+                        Err(e) if e.valid_up_to() > 0 => {
+                            // Safe because `valid_up_to() > 0` guarantees a valid prefix inside `slice`.
+                            std::str::from_utf8(&slice[..e.valid_up_to()]).unwrap()
+                        }
+                        Err(_) => return Err("invalid UTF-8 in JSON string".to_string()),
+                    };
                     let ch = s.chars().next().ok_or("EOF in UTF-8 char")?;
                     self.pos += ch.len_utf8();
                     out.push(ch);
@@ -193,8 +201,12 @@ impl<'a> Parser<'a> {
         }
         if self.bytes.get(self.pos) == Some(&b'.') {
             self.pos += 1;
+            let frac_start = self.pos;
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
                 self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err("trailing decimal point in JSON number".to_string());
             }
         }
         if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
@@ -276,5 +288,7 @@ mod tests {
         let raw = r#"{"bad":"\uD800\u0041"}"#;
         let err = parse(raw).expect_err("expected error on invalid low surrogate");
         assert!(err.contains("low surrogate"), "unexpected error: {err}");
+        let err_num = parse(r#"{"bad":1.}"#).expect_err("expected error on trailing decimal");
+        assert!(err_num.contains("trailing decimal"), "unexpected error: {err_num}");
     }
 }

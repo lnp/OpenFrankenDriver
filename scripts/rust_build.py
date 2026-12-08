@@ -25,13 +25,10 @@ def _get_rustc_version():
 
 
 def compute_engine_source_hash(repo_dir, package="open_franken_setup"):
-    """Compute deterministic SHA-256 over Rust toolchain/flags and only the crate inputs needed by `package`."""
+    """Compute deterministic SHA-256 over Rust toolchain/flags and unified `open_franken_setup` crate inputs."""
+    _ = package
     h = hashlib.sha256()
-    pkg = package or "open_franken_setup"
-    pkg_tag = "" if pkg == "open_franken_setup" else f"|pkg={pkg}"
-    h.update(
-        f"rustc={_get_rustc_version()}|rustflags={os.environ.get('RUSTFLAGS', '').strip()}{pkg_tag}\x00".encode("utf-8")
-    )
+    h.update(f"rustc={_get_rustc_version()}|rustflags={os.environ.get('RUSTFLAGS', '').strip()}\x00".encode("utf-8"))
     ws_root = os.path.join(repo_dir, "src")
     files = []
     for top_file in ("Cargo.toml", "Cargo.lock"):
@@ -39,16 +36,11 @@ def compute_engine_source_hash(repo_dir, package="open_franken_setup"):
         if os.path.isfile(p):
             files.append(p)
 
-    if pkg == "open_franken_setup":
-        scan_dirs = [
-            os.path.join(ws_root, ".cargo"),
-            os.path.join(ws_root, "crates", "ofd_core"),
-            os.path.join(ws_root, "setup_rust"),
-        ]
-    else:
-        scan_dirs = [ws_root]
-
-    for sdir in scan_dirs:
+    for sdir in (
+        os.path.join(ws_root, ".cargo"),
+        os.path.join(ws_root, "crates", "ofd_core"),
+        os.path.join(ws_root, "setup_rust"),
+    ):
         if os.path.isdir(sdir):
             for root, dirs, names in os.walk(sdir):
                 dirs[:] = sorted(d for d in dirs if d.lower() != "target")
@@ -56,9 +48,10 @@ def compute_engine_source_hash(repo_dir, package="open_franken_setup"):
                     if fn.lower().endswith(_HASH_EXTS):
                         files.append(os.path.join(root, fn))
 
-    v12_pack = os.path.join(repo_dir, "data", "showcase_v12.bin")
-    if os.path.isfile(v12_pack):
-        files.append(v12_pack)
+    for rel_extra in (("data", "showcase_v12.bin"), ("data", "build_profile.json")):
+        extra_path = os.path.join(repo_dir, *rel_extra)
+        if os.path.isfile(extra_path):
+            files.append(extra_path)
 
     for path in sorted(set(files)):
         rel = os.path.relpath(path, repo_dir).replace("\\", "/")
@@ -72,7 +65,7 @@ def compute_engine_source_hash(repo_dir, package="open_franken_setup"):
 
 def get_engine_hash(repo_dir):
     """Return content hash for the unified `open_franken_setup` engine."""
-    return compute_engine_source_hash(repo_dir, "open_franken_setup")
+    return compute_engine_source_hash(repo_dir)
 
 
 def _engine_tested_stamp_path(repo_dir, cache_dir=None):
@@ -81,7 +74,7 @@ def _engine_tested_stamp_path(repo_dir, cache_dir=None):
     return os.path.join(resolved_cache, "engine", f".tested_{sh}.stamp"), sh
 
 
-def are_engines_cached_and_tested(repo_dir, cache_dir=None):
+def is_engine_cached_and_tested(repo_dir, cache_dir=None):
     """Return True when setup.exe is cached and tested for current sources."""
     resolved_cache = os.path.abspath(cache_dir) if cache_dir else os.path.join(repo_dir, "build_cache")
     stamp_path, sh = _engine_tested_stamp_path(repo_dir, resolved_cache)
@@ -89,7 +82,7 @@ def are_engines_cached_and_tested(repo_dir, cache_dir=None):
     return os.path.isfile(stamp_path) and os.path.isfile(setup_bin) and os.path.getsize(setup_bin) > 0
 
 
-def mark_engines_tested(repo_dir, cache_dir=None):
+def mark_engine_tested(repo_dir, cache_dir=None):
     """Write tested stamp for current setup engine hash inside engine cache."""
     stamp_path, _ = _engine_tested_stamp_path(repo_dir, cache_dir)
     os.makedirs(os.path.dirname(stamp_path), exist_ok=True)
@@ -138,24 +131,23 @@ def _build_rust_binary(repo_dir, package, exe_name, crate_subdir, offline=False)
     raise RuntimeError(f"Compiled {exe_name} not found in any expected target dir: {candidates}")
 
 
-def _prune_old_engine_caches(cache_dir, preserve_hashes, keep_max=4):
+def _prune_old_engine_caches(cache_dir, preserve_hash, keep_max=4):
     """Keep the most recent `keep_max` engine hash folders so build_cache stays bounded."""
     engine_root = os.path.join(cache_dir, "engine")
     if not os.path.isdir(engine_root):
         return
-    preserve = {preserve_hashes} if isinstance(preserve_hashes, str) else set(preserve_hashes)
+    expected_stamp = f".tested_{preserve_hash}.stamp"
     entries = []
     for name in os.listdir(engine_root):
         full = os.path.join(engine_root, name)
         if os.path.isfile(full) and name.startswith(".tested_") and name.endswith(".stamp"):
-            parts = name[len(".tested_"):-len(".stamp")].split("_")
-            if not all(p in preserve for p in parts):
+            if name != expected_stamp:
                 try:
                     os.remove(full)
                 except OSError:
                     pass
             continue
-        if name in preserve or not os.path.isdir(full):
+        if name == preserve_hash or not os.path.isdir(full):
             continue
         try:
             entries.append((os.path.getmtime(full), full))
@@ -200,8 +192,17 @@ def resolve_rust_binary(
         tmp = f"{cache_path}.{os.getpid()}.tmp"
         shutil.copy2(built, tmp)
         os.replace(tmp, cache_path)
-        _prune_old_engine_caches(cache_dir, get_engine_hash(repo_dir))
+        _prune_old_engine_caches(cache_dir, src_hash)
     return built
+
+
+def _pfx_cache_tag(pfx_path):
+    """Short deterministic content tag for a signing PFX file to key cached signed binaries."""
+    h = hashlib.sha256()
+    with open(pfx_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:12]
 
 
 def build_and_install_rust_setup(
@@ -216,7 +217,20 @@ def build_and_install_rust_setup(
     prebuilt_engine_dir=None,
     rebuild_engine=False,
 ):
-    """Resolve/compile clean setup.exe, sign it, and place it into unpack_dir/uninstaller.exe."""
+    """Resolve/compile clean setup.exe, reuse or sign it, and place into unpack_dir/uninstaller.exe."""
+    dst_exe = os.path.join(unpack_dir, "uninstaller.exe")
+    cached_signed = None
+    src_hash = None
+    if cache_dir and not prebuilt_engine_dir and pfx_path and os.path.isfile(pfx_path):
+        src_hash = get_engine_hash(repo_dir)
+        cert_tag = _pfx_cache_tag(pfx_path)
+        mode_tag = "local" if offline else "tsa"
+        cached_signed = os.path.join(cache_dir, "engine", src_hash, f"uninstaller_{cert_tag}_{mode_tag}.exe")
+        if not rebuild_engine and os.path.isfile(cached_signed) and os.path.getsize(cached_signed) > 0:
+            print(f"[+] Reusing cached signed uninstaller.exe (src_hash={src_hash}, cert={cert_tag}): {cached_signed}")
+            shutil.copy2(cached_signed, dst_exe)
+            return
+
     built_exe = resolve_rust_binary(
         repo_dir,
         "open_franken_setup",
@@ -227,11 +241,15 @@ def build_and_install_rust_setup(
         prebuilt_engine_dir=prebuilt_engine_dir,
         rebuild_engine=rebuild_engine,
     )
-    dst_exe = os.path.join(unpack_dir, "uninstaller.exe")
     shutil.copy2(built_exe, dst_exe)
 
     print("[*] Signing clean native uninstaller.exe..." if offline else "[*] Signing clean native uninstaller.exe with RFC3161 timestamp...")
     signing.sign_with_timestamp(signtool, pfx_path, pfx_pass, dst_exe, timestamp_url, offline=offline)
+    if cached_signed:
+        os.makedirs(os.path.dirname(cached_signed), exist_ok=True)
+        tmp = f"{cached_signed}.{os.getpid()}.tmp"
+        shutil.copy2(dst_exe, tmp)
+        os.replace(tmp, cached_signed)
 
 
 def _pe_has_authenticode_sig(pe_bytes):
@@ -290,7 +308,7 @@ def build_rust_ofb_stub(
 
 
 def _find_pe_end(head):
-    """Compute byte offset where PE sections end (matching sfx_meta::find_pe_end)."""
+    """Compute byte offset where PE sections end (matching ofb_archive::find_pe_end)."""
     if len(head) < 0x40 or head[:2] != b"MZ":
         raise RuntimeError("Invalid PE MZ header")
     e_lfanew = struct.unpack_from("<I", head, 0x3C)[0]
@@ -313,11 +331,11 @@ def _find_pe_end(head):
 
 def verify_sfx_overlay_structure(exe_path):
     """Pure-Python PE-overlay structural verification of ;!@OFD@!1 block + OFB1 header (ignores .rdata)."""
-    head_limit = 16 * 1024 * 1024
     with open(exe_path, "rb") as f:
-        data = f.read(head_limit)
-    pe_end = _find_pe_end(data)
-    overlay = data[pe_end:]
+        pe_head = f.read(65536)
+        pe_end = _find_pe_end(pe_head)
+        f.seek(pe_end)
+        overlay = f.read(65536)
     start = overlay.find(b";!@OFD@!1")
     end = overlay.find(b";!@OFD_END@!", max(0, start))
     if start < 0 or end <= start:

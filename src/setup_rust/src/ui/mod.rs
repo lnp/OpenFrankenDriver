@@ -282,17 +282,10 @@ pub fn run_gui(
             }
             crate::ofb_archive::cleanup_partial_unpack_dir(&pkg_root);
         }
-        let sfx_owns_cleanup = std::env::var_os("OFD_SFX_OWNS_CLEANUP").is_some();
-        if reboot || (!has_self_ofb && !sfx_owns_cleanup) {
+        if !has_self_ofb {
             installer::schedule_temp_unpack_cleanup_if_sfx(&pkg_root, reboot);
         }
-        let code = if had_error || cancelled {
-            1
-        } else if reboot && sfx_owns_cleanup {
-            3010
-        } else {
-            0
-        };
+        let code = if had_error || cancelled { 1 } else { 0 };
         if let Some(rp) = report_path {
             let mode = if cancelled {
                 if start_uninstall { "gui-uninstall-cancelled" } else { "gui-install-cancelled" }
@@ -311,12 +304,14 @@ pub fn run_gui(
             }
             ofd_core::cli::write_json_report(Some(rp), mode, finished_ok && !had_error, code, &driver_ver, &details, &errs);
         }
-        if reboot {
-            if sfx_owns_cleanup {
-                win32::log_line("Deferring reboot_system_now() to parent SFX after unpack cleanup.");
-            } else {
-                win32::reboot_system_now();
-            }
+        if reboot && !win32::reboot_system_now() {
+            win32::show_error_box(
+                "openfrankendriver",
+                tr(
+                    "Не удалось инициировать перезагрузку автоматически. Пожалуйста, перезагрузите компьютер вручную.",
+                    "Could not trigger automatic system reboot. Please restart your computer manually.",
+                ),
+            );
         }
         code
     }
@@ -511,6 +506,27 @@ unsafe fn sync_hover_from_cursor(hwnd: HWND, st: &mut AppState) {
     }
 }
 
+unsafe fn invalidate_anim_tick(hwnd: HWND, st: &mut AppState) {
+    if matches!(st.screen, Screen::Installing) {
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+        return;
+    }
+    let mut cr = RECT::default();
+    if GetClientRect(hwnd, &mut cr) == 0 {
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+        return;
+    }
+    let hdr_h = st.s(36);
+    let sb_w = st.s(284);
+    let sb_rc = RECT { left: 0, top: hdr_h, right: sb_w, bottom: cr.bottom };
+    InvalidateRect(hwnd, &sb_rc, 0);
+    if st.copied_until_ms > 0 && win32::tick_count() >= st.copied_until_ms {
+        st.copied_until_ms = 0;
+        let hdr_rc = RECT { left: 0, top: 0, right: cr.right, bottom: hdr_h };
+        InvalidateRect(hwnd, &hdr_rc, 0);
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
     if msg == WM_CREATE {
         let cs = &*(lparam as *const CREATESTRUCT);
@@ -561,7 +577,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     st.last_work_h = work_rc.h();
                     let ww = st.s(900).min(work_rc.w().max(320));
                     let wh = st.s(580).min(work_rc.h().max(240));
-                    let (wx, wy) = compute_window_pos(work_rc, ww, wh, Some(*suggested), false, st.user_moved);
+                    let (wx, wy) = if st.drag_start_pos.is_some() {
+                        (suggested.left, suggested.top)
+                    } else {
+                        compute_window_pos(work_rc, ww, wh, Some(*suggested), false, st.user_moved)
+                    };
                     (wx, wy, ww, wh)
                 };
                 SetWindowPos(hwnd, std::ptr::null_mut(), wx, wy, ww, wh, 0x0014);
@@ -587,7 +607,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DISPLAYCHANGE => {
-            (&mut *state_ptr).backbuf.clear();
+            let st = &mut *state_ptr;
+            st.backbuf.clear();
+            st.last_paint_cw_ch = (0, 0);
             recenter_and_fit_window(hwnd, state_ptr, 0, false);
             0
         }
@@ -735,7 +757,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 ClickAct::InstallConfirm => { trigger_install_with_confirm(hwnd, state_ptr); }
                 ClickAct::CopyLogError => {
                     // Display modal MessageBoxW outside `&mut AppState` borrow so nested WM_PAINT/WM_TIMER cannot alias it.
-                    win32::show_error_box(
+                    win32::show_error_box_owned(
+                        hwnd,
                         "openfrankendriver",
                         tr("Не удалось скопировать лог в буфер обмена.", "Failed to copy log to clipboard."),
                     );
@@ -821,7 +844,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     should_destroy = true;
                 } else if wparam == VK_RETURN {
                     match st.screen {
-                        Screen::Components => { install_confirm = true; }
+                        Screen::Components => {
+                            if st.unpack_error.is_none() {
+                                install_confirm = true;
+                            }
+                        }
                         Screen::UninstallConfirm => { should_destroy = handle_click(hwnd, st, HitId::BtnUninstallConfirm); }
                         Screen::Done => {
                             let needs_reboot = st.install_report.as_ref().map(|r| r.reboot_required).unwrap_or(false);
@@ -861,7 +888,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
             } else if wparam == TIMER_CRT {
                 st.crt_blink_on = !st.crt_blink_on;
                 if IsIconic(hwnd) == 0 {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    invalidate_anim_tick(hwnd, st);
                 }
             } else if wparam == TIMER_ANIM {
                 if IsIconic(hwnd) != 0 {
@@ -879,7 +906,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 st.last_jelly_ms = now_ms;
                 st.tick_showcase_jelly(dt);
                 tick_cat_and_matrix(hwnd, st);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                invalidate_anim_tick(hwnd, st);
             }
             0
         }
@@ -1065,6 +1092,9 @@ pub(super) fn foreign_clean_warning_message(sys: &SystemSummary) -> Option<Strin
 unsafe fn trigger_install_with_confirm(hwnd: HWND, state_ptr: *mut AppState) {
     let warn_opt = {
         let st = &*state_ptr;
+        if st.unpack_error.is_some() {
+            return;
+        }
         if st.opts.clean_install {
             None
         } else {
@@ -1090,6 +1120,10 @@ unsafe fn trigger_install_with_confirm(hwnd: HWND, state_ptr: *mut AppState) {
 
 unsafe fn start_install_worker(hwnd: HWND, st: &mut AppState) {
     let start_ms = win32::tick_count();
+    if st.slides.is_empty() {
+        let seed = start_ms ^ (std::process::id() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        st.slides = crate::slides::load_from_package(seed);
+    }
     let core_ready = st
         .unpack_shared
         .as_ref()

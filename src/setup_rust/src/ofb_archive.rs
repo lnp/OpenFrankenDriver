@@ -115,7 +115,7 @@ pub struct UnpackShared {
     pub core_ms: AtomicU64,
     pub total_ms: AtomicU64,
     pub threads_used: AtomicUsize,
-    pub error: Mutex<Option<String>>,
+    pub group_errors: Mutex<[Option<String>; 4]>,
     pub timings_line: Mutex<Option<String>>,
     state_mu: Mutex<()>,
     state_cv: Condvar,
@@ -144,7 +144,7 @@ impl UnpackShared {
             core_ms: AtomicU64::new(0),
             total_ms: AtomicU64::new(0),
             threads_used: AtomicUsize::new(0),
-            error: Mutex::new(None),
+            group_errors: Mutex::new([None, None, None, None]),
             timings_line: Mutex::new(None),
             state_mu: Mutex::new(()),
             state_cv: Condvar::new(),
@@ -170,21 +170,45 @@ impl UnpackShared {
     }
 
     pub fn set_error(&self, msg: String) {
-        if let Ok(mut g) = self.error.lock() {
-            if g.is_none() {
-                *g = Some(msg);
+        self.set_group_error(GROUP_CORE, msg);
+    }
+
+    pub fn set_group_error(&self, group: u8, msg: String) {
+        if let Ok(mut g) = self.group_errors.lock() {
+            let slot = (group as usize).min(3);
+            if g[slot].is_none() {
+                g[slot] = Some(msg);
             }
         }
-        self.boot_done.store(true, Ordering::Release);
-        self.core_done.store(true, Ordering::Release);
-        self.physx_done.store(true, Ordering::Release);
-        self.vcpp_done.store(true, Ordering::Release);
-        self.all_done.store(true, Ordering::Release);
+        match group {
+            GROUP_PHYSX => self.physx_done.store(true, Ordering::Release),
+            GROUP_VCPP => self.vcpp_done.store(true, Ordering::Release),
+            _ => {
+                self.boot_done.store(true, Ordering::Release);
+                self.core_done.store(true, Ordering::Release);
+                self.physx_done.store(true, Ordering::Release);
+                self.vcpp_done.store(true, Ordering::Release);
+                self.all_done.store(true, Ordering::Release);
+            }
+        }
         self.state_cv.notify_all();
     }
 
+    pub fn take_error_for(&self, want_physx: bool, want_vcpp: bool) -> Option<String> {
+        self.group_errors.lock().ok().and_then(|g| {
+            g[GROUP_BOOTSTRAP as usize]
+                .clone()
+                .or_else(|| g[GROUP_CORE as usize].clone())
+                .or_else(|| if want_physx { g[GROUP_PHYSX as usize].clone() } else { None })
+                .or_else(|| if want_vcpp { g[GROUP_VCPP as usize].clone() } else { None })
+        })
+    }
+
     pub fn take_error(&self) -> Option<String> {
-        self.error.lock().ok().and_then(|g| g.clone())
+        self.take_error_for(
+            !self.skip_physx.load(Ordering::Acquire),
+            !self.skip_vcpp.load(Ordering::Acquire),
+        )
     }
 
     #[cfg(test)]
@@ -237,13 +261,6 @@ impl UnpackShared {
 
     pub fn wait_vcpp(&self) -> Result<(), String> {
         self.wait_flag_with_cb(&self.vcpp_done, |_, _, _| {})
-    }
-
-    pub fn wait_all<F>(&self, on_tick: F) -> Result<(), String>
-    where
-        F: FnMut(u32, u64, u64),
-    {
-        self.wait_flag_with_cb(&self.all_done, on_tick)
     }
 }
 
@@ -559,6 +576,9 @@ pub fn parse_toc_bytes(toc_bytes: &[u8], max_data_len: u64) -> Result<OfbToc, St
         let group = c.read_u8()?;
         let slice_count = c.read_u32()? as usize;
 
+        if group > GROUP_VCPP {
+            return Err(format!("Unsupported OFB1 chunk group: {group}"));
+        }
         if codec != CODEC_STORE && codec != CODEC_BROTLI {
             return Err(format!("Unsupported OFB1 chunk codec: {codec}"));
         }
@@ -581,13 +601,16 @@ pub fn parse_toc_bytes(toc_bytes: &[u8], max_data_len: u64) -> Result<OfbToc, St
             let file_off = c.read_u64()?;
             let chunk_off = c.read_u32()? as usize;
             let len = c.read_u32()? as usize;
+            if len == 0 {
+                return Err("Zero-length OFB1 slice".to_string());
+            }
             if file_id >= files.len() {
                 return Err(format!("Slice file_id {file_id} out of range"));
             }
             if chunk_off.saturating_add(len) > ulen {
                 return Err("Slice exceeds uncompressed chunk size".to_string());
             }
-            if file_off.saturating_add(len as u64) > files[file_id].size {
+            if file_off.checked_add(len as u64).map_or(true, |end| end > files[file_id].size) {
                 return Err("Slice exceeds target file size".to_string());
             }
             if files[file_id].group != group {
@@ -614,6 +637,36 @@ pub fn parse_toc_bytes(toc_bytes: &[u8], max_data_len: u64) -> Result<OfbToc, St
 
     if c.pos != toc_bytes.len() {
         return Err("Trailing unparsed bytes inside OFB1 TOC".to_string());
+    }
+
+    let mut coverage: Vec<Vec<(u64, u64)>> = vec![Vec::new(); files.len()];
+    for ch in &chunks {
+        for sl in &ch.slices {
+            coverage[sl.file_id].push((sl.file_off, sl.len as u64));
+        }
+    }
+    for (fid, fe) in files.iter().enumerate() {
+        if fe.size == 0 {
+            continue;
+        }
+        let spans = &mut coverage[fid];
+        spans.sort_unstable_by_key(|(off, _)| *off);
+        let mut cursor = 0u64;
+        for &(off, len) in spans.iter() {
+            if off != cursor {
+                return Err(format!(
+                    "OFB1 file '{}' slice gap/overlap at offset {} (expected {})",
+                    fe.rel_path, off, cursor
+                ));
+            }
+            cursor = cursor.saturating_add(len);
+        }
+        if cursor != fe.size {
+            return Err(format!(
+                "OFB1 file '{}' truncated in TOC: covered {} of {} bytes",
+                fe.rel_path, cursor, fe.size
+            ));
+        }
     }
     Ok(OfbToc {
         dirs,
@@ -942,8 +995,22 @@ fn write_slot_slice(slot: &FileSlot, file_off: u64, slice_bytes: &[u8], shared: 
             let mut f_opt: Option<File>;
             {
                 let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                if file_off < g.next_off {
+                    return Err(format!(
+                        "Overlapping OFB1 slice at offset {} (already wrote up to {}) for {}",
+                        file_off,
+                        g.next_off,
+                        path.display()
+                    ));
+                }
                 if file_off > g.next_off || g.writing {
-                    g.pending.insert(file_off, slice_bytes.to_vec());
+                    if g.pending.insert(file_off, slice_bytes.to_vec()).is_some() {
+                        return Err(format!(
+                            "Duplicate OFB1 slice at offset {} for {}",
+                            file_off,
+                            path.display()
+                        ));
+                    }
                     return Ok(());
                 }
                 g.writing = true;
@@ -969,6 +1036,9 @@ fn write_slot_slice(slot: &FileSlot, file_off: u64, slice_bytes: &[u8], shared: 
                         write_slice_contiguous(f, slice_bytes, shared)?;
                     } else if let Some(ref buf) = cur_owned {
                         write_slice_contiguous(f, buf, shared)?;
+                    }
+                    if shared.cancel.load(Ordering::Acquire) {
+                        break;
                     }
 
                     let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1049,9 +1119,12 @@ fn prepare_group_slots(
                     .map_err(|e| format!("Failed to create parent {}: {e}", parent.display()))?;
             }
         }
-        if fe.size == 0 || slice_counts[fid] == 0 {
+        if fe.size == 0 {
             let _ = open_dest_file(&dest_path)?;
             continue;
+        }
+        if slice_counts[fid] == 0 {
+            return Err(format!("OFB1 non-empty file '{}' has zero slices in group {group}", fe.rel_path));
         }
         if slice_counts[fid] == 1 {
             slots[fid] = Some(FileSlot::Direct(dest_path));
@@ -1159,18 +1232,31 @@ fn extract_group_chunks(
         }
     });
 
-    drop(slots);
-
     if let Some(err) = first_err.into_inner().ok().flatten() {
         return Err(err);
     }
     if shared.cancel.load(Ordering::Acquire) {
         return Err(tr("Распаковка отменена пользователем.", "Unpacking cancelled by user.").to_string());
     }
+    for slot in &slots {
+        if let Some(FileSlot::Multi { path, state }) = slot {
+            let g = state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.next_off != g.total_size || !g.pending.is_empty() {
+                return Err(format!(
+                    "Incomplete OFB1 extraction for {}: wrote {} of {} bytes ({} pending slices)",
+                    path.display(),
+                    g.next_off,
+                    g.total_size,
+                    g.pending.len()
+                ));
+            }
+        }
+    }
+    drop(slots);
     Ok(())
 }
 
-/// Phase A: Synchronously unpack Group 0 (bootstrap metadata, cert, PhysX manifest, clean uninstaller.exe).
+/// Phase A: Synchronously unpack Group 0 (bootstrap package metadata for pre-GUI render).
 pub fn extract_bootstrap(
     exe_path: &Path,
     meta: &OfbOverlayMeta,
@@ -1179,8 +1265,15 @@ pub fn extract_bootstrap(
     shared: &Arc<UnpackShared>,
 ) -> Result<HashSet<PathBuf>, String> {
     let t0 = Instant::now();
-    let total_all: u64 = toc.files.iter().map(|f| f.size).sum();
-    prepare_unpack_root(dest_dir, total_all)?;
+    let skip_px = shared.skip_physx.load(Ordering::Acquire);
+    let skip_vc = shared.skip_vcpp.load(Ordering::Acquire);
+    let total_needed: u64 = toc
+        .files
+        .iter()
+        .filter(|f| !(f.group == GROUP_PHYSX && skip_px) && !(f.group == GROUP_VCPP && skip_vc))
+        .map(|f| f.size)
+        .sum();
+    prepare_unpack_root(dest_dir, total_needed)?;
     let mut created_dirs = HashSet::new();
     created_dirs.insert(dest_dir.to_path_buf());
     extract_group_chunks(
@@ -1245,8 +1338,7 @@ pub fn extract_remaining_groups(
             shared,
             &mut created_dirs,
         ) {
-            shared.set_error(e.clone());
-            return Err(e);
+            shared.set_group_error(GROUP_PHYSX, e);
         }
     }
     shared.physx_done.store(true, Ordering::Release);
@@ -1264,8 +1356,7 @@ pub fn extract_remaining_groups(
             shared,
             &mut created_dirs,
         ) {
-            shared.set_error(e.clone());
-            return Err(e);
+            shared.set_group_error(GROUP_VCPP, e);
         }
     }
     shared.vcpp_done.store(true, Ordering::Release);
@@ -1288,6 +1379,9 @@ pub fn extract_remaining_groups(
     }
     shared.all_done.store(true, Ordering::Release);
     shared.state_cv.notify_all();
+    if let Some(err) = shared.take_error() {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1665,6 +1759,21 @@ mod tests {
     }
 
     #[test]
+    fn unpack_shared_isolates_group_errors_across_physx_and_vcpp() {
+        let toc = OfbToc {
+            dirs: vec![],
+            files: vec![],
+            chunks: vec![],
+        };
+        let shared = UnpackShared::from_toc(&toc);
+        shared.set_group_error(GROUP_PHYSX, "physx corrupt".into());
+        shared.set_group_error(GROUP_VCPP, "vcpp corrupt".into());
+        assert_eq!(shared.take_error_for(false, true).as_deref(), Some("vcpp corrupt"));
+        assert_eq!(shared.take_error_for(true, false).as_deref(), Some("physx corrupt"));
+        assert_eq!(shared.take_error_for(false, false), None);
+    }
+
+    #[test]
     fn inspect_ofb_exe_rejects_missing_version_and_truncated_archive() {
         let dir = std::env::temp_dir().join(format!("ofd_ofb_reject_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1778,6 +1887,57 @@ mod tests {
         assert_eq!(fs::read(&file_path).unwrap(), expected);
         assert_eq!(shared.bytes_done.load(Ordering::Relaxed), total);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_toc_rejects_gaps_overlaps_zero_slices_and_prune_spares_non_nvidia_temp() {
+        let make_toc = |slices: Vec<(u32, u64, u32, u32)>, file_size: u64, ulen: u32| {
+            let mut toc = Vec::new();
+            write_u32(&mut toc, 1);
+            write_str(&mut toc, "Display.Driver");
+            write_u32(&mut toc, 1);
+            write_str(&mut toc, "Display.Driver/a.bin");
+            write_u64(&mut toc, file_size);
+            toc.push(GROUP_CORE);
+            write_u32(&mut toc, 1); // 1 chunk
+            write_u64(&mut toc, 0);
+            write_u32(&mut toc, ulen);
+            write_u32(&mut toc, ulen);
+            write_u32(&mut toc, 0);
+            toc.push(CODEC_STORE);
+            toc.push(GROUP_CORE);
+            write_u32(&mut toc, slices.len() as u32);
+            for (fid, foff, coff, len) in slices {
+                write_u32(&mut toc, fid);
+                write_u64(&mut toc, foff);
+                write_u32(&mut toc, coff);
+                write_u32(&mut toc, len);
+            }
+            toc
+        };
+
+        // Valid contiguous coverage [0..60) + [60..100)
+        assert!(parse_toc_bytes(&make_toc(vec![(0, 0, 0, 60), (0, 60, 60, 40)], 100, 100), 100).is_ok());
+        // Gap at [50..60)
+        assert!(parse_toc_bytes(&make_toc(vec![(0, 0, 0, 50), (0, 60, 60, 40)], 100, 100), 100).is_err());
+        // Overlap [0..60) + [50..100)
+        assert!(parse_toc_bytes(&make_toc(vec![(0, 0, 0, 60), (0, 50, 50, 50)], 100, 100), 100).is_err());
+        // Zero-length slice
+        assert!(parse_toc_bytes(&make_toc(vec![(0, 0, 0, 0)], 100, 100), 100).is_err());
+        // Non-empty file with missing slices
+        assert!(parse_toc_bytes(&make_toc(vec![], 100, 100), 100).is_err());
+
+        // prune_empty_nvidia_ancestors must NEVER remove %TEMP% / Temp parent even when empty
+        let temp_wrap = std::env::temp_dir()
+            .join(format!("ofd_protected_temp_{}", std::process::id()))
+            .join("Temp");
+        let child = temp_wrap.join("ofd_cli_1");
+        let _ = fs::remove_dir_all(temp_wrap.parent().unwrap());
+        fs::create_dir_all(&child).unwrap();
+        fs::remove_dir(&child).unwrap();
+        ofd_core::fs_win::prune_empty_nvidia_ancestors(&child);
+        assert!(temp_wrap.is_dir(), "protected Temp parent folder must not be deleted");
+        let _ = fs::remove_dir_all(temp_wrap.parent().unwrap());
     }
 
     #[test]

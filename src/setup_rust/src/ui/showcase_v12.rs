@@ -307,19 +307,20 @@ pub(super) unsafe fn paint_v12_showcase(hdc: HDC, st: &mut AppState, img_box: RE
         None => return,
     };
     let buf = std::slice::from_raw_parts_mut(buf_ptr, px_len);
-    const BASE_ANIM_TTL_MS: u64 = 25;
+    const SHIFT_ANIM_TTL_MS: u64 = 25;
+    const STEADY_ANIM_TTL_MS: u64 = 40;
     let morphing = frac < 0.9999;
     let dx_px = off_x.round() as i32;
     let dy_px = off_y.round() as i32;
     let is_shifting = st.swipe_active || st.card_x.abs() > 0.05 || st.card_y.abs() > 0.05;
+    let ttl_ms = if is_shifting { SHIFT_ANIM_TTL_MS } else { STEADY_ANIM_TTL_MS };
     let can_reuse_shift = !morphing
-        && is_shifting
         && st.showcase_dib.base_valid
         && st.showcase_dib.base_w == w
         && st.showcase_dib.base_h == h
         && st.showcase_dib.base_slide_idx == idx_b
         && st.showcase_dib.base_buf.len() == px_len
-        && now_ms.saturating_sub(st.showcase_dib.base_anim_ms) < BASE_ANIM_TTL_MS;
+        && now_ms.saturating_sub(st.showcase_dib.base_anim_ms) < ttl_ms;
 
     if can_reuse_shift {
         blit_shifted_base(buf, &st.showcase_dib.base_buf, w, h, dx_px, dy_px);
@@ -517,22 +518,15 @@ pub(super) unsafe fn paint_v12_showcase(hdc: HDC, st: &mut AppState, img_box: RE
         }
 
         if !morphing {
-            let need_cache = is_shifting
-                || !st.showcase_dib.base_valid
-                || st.showcase_dib.base_w != w
-                || st.showcase_dib.base_h != h
-                || st.showcase_dib.base_slide_idx != idx_b;
-            if need_cache {
-                if st.showcase_dib.base_buf.len() != px_len {
-                    st.showcase_dib.base_buf.resize(px_len, BG_XRGB);
-                }
-                st.showcase_dib.base_buf.copy_from_slice(buf);
-                st.showcase_dib.base_w = w;
-                st.showcase_dib.base_h = h;
-                st.showcase_dib.base_slide_idx = idx_b;
-                st.showcase_dib.base_anim_ms = now_ms;
-                st.showcase_dib.base_valid = true;
+            if st.showcase_dib.base_buf.len() != px_len {
+                st.showcase_dib.base_buf.resize(px_len, BG_XRGB);
             }
+            st.showcase_dib.base_buf.copy_from_slice(buf);
+            st.showcase_dib.base_w = w;
+            st.showcase_dib.base_h = h;
+            st.showcase_dib.base_slide_idx = idx_b;
+            st.showcase_dib.base_anim_ms = now_ms;
+            st.showcase_dib.base_valid = true;
             if is_shifting && (dx_px != 0 || dy_px != 0) {
                 blit_shifted_base(buf, &st.showcase_dib.base_buf, w, h, dx_px, dy_px);
             }

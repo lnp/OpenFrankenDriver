@@ -26,7 +26,15 @@ class TestSyncReleaseDocs(unittest.TestCase):
                         "templates": {},
                         "devices": [
                             {"key": f"K{i}", "template": "t", "hwid": f"PCI\\VEN_10DE&DEV_000{i}", "name": f"NVIDIA GPU {i}"}
-                            for i in range(1, 11)
+                            for i in range(1, 10)
+                        ] + [
+                            {
+                                "key": "K10",
+                                "template": "t",
+                                "hwid": "PCI\\VEN_10DE&DEV_0010",
+                                "name": "NVIDIA GeForce RTX 6090",
+                                "series": "RTX 60 (Rubin)",
+                            }
                         ],
                     },
                     f,
@@ -47,27 +55,27 @@ class TestSyncReleaseDocs(unittest.TestCase):
             self.assertEqual(ssot["version"], "625.10")
             self.assertEqual(ssot["gpu_count"], 10)
             self.assertEqual(ssot["size_mib"], 850)
-            self.assertEqual(len(changed), 7)
+            self.assertEqual(len(changed), 5)
             self.assertNotIn(os.path.join("data", "build_profile.json"), changed)
 
             with open(os.path.join(td, "docs", "SUPPORTED_DEVICES.md"), encoding="utf-8") as f:
                 sup = f.read()
             self.assertIn("(10 моделей / конфигураций)", sup)
-            self.assertIn("| 10 | `PCI\\VEN_10DE&DEV_00010` | **NVIDIA GPU 10** |", sup)
+            self.assertIn("| 10 | `PCI\\VEN_10DE&DEV_0010` | **NVIDIA GeForce RTX 6090** |", sup)
 
             with open(os.path.join(td, "assets", "btn_download_ru.svg"), encoding="utf-8") as f:
                 svg_ru = f.read()
-            self.assertIn("625.10 v2 BETA", svg_ru)
-            self.assertIn("[850 МиБ]", svg_ru)
+            self.assertIn("625.10 v2.0", svg_ru)
+            self.assertIn("[STABLE • 850 МиБ]", svg_ru)
 
             with open(os.path.join(td, "README_EN.md"), encoding="utf-8") as f:
                 rd_en = f.read()
-            self.assertIn("OpenFrankenDriver_v2_Beta_621.40.exe".replace("621.40", "625.10"), rd_en)
+            self.assertIn("OpenFrankenDriver_v2_625.10.exe", rd_en)
             self.assertIn("**10 mutant GPU entries**", rd_en)
             self.assertIn("10 configurations", rd_en)
-            self.assertIn("GPU 10", rd_en)
+            self.assertIn("**— RTX 60 (Rubin)** | RTX 6090", rd_en)
+            self.assertIn("GPU 9", rd_en)
             self.assertIn("~610–640 MiB", rd_en)
-            self.assertNotIn("17 games", rd_en)
 
             # Marker sync works even when surrounding prose changes
             with open(os.path.join(td, "README_EN.md"), "w", encoding="utf-8") as f:
@@ -114,6 +122,8 @@ class TestSyncReleaseDocs(unittest.TestCase):
             with open(os.path.join(repo_dir, "README.md"), encoding="utf-8") as f:
                 ru_txt = f.read()
             self.assertEqual(ru_txt.count("https://disk.yandex.ru/d/NEWV2LINK123"), 2)
+            self.assertIn("Яндекс Диск, ~820 МиБ", ru_txt)
+            self.assertIn("[Яндекс Диск (~820 МиБ / 860 МБ)](https://disk.yandex.ru/d/NEWV2LINK123)", ru_txt)
             self.assertIn("https://disk.yandex.ru/d/Tr1OtMxW69En1Q", ru_txt)
 
             sync_release_docs.sync_all(
@@ -135,6 +145,23 @@ class TestSyncReleaseDocs(unittest.TestCase):
             self.assertIn("625.14 WHQL (v1.1.2 Stable)", ru_v1_txt)
             self.assertIn("СКАЧАТЬ 625.14 v1.1.2", v1_svg)
             self.assertIn("[v1 STABLE • 830 МиБ]", v1_svg)
+
+            # DL_LINK marker updates prose link regardless of custom host text
+            with open(os.path.join(repo_dir, "README.md"), "w", encoding="utf-8") as f:
+                f.write(
+                    ru_v1_txt.replace("[Яндекс Диск (", "[GitHub Releases (").replace("[Google Drive (", "[GitHub Releases (")
+                )
+            sync_release_docs.sync_all(
+                repo_dir=repo_dir,
+                version="625.10",
+                size_bytes=820 * 1024 * 1024,
+                download_url="https://github.com/example/release/download/v1",
+                check=False,
+            )
+            with open(os.path.join(repo_dir, "README.md"), encoding="utf-8") as f:
+                gh_txt = f.read()
+            self.assertEqual(gh_txt.count("https://github.com/example/release/download/v1"), 2)
+            self.assertIn("[GitHub Releases (~820 МиБ / 860 МБ)](https://github.com/example/release/download/v1)", gh_txt)
 
 
 if __name__ == "__main__":
