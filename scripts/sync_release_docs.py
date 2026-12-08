@@ -137,62 +137,17 @@ def render_supported_devices_md(ssot):
     return "\n".join(lines)
 
 
-def _render_download_btn_svg(width, bg, stroke, bar, icon_stroke, text_fill, tag_fill, aria, left_text, right_text, right_size, animate_scan=False):
+def _render_download_btn_svg(width, bg, stroke, bar, icon_stroke, text_fill, tag_fill, aria, left_text, right_text, right_size):
     right_x = width - 20
-    if not animate_scan:
-        return (
-            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} 48" width="{width}" height="48" role="img" aria-label="{aria}">\n'
-            f'  <rect width="{width}" height="48" fill="{bg}" stroke="{stroke}"/>\n'
-            f'  <rect width="5" height="48" fill="{bar}"/>\n'
-            f'  <g transform="translate(20,12)" fill="none" stroke="{icon_stroke}" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
-            '    <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>\n'
-            "  </g>\n"
-            f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="{text_fill}">{left_text}</text>\n'
-            f'  <text x="{right_x}" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="{right_size}" fill="{tag_fill}">{right_text}</text>\n'
-            "</svg>"
-        )
-
-    dur_str = "11.00s"
-    end_x = width + 6
-    tx_vals = f"-34 0;-34 0;{end_x} 0;{end_x} 0;-34 0"
-    tx_kt = "0;0.12;0.72;0.73;1"
-    op_vals = "0;0;1;1;0;0"
-    op_kt = "0;0.12;0.17;0.67;0.72;1"
-    icon_peak_t = f"{0.12 + 0.60 * (32 - (-10)) / (end_x + 34):.4f}"
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} 48" width="{width}" height="48" role="img" aria-label="{aria}">\n'
-        "  <defs>\n"
-        f'    <clipPath id="dlc"><rect x="5" y="1" width="{width - 6}" height="46"/></clipPath>\n'
-        '    <clipPath id="dlgw"><rect x="11" y="1" width="26" height="46"><animateTransform attributeName="transform" type="translate" values="' + tx_vals + '" keyTimes="' + tx_kt + '" dur="' + dur_str + '" repeatCount="indefinite"/></rect></clipPath>\n'
-        '    <linearGradient id="dlg" x1="0" y1="0" x2="1" y2="0">\n'
-        f'      <stop offset="0%" stop-color="{bar}" stop-opacity="0"/>\n'
-        f'      <stop offset="65%" stop-color="{bar}" stop-opacity="0.22"/>\n'
-        f'      <stop offset="100%" stop-color="{bar}" stop-opacity="0.44"/>\n'
-        "    </linearGradient>\n"
-        "  </defs>\n"
         f'  <rect width="{width}" height="48" fill="{bg}" stroke="{stroke}"/>\n'
-        '  <g clip-path="url(#dlc)">\n'
-        '    <g opacity="0">\n'
-        '      <rect x="0" y="1" width="24" height="46" fill="url(#dlg)"/>\n'
-        f'      <rect x="24" y="1" width="2.2" height="46" fill="{bar}"/>\n'
-        '      <rect x="24.4" y="1" width="0.9" height="46" fill="#FFFFFF" opacity="0.95"/>\n'
-        f'      <animate attributeName="opacity" values="{op_vals}" keyTimes="{op_kt}" dur="{dur_str}" repeatCount="indefinite"/>\n'
-        f'      <animateTransform attributeName="transform" type="translate" values="{tx_vals}" keyTimes="{tx_kt}" dur="{dur_str}" repeatCount="indefinite"/>\n'
-        "    </g>\n"
-        "  </g>\n"
         f'  <rect width="5" height="48" fill="{bar}"/>\n'
-        f'  <rect width="5" height="48" fill="#FFFFFF" opacity="0"><animate attributeName="opacity" values="0;0;0.75;0;0" keyTimes="0;0.02;0.055;0.11;1" dur="{dur_str}" repeatCount="indefinite"/></rect>\n'
         f'  <g transform="translate(20,12)" fill="none" stroke="{icon_stroke}" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter">\n'
-        f'    <animate attributeName="stroke" values="{icon_stroke};{icon_stroke};#FFFFFF;{icon_stroke};{icon_stroke}" keyTimes="0;0.14;{icon_peak_t};0.23;1" dur="{dur_str}" repeatCount="indefinite"/>\n'
         '    <path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 17v3h16v-3"/>\n'
         "  </g>\n"
         f'  <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="{text_fill}">{left_text}</text>\n'
         f'  <text x="{right_x}" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="{right_size}" fill="{tag_fill}">{right_text}</text>\n'
-        '  <g clip-path="url(#dlgw)" opacity="0">\n'
-        f'    <animate attributeName="opacity" values="0;0;0.95;0.95;0;0" keyTimes="{op_kt}" dur="{dur_str}" repeatCount="indefinite"/>\n'
-        f'    <text x="58" y="30" font-family="Consolas, \'Cascadia Mono\', monospace" font-size="14" font-weight="700" fill="{bar}">{left_text}</text>\n'
-        f'    <text x="{right_x}" y="30" text-anchor="end" font-family="Consolas, monospace" font-size="{right_size}" fill="#FFFFFF">{right_text}</text>\n'
-        "  </g>\n"
         "</svg>"
     )
 
@@ -205,12 +160,10 @@ def render_svg_assets(ssot):
     btn_ru = _render_download_btn_svg(
         406, "#142C17", "#76B900", "#A2FF38", "#B8FF44", "#F4FFF5", "#9EF01A",
         f"Скачать {ver} v2", f"СКАЧАТЬ {ver} v2.0", f"[STABLE • {mib} МиБ]", 12,
-        animate_scan=True,
     )
     btn_en = _render_download_btn_svg(
         414, "#142C17", "#76B900", "#A2FF38", "#B8FF44", "#F4FFF5", "#9EF01A",
         f"Download {ver} v2", f"DOWNLOAD {ver} v2.0", f"[STABLE • {mib} MiB]", 12,
-        animate_scan=True,
     )
 
     return {
