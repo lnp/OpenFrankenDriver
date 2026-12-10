@@ -63,9 +63,9 @@ class TestSyncReleaseDocs(unittest.TestCase):
             self.assertIn("(10 моделей / конфигураций)", sup)
             self.assertIn("| 10 | `PCI\\VEN_10DE&DEV_0010` | **NVIDIA GeForce RTX 6090** |", sup)
 
-            with open(os.path.join(td, "assets", "btn_download_v2_ru.svg"), encoding="utf-8") as f:
+            with open(os.path.join(td, "assets", "btn_download_v201_ru.svg"), encoding="utf-8") as f:
                 svg_ru = f.read()
-            self.assertIn("625.10 v2.0", svg_ru)
+            self.assertIn("625.10 v2.0.1", svg_ru)
             self.assertIn("[STABLE • 850 МиБ]", svg_ru)
 
             with open(os.path.join(td, "README_EN.md"), encoding="utf-8") as f:

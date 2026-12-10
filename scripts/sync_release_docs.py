@@ -152,24 +152,39 @@ def _render_download_btn_svg(width, bg, stroke, bar, icon_stroke, text_fill, tag
     )
 
 
-def render_svg_assets(ssot):
+def render_svg_assets(ssot, release_ver="v2.0.1"):
     """Return mapping of relative SVG paths -> deterministic XML content."""
     ver = ssot["version"]
     mib = ssot["size_mib"]
+    rver = release_ver if release_ver.startswith("v") else f"v{release_ver}"
+    slug = re.sub(r"[^0-9A-Za-z]", "", rver) or "v201"
 
     btn_ru = _render_download_btn_svg(
         406, "#142C17", "#76B900", "#A2FF38", "#B8FF44", "#F4FFF5", "#9EF01A",
-        f"Скачать {ver} v2", f"СКАЧАТЬ {ver} v2.0", f"[STABLE • {mib} МиБ]", 12,
+        f"Скачать {ver} {rver}", f"СКАЧАТЬ {ver} {rver}", f"[STABLE • {mib} МиБ]", 12,
     )
     btn_en = _render_download_btn_svg(
         414, "#142C17", "#76B900", "#A2FF38", "#B8FF44", "#F4FFF5", "#9EF01A",
-        f"Download {ver} v2", f"DOWNLOAD {ver} v2.0", f"[STABLE • {mib} MiB]", 12,
+        f"Download {ver} {rver}", f"DOWNLOAD {ver} {rver}", f"[STABLE • {mib} MiB]", 12,
     )
 
     return {
-        os.path.join("assets", "btn_download_v2_ru.svg"): btn_ru,
-        os.path.join("assets", "btn_download_v2_en.svg"): btn_en,
+        os.path.join("assets", f"btn_download_{slug}_ru.svg"): btn_ru,
+        os.path.join("assets", f"btn_download_{slug}_en.svg"): btn_en,
     }
+
+
+def _read_current_v2_release(repo_dir):
+    """Extract existing v2 release version tag from assets/btn_download_v2*_ru.svg, defaulting to v2.0.1."""
+    assets_dir = os.path.join(repo_dir, "assets")
+    if os.path.isdir(assets_dir):
+        for fn in sorted(os.listdir(assets_dir)):
+            if re.fullmatch(r"btn_download_v2[^_]*_ru\.svg", fn):
+                with open(os.path.join(assets_dir, fn), "r", encoding="utf-8") as f:
+                    m = re.search(rf"СКАЧАТЬ\s+{VER_RX}\s+(v2(?:\.\d+)+)", f.read())
+                if m:
+                    return m.group(1)
+    return "v2.0.1"
 
 
 def render_v1_svg_assets(driver_ver, release_ver, mib):
@@ -382,7 +397,7 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
 
     out = text
     out = re.sub(rf"NVIDIA-{VER_RX}%20WHQL", f"NVIDIA-{ver}%20WHQL", out)
-    out = re.sub(rf"OpenFrankenDriver {VER_RX} v2(?: Beta)?", f"OpenFrankenDriver {ver} v2", out)
+    out = re.sub(rf"OpenFrankenDriver {VER_RX} v2(?:\.\d+)*(?: Beta)?", f"OpenFrankenDriver {ver} v2", out)
     out = re.sub(rf"OpenFrankenDriver_v2(?:_Beta)?_{VER_RX}\.exe", f"OpenFrankenDriver_v2_{ver}.exe", out)
 
     if is_ru:
@@ -420,7 +435,7 @@ def update_readme_text(text, ssot, is_ru, download_url=None):
     if download_url:
         clean_url = download_url.strip()
         out = re.sub(
-            r'(<a href=")https?://[^"]+?("><img src="assets/btn_download_v2_(?:ru|en)\.svg")',
+            r'(<a href=")https?://[^"]+?("><img src="assets/btn_download_v2[^"]*_(?:ru|en)\.svg")',
             rf"\g<1>{clean_url}\g<2>",
             out,
         )
@@ -500,6 +515,7 @@ def sync_all(
     exe_path=None,
     size_bytes=None,
     download_url=None,
+    release_ver=None,
     v1_driver_ver=None,
     v1_ver=None,
     v1_mib=None,
@@ -508,9 +524,10 @@ def sync_all(
 ):
     """Synchronize (or check) all generated docs and SVG assets; returns list of changed relpaths."""
     ssot = load_ssot(repo_dir, version=version, exe_path=exe_path, size_bytes=size_bytes)
+    rver = release_ver or _read_current_v2_release(repo_dir)
     targets = {
         os.path.join("docs", "SUPPORTED_DEVICES.md"): render_supported_devices_md(ssot),
-        **render_svg_assets(ssot),
+        **render_svg_assets(ssot, release_ver=rver),
     }
     has_v1_updates = any(x is not None for x in (v1_driver_ver, v1_ver, v1_mib, v1_url))
     if v1_driver_ver or v1_ver or v1_mib is not None:
@@ -599,6 +616,7 @@ def main():
     parser = argparse.ArgumentParser(description="Sync docs/SUPPORTED_DEVICES.md, README*.md, and SVG assets from SSOT data")
     parser.add_argument("--repo", default=REPO_DEFAULT, help="Repository root path")
     parser.add_argument("--version", default=None, help="Driver version string (e.g. 621.40)")
+    parser.add_argument("--release-ver", default=None, help="v2 release badge label (e.g. v2.0.1)")
     parser.add_argument("--exe", default=None, help="Built monolithic installer .exe to measure exact size")
     parser.add_argument("--download-url", default=None, help="Updated download URL for v2 README links")
     parser.add_argument("--v1-driver-ver", default=None, help="Updated v1 NVIDIA driver version (e.g. 625.14)")
@@ -613,6 +631,7 @@ def main():
         version=args.version,
         exe_path=args.exe,
         download_url=args.download_url,
+        release_ver=args.release_ver,
         v1_driver_ver=args.v1_driver_ver,
         v1_ver=args.v1_ver,
         v1_mib=args.v1_mib,
