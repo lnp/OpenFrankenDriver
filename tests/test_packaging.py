@@ -685,14 +685,51 @@ class TestPackagingAndGuards(unittest.TestCase):
         struct.pack_into("<II", signed_pe, opt + 112 + 4 * 8, 0x200, 128)  # SECURITY DataDirectory
         self.assertTrue(rust_build._pe_has_authenticode_sig(bytes(signed_pe)))
 
-        # 4. showcase_v12.bin packed items stay synchronized with games_showcase.json IDs
+        # 4. showcase_v12.bin decodes all records (strings, flags, RLE payload) matching games_showcase.json
         with open(os.path.join(REPO_ROOT, "data", "games_showcase.json"), "r", encoding="utf-8") as f:
-            gs_ids = {item["id"] for item in json.load(f)}
+            gs_items = json.load(f)
         with open(os.path.join(REPO_ROOT, "data", "showcase_v12.bin"), "rb") as f:
             bin_data = f.read()
         self.assertEqual(bin_data[:8], pack_showcase_v12.MAGIC)
-        cnt = struct.unpack_from("<H", bin_data, 8)[0]
-        self.assertEqual(cnt, len(gs_ids))
+        cnt, cols, rows = struct.unpack_from("<HBB", bin_data, 8)
+        self.assertEqual(cnt, len(gs_items))
+        pos = 12
+        for expected in gs_items:
+            unpacked_strs = []
+            for _ in range(8):
+                (slen,) = struct.unpack_from("<H", bin_data, pos)
+                pos += 2
+                unpacked_strs.append(bin_data[pos : pos + slen].decode("utf-8"))
+                pos += slen
+            cid, title, title_en, quote, quote_en, author, author_en, kind = unpacked_strs
+            (flags,) = struct.unpack_from("<B", bin_data, pos)
+            pos += 1
+            (rle_len,) = struct.unpack_from("<I", bin_data, pos)
+            pos += 4
+            rle = bin_data[pos : pos + rle_len]
+            pos += rle_len
+            self.assertEqual(len(rle), rle_len)
+            self.assertEqual(cid, expected["id"])
+            self.assertEqual(title, expected.get("title") or "")
+            self.assertEqual(title_en, expected.get("title_en") or "")
+            self.assertEqual(quote, expected.get("quote") or "")
+            self.assertEqual(quote_en, expected.get("quote_en") or "")
+            self.assertEqual(author, expected.get("author") or "")
+            self.assertEqual(author_en, expected.get("author_en") or "")
+            self.assertEqual(kind, expected.get("kind") or "classic")
+            self.assertEqual(bool(flags & 1), bool(expected.get("pinned")))
+            rpos = 0
+            cells = 0
+            while rpos < len(rle):
+                op = rle[rpos]
+                rpos += 1
+                run = (op & 0x7F) + 1
+                cells += run
+                if op & 0x80:
+                    rpos += run * 6
+            self.assertEqual(rpos, len(rle))
+            self.assertEqual(cells, cols * rows)
+        self.assertEqual(pos, len(bin_data))
 
 
     def test_stage2_nvcpl_completeness_secondary_catalog_sdf_priority_and_ntamd64_inject(self):

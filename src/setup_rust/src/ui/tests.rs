@@ -591,11 +591,11 @@ fn component_availability_detects_missing_optional_dirs() {
 
 #[test]
 fn component_availability_detects_from_ofb_toc() {
-    use crate::ofb_archive::{OfbFileEntry, OfbToc, GROUP_BOOTSTRAP, GROUP_CORE, GROUP_PHYSX, GROUP_VCPP};
+    use crate::ofb_archive::{OfbFileEntry, OfbToc, GROUP_CORE, GROUP_PHYSX, GROUP_VCPP};
     let toc = OfbToc {
         dirs: vec![],
         files: vec![
-            OfbFileEntry { rel_path: "PhysX/physx_manifest.json".to_string(), size: 10, group: GROUP_BOOTSTRAP },
+            OfbFileEntry { rel_path: "PhysX/physx_manifest.json".to_string(), size: 10, group: GROUP_PHYSX },
             OfbFileEntry { rel_path: "Display.NVCPL/nvcplui.exe".to_string(), size: 100, group: GROUP_CORE },
             OfbFileEntry { rel_path: "PhysX/PhysXCore.dll".to_string(), size: 200, group: GROUP_PHYSX },
             OfbFileEntry { rel_path: "MSVCRT/vc_redist.x64.exe".to_string(), size: 300, group: GROUP_VCPP },
@@ -1186,4 +1186,48 @@ fn unpack_error_on_components_locks_stage_5_and_clears_when_optional_physx_unche
         DeleteDC(mem);
         ReleaseDC(std::ptr::null_mut(), scr_dc);
     }
+}
+
+#[test]
+fn poll_unpack_state_does_not_mutate_skip_flags_on_checkbox_toggle() {
+    use crate::ofb_archive::{OfbFileEntry, OfbToc, UnpackShared, GROUP_CORE, GROUP_PHYSX, GROUP_VCPP};
+    let toc = OfbToc {
+        dirs: vec![],
+        files: vec![
+            OfbFileEntry { rel_path: "Display.Driver/nv_dispi.inf".to_string(), size: 1000, group: GROUP_CORE },
+            OfbFileEntry { rel_path: "PhysX/physx_manifest.json".to_string(), size: 500, group: GROUP_PHYSX },
+            OfbFileEntry { rel_path: "MSVCRT/vc_redist.x64.exe".to_string(), size: 500, group: GROUP_VCPP },
+        ],
+        chunks: vec![],
+    };
+    let shared = UnpackShared::from_toc(&toc);
+    let mut avail = ComponentAvailability::default();
+    avail.physx = true;
+    avail.vcpp = true;
+    let mut st = make_test_app_state(
+        PathBuf::from("."),
+        gpu::PackageMeta::default(),
+        gpu::SystemSummary::default(),
+        avail,
+        Vec::new(),
+        1000,
+    );
+    st.screen = Screen::Components;
+    st.opts.install_physx = false;
+    st.opts.install_vcpp = false;
+    st.unpack_shared = Some(Arc::clone(&shared));
+    st.had_overlay_unpack = true;
+    let _ = st.poll_unpack_state(1100);
+    assert!(!shared.skip_physx.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!shared.skip_vcpp.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
+fn uninst_crt_token_matches_uninstaller_progress_milestones() {
+    assert_eq!(super::uninst_crt_token(15), "UNINST:STOP_SVC");
+    assert_eq!(super::uninst_crt_token(30), "UNINST:PNPUTIL");
+    assert_eq!(super::uninst_crt_token(58), "UNINST:NVCPL");
+    assert_eq!(super::uninst_crt_token(75), "UNINST:PHYSX");
+    assert_eq!(super::uninst_crt_token(92), "UNINST:CLEANUP");
+    assert_eq!(super::uninst_crt_token(100), "UNINST:DONE");
 }

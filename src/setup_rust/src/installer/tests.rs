@@ -2075,3 +2075,219 @@ fn clean_install_with_hdaudio_scans_phantoms_once_and_nvcpl_empty_list_requires_
         .expect_err("empty nvcpl_required_files must still require nvcplui.exe");
     assert!(err.contains("nvcplui.exe"), "unexpected error: {err}");
 }
+
+#[test]
+fn clean_install_preserves_inf_addreg_keys_while_removing_bloat() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    ops.reg_set_string(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\CoProcManager",
+        "Keep",
+        "1",
+        RegView::Native64,
+    )
+    .unwrap();
+    ops.reg_set_string(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters\Global\DrsPath",
+        "NVDRS_PATH",
+        r"C:\ProgramData\NVIDIA Corporation\Drs",
+        RegView::Native64,
+    )
+    .unwrap();
+    ops.reg_set_string(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\NvCplApi",
+        "Api",
+        "1",
+        RegView::Native64,
+    )
+    .unwrap();
+    ops.reg_set_string(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\NvTelemetry",
+        "OptIn",
+        "1",
+        RegView::Native64,
+    )
+    .unwrap();
+    ops.reg_set_string(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Installer2",
+        "Old",
+        "1",
+        RegView::Native64,
+    )
+    .unwrap();
+
+    let mut opts = InstallOptions::default();
+    opts.clean_install = true;
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    opts.install_nvpi = false;
+    run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect("--clean should succeed");
+
+    assert!(ops.reg_key_exists(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\CoProcManager",
+        RegView::Native64
+    ));
+    assert!(ops.reg_key_exists(
+        r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters\Global\DrsPath",
+        RegView::Native64
+    ));
+    assert!(ops.reg_key_exists(r"HKLM\SOFTWARE\NVIDIA Corporation\NvCplApi", RegView::Native64));
+    assert!(!ops.reg_key_exists(r"HKLM\SOFTWARE\NVIDIA Corporation\NvTelemetry", RegView::Native64));
+    assert!(!ops.reg_key_exists(r"HKLM\SOFTWARE\NVIDIA Corporation\Installer2", RegView::Native64));
+}
+
+#[test]
+fn upgrade_rollback_restarts_container_and_preserves_existing_physx_and_arp() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    ops.running_services
+        .borrow_mut()
+        .insert("nvdisplay.containerlocalsystem".to_string());
+    let existing_physx = ops
+        .program_files_x86()
+        .join("NVIDIA Corporation")
+        .join("PhysX")
+        .join("Common")
+        .join("PhysXLoader.dll");
+    ops.seed_file(&existing_physx, b"EXISTING_PHYSX");
+    let official_arp = format!(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{}Display.Driver",
+        meta.official_arp_prefix
+    );
+    ops.reg_set_string(&official_arp, "DisplayName", "NVIDIA Graphics Driver", RegView::Native64)
+        .unwrap();
+
+    // Seed package PhysX so Step 8 executes before Step 9 fails
+    ops.seed_file(&root.join("PhysX").join("files").join("PhysXNew.dll"), b"NEW_PHX");
+    ops.seed_file(
+        &root.join("PhysX").join("physx_manifest.json"),
+        br#"{"version":"9.26","copy_files":[{"source":"files\\PhysXNew.dll","target":"Common\\PhysXNew.dll"}],"registries":[]}"#,
+    );
+
+    // Force failure at Step 9 after PhysX step completed
+    ops.remove_file(&root.join("Display.NVCPL").join("nvcpluir.dll")).unwrap();
+
+    let mut opts = InstallOptions::default();
+    opts.clean_install = false;
+    opts.install_hdaudio = false;
+    opts.install_nvpi = false;
+    opts.install_physx = true;
+    opts.install_nvcpl = true;
+
+    let _ = run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect_err("missing NVCPL DLL should roll back");
+
+    assert!(
+        ops.is_service_running("NVDisplay.ContainerLocalSystem"),
+        "NVDisplay.ContainerLocalSystem must be restarted after rollback"
+    );
+    assert!(
+        ops.path_is_file(&existing_physx),
+        "pre-existing PhysX must survive non-clean upgrade rollback"
+    );
+    assert!(
+        ops.reg_key_exists(&official_arp, RegView::Native64),
+        "official ARP entry must not be deleted before Step 10 succeeds"
+    );
+}
+
+#[test]
+fn confirm_display_install_accepts_mixed_branch_multi_gpu() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    ops.active_nv_display.set(true);
+    *ops.active_nv_versions.borrow_mut() = vec!["474.89".to_string(), meta.driver_version.clone()];
+
+    let mut opts = InstallOptions::default();
+    opts.clean_install = false;
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    opts.install_nvpi = false;
+
+    run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect("mixed-branch multi-GPU where one healthy NVIDIA GPU matches target version should succeed");
+}
+
+#[test]
+fn clean_post_stage_physx_uninstall_ignores_pkg_root_manifest() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    ops.seed_file(
+        &root.join("PhysX").join("physx_manifest.json"),
+        br#"{"version":"9.99","upgrade_codes":["{DEADBEEF-0000-0000-0000-000000000001}"],"copy_files":[],"registries":[]}"#,
+    );
+    let mut opts = InstallOptions::default();
+    opts.clean_install = true;
+    opts.install_physx = false;
+    opts.install_hdaudio = false;
+    opts.install_nvpi = false;
+
+    run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect("--clean --no-physx should succeed");
+
+    let trace = ops.trace.borrow().join("\n");
+    assert!(
+        !trace.contains("{DEADBEEF-0000-0000-0000-000000000001}"),
+        "Step 6 cleanup must not read pkg_root PhysX manifest before wait_physx(): {trace}"
+    );
+}
+
+#[test]
+fn hdaudio_3010_defers_reboot_without_forcing_system_reboot() {
+    let ops = VirtualOps::new_empty();
+    let (root, meta, sys) = make_pkg(&ops);
+    ops.seed_file(&root.join("HDAudio").join("nvhda.inf"), b"[Version]\n");
+    for f in &meta.display_verify_files {
+        ops.seed_file(&ops.system_directory().join(f), b"verified");
+    }
+    *ops.cmd_hook.borrow_mut() = Box::new(|exe, args, v| {
+        if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") {
+            if args.iter().any(|a| a.to_ascii_lowercase().ends_with("nvhda.inf")) {
+                v.oem_infs.borrow_mut().insert("oem4.inf".to_string());
+                return Ok((3010, "Published Name: oem4.inf\n".to_string(), false));
+            }
+            if args.contains(&"/add-driver") {
+                v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+                v.driver_store_dirs.borrow_mut().insert(
+                    r"c:\windows\inf\oem99.inf".to_string(),
+                    PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_sim"),
+                );
+                return Ok((0, "Published Name: oem99.inf\n".to_string(), false));
+            }
+        }
+        Ok((0, String::new(), false))
+    });
+
+    let mut opts = InstallOptions::default();
+    opts.clean_install = false;
+    opts.install_hdaudio = true;
+    opts.install_physx = false;
+    opts.install_nvpi = false;
+
+    let mut crt_msgs = Vec::new();
+    let rep = run_install_with_ops(
+        &ops,
+        &root,
+        &meta,
+        &sys,
+        &opts,
+        |_, _| {},
+        |s| crt_msgs.push(s.to_string()),
+    )
+    .expect("HDAudio 3010 must not abort install");
+
+    assert!(
+        !rep.reboot_required,
+        "HDAudio 3010 alone must not force system reboot_required when display GPU is healthy"
+    );
+    assert!(
+        crt_msgs.iter().any(|m| m == "HDA.OK[DEFER_REBOOT]"),
+        "expected HDA.OK[DEFER_REBOOT] in CRT stream: {crt_msgs:?}"
+    );
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("nvhda.inf")),
+        "expected deferred activation warning mentioning nvhda.inf: {:?}",
+        rep.warnings
+    );
+}

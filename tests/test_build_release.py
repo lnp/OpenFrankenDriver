@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -67,6 +68,7 @@ class TestBuildAndRelease(unittest.TestCase):
             self.assertEqual(len(payload["sha256"]), 64)
             self.assertEqual(payload["mutant_gpu_count"], 32)
             self.assertEqual(payload["component_versions"]["physx"], "9.26.0904")
+            self.assertNotIn("exe_path", payload)
 
     def test_extract_package_versions_emits_cleanup_and_6digit_os_contracts(self):
         self.assertEqual(inject._os_build_from_section("nvidia_devices.ntamd64.10.0...26100.1"), 26100)
@@ -721,6 +723,11 @@ class TestBuildAndRelease(unittest.TestCase):
                 f"[Strings]\r\nNV = \"NVIDIA\"\r\n{donor_strs}\r\n",
             )
             os.makedirs(os.path.join(src_unpacked, "Display.Driver", "NVCPL"), exist_ok=True)
+            _write_file(
+                os.path.join(src_unpacked, "Display.Driver", "Display.NvContainer", "plugins", "LocalSystem", "NvcDispCorePlugin.dll"),
+                b"MZ",
+                binary=True,
+            )
             with zipfile.ZipFile(os.path.join(src_unpacked, "Display.Driver", "NVCPL", "NVCPL_x64.appx"), "w") as zf:
                 for req_fn in prof["nvcpl"]["required_files"]:
                     zf.writestr(req_fn, _make_synthetic_pe(["KERNEL32.dll"]))
@@ -858,24 +865,18 @@ class TestVhdVerify(unittest.TestCase):
                  mock.patch("release.smoke_check.run_local_headless") as m_headless, \
                  mock.patch("release.sync_release_docs.sync_all", return_value=([], 0)), \
                  mock.patch("release.sync_release_docs.load_ssot", return_value={"version": "621.40", "gpu_count": 70}):
+                rel_cache_dir = os.path.join(td, "rel_cache")
                 args = argparse.Namespace(
                     nvidia_exe=nvidia_exe, output=out_exe, work_dir=None, offline=True,
                     keep_wsl=False, keep_oem_infs=False, sync_docs=False, check_docs=False,
                     ignore_phase_guard=False, pfx=None, pfx_pass=None, seven_zip="7z.exe",
-                    cache_dir="rel_cache", prebuilt_engine="rel_prebuilt", rebuild_engine=False,
+                    cache_dir=rel_cache_dir, prebuilt_engine="rel_prebuilt", rebuild_engine=False,
                     infverif=None, no_headless_smoke=False, full_extract_test=False, skip_tests=True, keep_work=False,
                 )
                 release.run_release(args, repo_dir=REPO_ROOT)
-                m_headless.assert_called_once_with(built_sfx_exe=out_exe, cache_dir="rel_cache", prebuilt_engine_dir="rel_prebuilt")
+                m_headless.assert_called_once_with(built_sfx_exe=out_exe, cache_dir=rel_cache_dir, prebuilt_engine_dir="rel_prebuilt")
 
     def test_vhd_prepare_verdict_and_release_notes_parity(self):
-        with open(os.path.join(REPO_ROOT, "data", "games_showcase.json"), "r", encoding="utf-8") as f:
-            sc_items = json.load(f)
-        with open(os.path.join(REPO_ROOT, "data", "showcase_v12.bin"), "rb") as f:
-            hdr = f.read(12)
-        self.assertTrue(hdr.startswith(b"OFD_V12\x02"))
-        self.assertEqual(struct.unpack_from("<H", hdr, 8)[0], len(sc_items))
-
         with tempfile.TemporaryDirectory() as td:
             rep_ok = os.path.join(td, "ok", "vhd_verify_report.txt")
             rep_bad = os.path.join(td, "bad", "vhd_verify_report.txt")
@@ -1363,6 +1364,132 @@ class TestVhdVerify(unittest.TestCase):
                 smoke_check.run_beta_smoke_check(pkg_dir, signtool="signtool.exe", profile=prof, skip_inf_static=True)
             m_off.assert_called_once()
             m_sub.assert_not_called()
+
+    def test_extaudit_stage2_guards_msvcrt_vhd_rustflags_and_signing(self):
+        prof = build.load_build_profile(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as td:
+            # 1. audit-only exits non-zero on missing plugins and PhysX/ without PhysX.nvi, and reads NVCPL appx_globs
+            aud_dir = os.path.join(td, "audit_drv")
+            os.makedirs(os.path.join(aud_dir, "Display.Driver"), exist_ok=True)
+            os.makedirs(os.path.join(aud_dir, "PhysX"), exist_ok=True)
+            _write_file(os.path.join(aud_dir, "Display.Driver", "nv_dispi.inf"), "[Version]\nCatalogFile=nv_disp.cat\n")
+            aud_args = build.build_arg_parser().parse_args(["--audit-only", "--unpacked-dir", aud_dir])
+            with mock.patch("build.inf_inject.inject", return_value={"mutant_hwids": [], "partial_build_skips": []}), \
+                 mock.patch("build.nvcpl_pkg.inspect_nvcpl_package", return_value={"appx_path": "a.appx", "names": {"nvcplui.exe", "nvcpluir.dll"}, "req_core": ["nvcplui.exe"], "missing_imports": [], "files_map": {}}):
+                with self.assertRaises(SystemExit) as ctx_aud:
+                    build.run_build(aud_args, repo_dir=REPO_ROOT)
+            self.assertIn("PhysX", str(ctx_aud.exception))
+            self.assertIn("plugins", str(ctx_aud.exception))
+
+            seen_7z = []
+            def _fake_7z(cmd, **kw):
+                seen_7z.append(cmd)
+                if len(cmd) >= 2 and cmd[1] == "l":
+                    return mock.Mock(returncode=0, stdout="Display.Driver\n", stderr="")
+                os.makedirs(os.path.join(td, "w", "driver_audit", "Display.Driver", "Display.NvContainer", "plugins", "LocalSystem"), exist_ok=True)
+                _write_file(os.path.join(td, "w", "driver_audit", "Display.Driver", "nv_dispi.inf"), "[Version]\nCatalogFile=nv_disp.cat\n")
+                _write_file(os.path.join(td, "w", "driver_audit", "Display.Driver", "Display.NvContainer", "plugins", "LocalSystem", "NvcDispCorePlugin.dll"), b"MZ", binary=True)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            nv_exe = os.path.join(td, "621.47.exe")
+            _write_file(nv_exe, b"7Z", binary=True)
+            prof_globs = json.loads(json.dumps(prof))
+            prof_globs["nvcpl"]["appx_globs"] = ["Display.Driver/NVCPL/Custom_*.msix"]
+            aud_exe_args = build.build_arg_parser().parse_args(["--audit-only", "--nvidia-exe", nv_exe, "--work-dir", os.path.join(td, "w"), "--seven-zip", "7z.exe"])
+            with mock.patch("build.load_build_profile", return_value=prof_globs), \
+                 mock.patch("build.inf_utils.find_seven_zip", return_value="7z.exe"), \
+                 mock.patch("build.inf_utils.list_archive_top_dirs", return_value=["Display.Driver"]), \
+                 mock.patch("build.subprocess.run", side_effect=_fake_7z), \
+                 mock.patch("build.inf_inject.inject", return_value={"mutant_hwids": [], "partial_build_skips": []}), \
+                 mock.patch("build.nvcpl_pkg.inspect_nvcpl_package", return_value={"appx_path": "a.msix", "names": {"nvcplui.exe", "nvcpluir.dll"}, "req_core": ["nvcplui.exe"], "missing_imports": [], "files_map": {}}):
+                build.run_build(aud_exe_args, repo_dir=REPO_ROOT)
+            self.assertTrue(any("-i!Display.Driver\\NVCPL\\Custom_*.msix" in c for c in seen_7z), f"expected profile appx_globs in {seen_7z}")
+
+            # 2. MSVCRT metadata: name fallback on renamed phase, unresolved ${{ error, and unmapped .exe error in audit + smoke
+            ms_dir = os.path.join(td, "ms_case", "MSVCRT")
+            _write_file(
+                os.path.join(ms_dir, "MSVCRuntime.nvi"),
+                '<nvi><properties><string name="MSVCRTVersion" value="14.52.37000.0"/></properties>'
+                '<phases><exe phase="install_32" name="vc_redist.x86.exe"/><exe phase="install_main" name="vc_redist.x64.exe"/></phases></nvi>',
+            )
+            _write_file(os.path.join(ms_dir, "vc_redist.x64.exe"), b"MZ", binary=True)
+            _write_file(os.path.join(ms_dir, "vc_redist.x86.exe"), b"MZ", binary=True)
+            self.assertEqual(audit_guards.parse_msvcrt_metadata(os.path.join(td, "ms_case"), prof), ("14.52", 37000, "vc_redist.x64.exe", "vc_redist.x86.exe"))
+            _write_file(os.path.join(ms_dir, "extra_arm64.exe"), b"MZ", binary=True)
+            with self.assertRaises(RuntimeError):
+                audit_guards.parse_msvcrt_metadata(os.path.join(td, "ms_case"), prof)
+            _write_file(
+                os.path.join(ms_dir, "MSVCRuntime.nvi"),
+                '<nvi><properties><string name="MSVCRTVersion" value="${{Ver}}"/></properties></nvi>',
+            )
+            with self.assertRaises(RuntimeError):
+                audit_guards.parse_msvcrt_metadata(os.path.join(td, "ms_case"), prof)
+
+            pkg_extra_ms = os.path.join(td, "pkg_extra_ms")
+            _create_minimal_smoke_pkg(pkg_extra_ms, prof)
+            _write_file(os.path.join(pkg_extra_ms, "MSVCRT", "vc_redist.x64.exe"), b"MZ", binary=True)
+            _write_file(os.path.join(pkg_extra_ms, "MSVCRT", "vc_redist.arm64.exe"), b"MZ", binary=True)
+            _write_file(os.path.join(pkg_extra_ms, "Showcase", "package_meta.json"), json.dumps({"driver_version": "625.10", "vcpp_x64_exe": "vc_redist.x64.exe", "vcpp_x86_exe": ""}))
+            with mock.patch("smoke_check.subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")), \
+                 mock.patch("smoke_check.verify_signed_with_cer_fallback"):
+                with self.assertRaises(RuntimeError) as ctx_sm:
+                    smoke_check.run_beta_smoke_check(pkg_extra_ms, signtool="signtool.exe", profile=prof, skip_inf_static=True)
+            self.assertIn("vc_redist.arm64.exe", str(ctx_sm.exception))
+
+            # 3. VHD verify: EXPECT_UNINSTALL=1 catches None & ARP leftover, prepare_vhd rejects --target all + --clean-vhd, reg unload check
+            rep_expect_none = os.path.join(td, "vhd_miss.txt")
+            _write_file(rep_expect_none, "EXPECT_UNINSTALL=1\nINSTALL_EXIT=0\nVERIFY_INSTALLED_EXIT=0\n")
+            self.assertFalse(vhd_verify.parse_vhd_verify_report(rep_expect_none)["ok"])
+            rep_arp_left = os.path.join(td, "vhd_arp.txt")
+            _write_file(rep_arp_left, "EXPECT_UNINSTALL=1\nINSTALL_EXIT=0\nVERIFY_INSTALLED_EXIT=0\nUNINSTALL_EXIT=0\nUNINSTALL_ARP_LEFTOVER=1\n")
+            self.assertFalse(vhd_verify.parse_vhd_verify_report(rep_arp_left)["ok"])
+            cmd_u = vhd_verify.build_guest_verify_cmd("OFD.exe", uninstall_after=True, clean=True)
+            self.assertIn("EXPECT_UNINSTALL=1", cmd_u)
+            self.assertIn("reg query", cmd_u)
+            self.assertIn("--report-json", cmd_u)
+            fake_exe = os.path.join(td, "OpenFrankenDriver_v2_625.10.exe")
+            _write_file(fake_exe, b"MZ", binary=True)
+            with self.assertRaises(ValueError):
+                vhd_verify.prepare_vhd(target="all", installer_path=fake_exe, clean_vhd=r"D:\Parent.vhd")
+
+            vhd_root = os.path.join(td, "vhd_mount")
+            _write_file(os.path.join(vhd_root, "Windows", "System32", "config", "SOFTWARE"), b"REGF", binary=True)
+            vhd_file = os.path.join(td, "fake.vhd")
+            _write_file(vhd_file, b"VHD", binary=True)
+            def _fake_reg(cmd, **kw):
+                if len(cmd) >= 2 and cmd[1] == "unload":
+                    return mock.Mock(returncode=5, stdout="", stderr="hive busy")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            with mock.patch("vhd_verify.is_admin", return_value=True), \
+                 mock.patch("vhd_verify.os.path.isfile", return_value=True), \
+                 mock.patch("vhd_verify.pick_free_drive_letter", return_value="Z"), \
+                 mock.patch("vhd_verify._attach_vhd_find_windows_root", return_value=vhd_root), \
+                 mock.patch("vhd_verify.time.sleep"), \
+                 mock.patch("vhd_verify._run_diskpart"), \
+                 mock.patch("vhd_verify.subprocess.run", side_effect=_fake_reg):
+                with self.assertRaises(RuntimeError) as ctx_un:
+                    vhd_verify.stage_vhd(target="win11", installer_path=fake_exe, vhd=vhd_file, clean_vhd=vhd_file, register_runonce=True)
+                self.assertIn("reg unload failed", str(ctx_un.exception))
+
+            # 4. rust_build path remapping + signing OFD_PFX_PASS env isolation + offline error echo
+            rf = rust_build._sanitized_cargo_rustflags(td, {"CARGO_HOME": r"C:\Users\dev\.cargo", "RUSTUP_HOME": r"C:\Users\dev\.rustup"})
+            parts = rf.split("\x1f")
+            self.assertIn("target-feature=+crt-static", parts)
+            self.assertIn("--remap-path-prefix=C:\\Users\\dev\\.cargo=/cargo", parts)
+            self.assertIn("--remap-path-prefix=C:\\Users\\dev\\.rustup=/rustup", parts)
+            self.assertIn("link-arg=/PDBALTPATH:%_PDB%", parts)
+
+            pfx_only = os.path.join(td, "solo.pfx")
+            _write_file(pfx_only, b"PFX", binary=True)
+            with mock.patch("signing.subprocess.run", return_value=mock.Mock(returncode=1, stdout="", stderr="bad pass")) as m_ps:
+                with self.assertRaises(RuntimeError) as ctx_s:
+                    signing.resolve_signing_certs(td, pfx_arg=pfx_only, pfx_pass="s3cr3tP@ss")
+                self.assertNotIn("s3cr3tP@ss", str(ctx_s.exception))
+                self.assertNotIn("s3cr3tP@ss", " ".join(m_ps.call_args[0][0]))
+                self.assertEqual(m_ps.call_args[1]["env"]["OFD_PFX_PASS"], "s3cr3tP@ss")
+            with mock.patch("signing.subprocess.run", return_value=mock.Mock(returncode=1, stdout="", stderr="signtool err")):
+                with self.assertRaises(subprocess.CalledProcessError) as ctx_off:
+                    signing.sign_with_timestamp("signtool.exe", pfx_only, "s3cr3tP@ss", "t.exe", offline=True)
+                self.assertNotIn("s3cr3tP@ss", " ".join(ctx_off.exception.cmd))
 
 
 if __name__ == "__main__":

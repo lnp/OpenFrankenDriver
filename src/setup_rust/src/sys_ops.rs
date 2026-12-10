@@ -73,7 +73,7 @@ pub trait SystemOps {
 
     fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)>;
     fn enum_pci_nvidia_devices(&self, present_only: bool) -> Vec<win32::EnumDevice>;
-    fn active_nvidia_display_state(&self) -> (bool, Option<String>);
+    fn active_nvidia_display_state(&self) -> (bool, Vec<String>);
     fn check_and_fix_msi_interrupt_mode(&self) -> bool;
     fn remove_phantom_nvidia_devices(&self) -> usize;
     fn remove_dangling_root_devices(&self, prefixes: &[&str]) -> usize;
@@ -221,7 +221,7 @@ impl SystemOps for LiveWin32Ops {
     fn check_nvidia_gpu_devnode_status(&self) -> Vec<(String, u32, u32)> {
         win32::check_nvidia_gpu_devnode_status()
     }
-    fn active_nvidia_display_state(&self) -> (bool, Option<String>) {
+    fn active_nvidia_display_state(&self) -> (bool, Vec<String>) {
         win32::active_nvidia_display_state()
     }
     fn check_and_fix_msi_interrupt_mode(&self) -> bool {
@@ -245,8 +245,8 @@ impl SystemOps for LiveWin32Ops {
     fn verify_package_cert(&self, cer: &Path, catalog: &Path) -> Result<Option<String>, String> {
         win32::verify_package_cer_and_thumbprint(cer, catalog)
     }
-    fn import_cert_to_store(&self, store: &str, cer: &Path, _thumbprint: Option<&str>) -> Result<bool, String> {
-        win32::import_cert_to_machine_store(store, cer)
+    fn import_cert_to_store(&self, store: &str, cer: &Path, thumbprint: Option<&str>) -> Result<bool, String> {
+        win32::import_cert_to_machine_store(store, cer, thumbprint)
     }
     fn delete_cert_from_store(&self, store: &str, thumbprint: &str) -> Result<(), String> {
         let _ = win32::delete_cert_from_machine_store(store, thumbprint)?;
@@ -421,6 +421,7 @@ pub struct VirtualOps {
     pub pci_devices: RefCell<Vec<win32::EnumDevice>>,
     pub active_nv_display: Cell<bool>,
     pub active_nv_version: RefCell<Option<String>>,
+    pub active_nv_versions: RefCell<Vec<String>>,
     pub oem_infs: RefCell<BTreeSet<String>>,
     pub nv_oem_infs: RefCell<Vec<String>>,
     pub nv_display_oems: RefCell<Vec<String>>,
@@ -473,6 +474,7 @@ impl VirtualOps {
             pci_devices: RefCell::new(Vec::new()),
             active_nv_display: Cell::new(true),
             active_nv_version: RefCell::new(None),
+            active_nv_versions: RefCell::new(Vec::new()),
             oem_infs: RefCell::new(BTreeSet::new()),
             nv_oem_infs: RefCell::new(Vec::new()),
             nv_display_oems: RefCell::new(Vec::new()),
@@ -782,8 +784,16 @@ impl SystemOps for VirtualOps {
     fn enum_pci_nvidia_devices(&self, _present_only: bool) -> Vec<win32::EnumDevice> {
         self.pci_devices.borrow().clone()
     }
-    fn active_nvidia_display_state(&self) -> (bool, Option<String>) {
-        (self.active_nv_display.get(), self.active_nv_version.borrow().clone())
+    fn active_nvidia_display_state(&self) -> (bool, Vec<String>) {
+        let vers = self.active_nv_versions.borrow();
+        if !vers.is_empty() {
+            (self.active_nv_display.get(), vers.clone())
+        } else {
+            (
+                self.active_nv_display.get(),
+                self.active_nv_version.borrow().iter().cloned().collect(),
+            )
+        }
     }
     fn check_and_fix_msi_interrupt_mode(&self) -> bool {
         self.trace.borrow_mut().push("MSI_CHECK_FIX".to_string());

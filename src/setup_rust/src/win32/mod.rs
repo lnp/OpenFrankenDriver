@@ -45,6 +45,15 @@ pub use registry::{
 
 pub use ofd_core::gdi_shared::{confirm_yesno_warning_box, show_error_box, show_error_box_owned};
 
+/// Restrict runtime DLL loading to `System32` (+ SxS activation context / explicit full paths)
+/// to harden against accidental DLL search-order hijacking from `Downloads`.
+pub fn harden_dll_search_order() {
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
 /// Open an external URL without inheriting admin rights directly into a browser child when possible
 /// (Explorer delegates URL launch at desktop user integrity level).
 pub fn open_url_external(url: &str) {
@@ -166,7 +175,13 @@ pub fn broadcast_env_change() {
     }
 }
 
+/// Enable SE_SHUTDOWN_NAME and trigger clean system reboot (returning error diagnostics on failure).
+pub fn reboot_system_now_detailed() -> Result<(), String> {
+    ofd_core::win_api::reboot_system_now_detailed()
+}
+
 /// Enable SE_SHUTDOWN_NAME and trigger clean system reboot.
+#[allow(dead_code)]
 pub fn reboot_system_now() -> bool {
     ofd_core::win_api::reboot_system_now()
 }
@@ -266,10 +281,22 @@ const CERT_STORE_ADD_REPLACE_EXISTING: u32 = 3;
 /// Import an X.509 certificate file into a LocalMachine certificate store (`Root`, `CA`, `TrustedPublisher`)
 /// natively via `crypt32.dll`. Returns `Ok(true)` if newly added or `Ok(false)` if an identical thumbprint
 /// was already present in that store (still refreshed with `CERT_STORE_ADD_REPLACE_EXISTING`).
-pub fn import_cert_to_machine_store(store_name: &str, cer_path: &Path) -> Result<bool, String> {
+pub fn import_cert_to_machine_store(
+    store_name: &str,
+    cer_path: &Path,
+    expected_thumbprint: Option<&str>,
+) -> Result<bool, String> {
     let handles = query_cer_file(cer_path)?;
     let target_sha1 = unsafe { cert_context_sha1(handles.ctx) }
         .ok_or_else(|| format!("Failed reading SHA-1 thumbprint from {}", cer_path.display()))?;
+    if let Some(exp) = expected_thumbprint.map(str::trim).filter(|s| !s.is_empty()) {
+        if !target_sha1.eq_ignore_ascii_case(exp) {
+            return Err(format!(
+                "Certificate TOCTOU mismatch for {}: expected {exp}, got {target_sha1}",
+                cer_path.display()
+            ));
+        }
+    }
 
     let w_store = to_wide(store_name);
     let h_store = unsafe {

@@ -355,11 +355,13 @@ fn inf_text_has_active_bypass(text: &str, markers: &[String]) -> bool {
     let effective: Vec<&str> = if markers.is_empty() {
         vec!["RM1457588"]
     } else {
-        markers.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect()
+        let trimmed: Vec<&str> = markers.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        if trimmed.is_empty() {
+            vec!["RM1457588"]
+        } else {
+            trimmed
+        }
     };
-    if effective.is_empty() {
-        return true;
-    }
     text.lines().any(|line| {
         let clean = ofd_core::text::strip_inf_comment(line);
         let cols: Vec<&str> = clean.split(',').map(|s| s.trim()).collect();
@@ -1083,6 +1085,9 @@ mod tests {
         assert!(inf_bytes_have_active_bypass(b"HKR,,RM1457588,0x00010001,0x01\r\n", &markers));
         assert!(inf_bytes_have_active_bypass(b"HKR,,RM1457588,0x00010001,0X0001\r\n", &markers));
         assert!(!inf_bytes_have_active_bypass(b"HKR,,RM1457588,0x00010001,0x00\r\n", &markers));
+        let empty_markers = vec![String::new(), "   ".to_string()];
+        assert!(!inf_bytes_have_active_bypass(b"HKR,,OTHER,0x00010001,1\r\n", &empty_markers));
+        assert!(inf_bytes_have_active_bypass(b"HKR,,RM1457588,0x00010001,1\r\n", &empty_markers));
 
         // Large non-Display Net INF mentioning nvlddmkm late in comments must be rejected fast by [Version] prefix guard
         let mut net_inf = b"[Version]\r\nClass=Net\r\nClassGUID={4d36e972-e325-11ce-bfc1-08002be10318}\r\n[Strings]\r\n".to_vec();

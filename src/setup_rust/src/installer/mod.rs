@@ -178,6 +178,7 @@ struct InstallTxn {
     prior_display_store_infs: Vec<PathBuf>,
     new_oems: Vec<String>,
     preserve_display_on_rollback: bool,
+    restart_container_on_rollback: bool,
     display_undo_floor: usize,
     undo_ops: Vec<UndoOp>,
     committed: bool,
@@ -190,6 +191,7 @@ impl InstallTxn {
             prior_display_store_infs: Vec::new(),
             new_oems: Vec::new(),
             preserve_display_on_rollback: false,
+            restart_container_on_rollback: false,
             display_undo_floor: 0,
             undo_ops: Vec::new(),
             committed: false,
@@ -276,6 +278,9 @@ impl InstallTxn {
             );
             self.backup_dir = None;
             self.new_oems.clear();
+        }
+        if self.restart_container_on_rollback {
+            let _ = ops.start_service("NVDisplay.ContainerLocalSystem", 12_000);
         }
     }
 
@@ -381,11 +386,11 @@ fn push_dir_backup_undo(
     key_file: &str,
     bak_prefix: &str,
     txn: &mut InstallTxn,
-) -> bool {
+) -> Result<bool, String> {
     let had_existing = ops.path_is_file(&dst_dir.join(key_file));
     if !had_existing {
         txn.undo_ops.push(UndoOp::RemoveDirAll(dst_dir.to_path_buf()));
-        return false;
+        return Ok(false);
     }
     let bak_dir = ops.temp_dir().join(format!("{bak_prefix}_{}", ops.pid()));
     let _ = ops.remove_dir_all(&bak_dir);
@@ -395,16 +400,17 @@ fn push_dir_backup_undo(
                 bak_dir,
                 dst_dir: dst_dir.to_path_buf(),
             });
+            Ok(true)
         }
         Ok(_) => {
             let _ = ops.remove_dir_all(&bak_dir);
+            Ok(true)
         }
         Err(e) => {
-            ops.log_line(&format!("Warning: backup of {} failed ({e}).", dst_dir.display()));
             let _ = ops.remove_dir_all(&bak_dir);
+            Err(format!("Failed to backup {} before overwrite: {e}", dst_dir.display()))
         }
     }
-    true
 }
 
 fn rollback_with_bg<G: FnMut(&str)>(
@@ -484,6 +490,7 @@ fn install_optional_inf_group(
     meta: &PackageMeta,
     txn: &mut InstallTxn,
     reboot_required: &mut bool,
+    escalate_reboot_on_3010: bool,
     warnings: &mut Vec<String>,
     installed: &mut Vec<String>,
     on_crt: &mut dyn FnMut(&str),
@@ -516,8 +523,22 @@ fn install_optional_inf_group(
                     }
                 }
                 if rc == 3010 {
-                    *reboot_required = true;
-                    on_crt(&format!("{crt_prefix}.OK[REBOOT]"));
+                    if escalate_reboot_on_3010 {
+                        *reboot_required = true;
+                        on_crt(&format!("{crt_prefix}.OK[REBOOT]"));
+                    } else {
+                        ops.log_line(&format!(
+                            "{log_prefix} {inf_name} returned 3010 (device busy / CR_REMOVE_VETOED); deferred until next reboot because display driver is active."
+                        ));
+                        warnings.push(format!(
+                            "{installed_label} ({inf_name}): {}",
+                            tr(
+                                "полностью активируется после следующей перезагрузки Windows (видеодрайвер уже работает)",
+                                "will finish activating on the next Windows reboot (display driver is already active)",
+                            )
+                        ));
+                        on_crt(&format!("{crt_prefix}.OK[DEFER_REBOOT]"));
+                    }
                 } else if let Some(detail) = ok_detail {
                     on_crt(&format!("{crt_prefix}.OK[{detail}]"));
                 } else {
@@ -686,6 +707,7 @@ where
     }
 
     // Step 1: Stop active tray/CPL/container processes & services (non-destructive until package stage succeeds!)
+    txn.restart_container_on_rollback = ops.is_service_running("NVDisplay.ContainerLocalSystem");
     on_progress(5, tr("[1/10] Подготовка системы и остановка служб...", "[1/10] Preparing system & stopping active services..."));
     cleanup::stop_processes_and_services_pre_stage(ops, meta, opts.clean_install, &mut on_crt);
 
@@ -949,8 +971,6 @@ where
     } else {
         cleanup::cleanup_legacy_and_caches(ops, meta, false);
         on_crt("CACHE.PURGE:NV+GL");
-        let _ = cleanup::cleanup_official_arp_entries(ops, meta, false);
-        on_crt("ARP.CLEAN:CONFLICTS");
     }
 
     if opts.install_nvcpl {
@@ -1106,6 +1126,7 @@ where
             meta,
             &mut txn,
             &mut reboot_required,
+            false,
             &mut warnings,
             &mut installed,
             &mut on_crt,
@@ -1132,6 +1153,7 @@ where
             meta,
             &mut txn,
             &mut reboot_required,
+            false,
             &mut warnings,
             &mut installed,
             &mut on_crt,
@@ -1169,7 +1191,10 @@ where
         if !physx_msi_handled_early {
             on_crt("PHX.UNINST:OLD_MSI");
         }
-        txn.undo_ops.push(UndoOp::UninstallPhysx(Some(pkg_root.to_path_buf())));
+        let had_existing_physx = ops.path_is_dir(&physx_manifest::physx_install_root_with_ops(ops));
+        if !had_existing_physx {
+            txn.undo_ops.push(UndoOp::UninstallPhysx(Some(pkg_root.to_path_buf())));
+        }
         let done_code_refs: Vec<&str> = physx_msi_uninstalled_codes.iter().map(String::as_str).collect();
         let (phx_cnt, phx_msi_reboot) = match physx_manifest::install_with_ops_ex(ops, pkg_root, !physx_msi_handled_early, &done_code_refs) {
             Ok(c) => c,
@@ -1190,7 +1215,13 @@ where
     if opts.install_nvpi && ops.path_is_file(&pkg_root.join("NVProfileInspector").join("nvidiaProfileInspector.exe")) {
         on_progress(83, tr("Установка NVIDIA Profile Inspector...", "Installing NVIDIA Profile Inspector..."));
         let nvpi_dst = ops.program_files_64().join("NVIDIA Corporation").join("Profile Inspector");
-        let had_existing_nvpi = push_dir_backup_undo(ops, &nvpi_dst, "nvidiaProfileInspector.exe", "ofd_nvpi_bak", &mut txn);
+        let had_existing_nvpi = match push_dir_backup_undo(ops, &nvpi_dst, "nvidiaProfileInspector.exe", "ofd_nvpi_bak", &mut txn) {
+            Ok(had) => had,
+            Err(e) => {
+                rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
+                return Err(e);
+            }
+        };
         if !had_existing_nvpi {
             if let Some(programs) = ops.sh_folder_path(win32::CSIDL_COMMON_PROGRAMS) {
                 let lnk = programs.join("NVIDIA Corporation").join("NVIDIA Profile Inspector.lnk");
@@ -1277,8 +1308,14 @@ where
             return Err(e);
         }
         let nvcpl_dst = ops.program_files_64().join("NVIDIA Corporation").join("Control Panel Client");
-        if !push_dir_backup_undo(ops, &nvcpl_dst, "nvcplui.exe", "ofd_nvcpl_bak", &mut txn) {
-            txn.undo_ops.push(UndoOp::RemoveDirAll(nvcpl_dst.clone()));
+        let had_existing_nvcpl = match push_dir_backup_undo(ops, &nvcpl_dst, "nvcplui.exe", "ofd_nvcpl_bak", &mut txn) {
+            Ok(had) => had,
+            Err(e) => {
+                rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
+                return Err(e);
+            }
+        };
+        if !had_existing_nvcpl {
             txn.undo_ops.push(UndoOp::DeleteRegTree(
                 r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\nvcplui.exe".to_string(),
                 RegView::Native64,
@@ -1348,6 +1385,10 @@ where
         on_crt("VC++.DONE[OK]");
     }
     post_install::finish_ngx_update_bg(ops, ngx_bg_task.take(), &mut on_crt);
+    if !opts.clean_install {
+        let _ = cleanup::cleanup_official_arp_entries(ops, meta, false);
+        on_crt("ARP.CLEAN:CONFLICTS");
+    }
     if !opts.clean_install && !need_pre_purge && !prior_display_oems.is_empty() && !active_oems.is_empty() {
         if install_step_reboot_pending {
             ops.log_line(&format!(

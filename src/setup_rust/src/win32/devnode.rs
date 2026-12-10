@@ -421,38 +421,40 @@ pub(super) struct ActiveDisplayProbe {
     pub driver_version: Option<String>,
 }
 
-pub(super) fn evaluate_active_nvidia_display_state(probes: &[ActiveDisplayProbe]) -> (bool, Option<String>) {
+pub(super) fn evaluate_active_nvidia_display_state(probes: &[ActiveDisplayProbe]) -> (bool, Vec<String>) {
     let mut any_active = false;
-    let mut first_ver: Option<String> = None;
+    let mut versions: Vec<String> = Vec::new();
     for p in probes {
         if !p.is_display_gpu || !p.healthy_prob0 {
             continue;
         }
         if !p.is_display_class || p.driver_key_empty {
-            return (false, None);
+            return (false, Vec::new());
         }
         if p.inf_path_lower.contains("display.inf") || p.provider_lower.contains("microsoft") {
-            return (false, None);
+            return (false, Vec::new());
         }
         if p.provider_lower.contains("nvidia") || (p.provider_lower.is_empty() && p.inf_path_lower.starts_with("oem")) {
             any_active = true;
-            if first_ver.is_none() {
-                first_ver = p.driver_version.clone();
+            if let Some(ref v) = p.driver_version {
+                if !versions.iter().any(|existing| existing == v) {
+                    versions.push(v.clone());
+                }
             }
         } else {
-            return (false, None);
+            return (false, Vec::new());
         }
     }
     if any_active {
-        (true, first_ver)
+        (true, versions)
     } else {
-        (false, None)
+        (false, Vec::new())
     }
 }
 
-/// Returns `(has_active, formatted_nvidia_version)` when every healthy (`Problem == 0`) PCI VEN_10DE Display GPU
+/// Returns `(has_active, formatted_nvidia_versions)` when every healthy (`Problem == 0`) PCI VEN_10DE Display GPU
 /// (device Class == "Display", bound `driver_key`, and not Microsoft Basic Display Adapter) is bound to NVIDIA.
-pub fn active_nvidia_display_state() -> (bool, Option<String>) {
+pub fn active_nvidia_display_state() -> (bool, Vec<String>) {
     let mut probes = Vec::new();
     for dev in enum_pci_nvidia_devices(true) {
         if !dev.is_display_gpu {

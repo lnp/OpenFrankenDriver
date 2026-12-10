@@ -186,7 +186,7 @@ pub(super) fn confirm_display_install(
         ops.log_line("Confirm-install: all NVIDIA GPUs are disabled (Code 22); skipping System32 binary and active driver binding check.");
     } else {
         let check_active_nvidia = || -> Result<bool, String> {
-            let (active_ok, active_ver) = ops.active_nvidia_display_state();
+            let (active_ok, active_vers) = ops.active_nvidia_display_state();
             if !active_ok {
                 return Err(if pnp_no_more_items {
                     tr(
@@ -201,35 +201,37 @@ pub(super) fn confirm_display_install(
                 }
                 .to_string());
             }
-            if let Some(ref ver) = active_ver {
-                if !expected_driver_version.is_empty()
-                    && expected_driver_version != "0.00"
-                    && !crate::gpu::nvidia_versions_match(ver, expected_driver_version)
-                {
-                    if purge_reboot_pending {
-                        ops.log_line(&format!(
-                            "Confirm-install: old version ({ver} != {expected_driver_version}) remains resident pending reboot from OEM purge."
-                        ));
-                        return Ok(true);
-                    }
-                    return Err(if pnp_no_more_items {
-                        format!(
-                            "{} ({ver} != {expected_driver_version}).",
-                            tr(
-                                "pnputil завершил установку с кодом 259, но в системе осталась прежняя версия драйвера",
-                                "pnputil exited 259 and left a mismatched driver version active"
-                            )
-                        )
-                    } else {
-                        format!(
-                            "{} ({ver} != {expected_driver_version}).",
-                            tr(
-                                "Confirm-install не пройден: в системе осталась прежняя версия видеодрайвера",
-                                "Confirm-install failed: mismatched NVIDIA display driver version remains active",
-                            )
-                        )
-                    });
+            if !active_vers.is_empty()
+                && !expected_driver_version.is_empty()
+                && expected_driver_version != "0.00"
+                && !active_vers
+                    .iter()
+                    .any(|ver| crate::gpu::nvidia_versions_match(ver, expected_driver_version))
+            {
+                let ver = &active_vers[0];
+                if purge_reboot_pending {
+                    ops.log_line(&format!(
+                        "Confirm-install: old version ({ver} != {expected_driver_version}) remains resident pending reboot from OEM purge."
+                    ));
+                    return Ok(true);
                 }
+                return Err(if pnp_no_more_items {
+                    format!(
+                        "{} ({ver} != {expected_driver_version}).",
+                        tr(
+                            "pnputil завершил установку с кодом 259, но в системе осталась прежняя версия драйвера",
+                            "pnputil exited 259 and left a mismatched driver version active"
+                        )
+                    )
+                } else {
+                    format!(
+                        "{} ({ver} != {expected_driver_version}).",
+                        tr(
+                            "Confirm-install не пройден: в системе осталась прежняя версия видеодрайвера",
+                            "Confirm-install failed: mismatched NVIDIA display driver version remains active",
+                        )
+                    )
+                });
             }
             Ok(false)
         };

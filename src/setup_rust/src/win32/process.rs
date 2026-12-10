@@ -90,6 +90,7 @@ where
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
     const CREATE_ALWAYS: u32 = 2;
     const OPEN_EXISTING: u32 = 3;
     const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
@@ -100,7 +101,7 @@ where
         CreateFileW(
             w_tmp.as_ptr(),
             GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
             &mut sa,
             CREATE_ALWAYS,
             FILE_ATTRIBUTE_TEMPORARY,
@@ -475,7 +476,7 @@ pub fn schedule_dir_self_cleanup(dir: &Path, remove_empty_parent: bool) {
             if ofd_core::fs_win::is_reparse_point(&p) {
                 let _ = fs::remove_dir(&p).or_else(|_| fs::remove_file(&p));
             } else if ofd_core::fs_win::is_real_dir(&p) {
-                let _ = fs::remove_dir_all(&p);
+                let _ = ofd_core::fs_win::remove_dir_all_clearing_readonly(&p);
             } else {
                 let _ = fs::remove_file(&p);
             }

@@ -20,8 +20,9 @@ except ImportError:
 OFB1_MAGIC = b"OFB1"
 OFB1_VERSION = 1
 OFB1_HEADER_LEN = 24
-DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024
+DEFAULT_CHUNK_SIZE = 32 * 1024 * 1024
 DEFAULT_BROTLI_QUALITY = 7
+DEFAULT_BROTLI_LGWIN = 24
 
 GROUP_BOOTSTRAP = 0
 GROUP_CORE = 1
@@ -68,12 +69,12 @@ def collect_entries(src_dir: str):
     return sorted(dirs), files
 
 
-def _compress_brotli_or_store(raw: bytes, quality: int):
+def _compress_brotli_or_store(raw: bytes, quality: int, lgwin: int = DEFAULT_BROTLI_LGWIN):
     raw_len = len(raw)
     raw_crc = zlib.crc32(raw) & 0xFFFFFFFF
     if quality <= 0 or raw_len == 0 or _brotli is None:
         return raw, CODEC_STORE, raw_len, raw_crc
-    comp = _brotli.compress(raw, quality=quality)
+    comp = _brotli.compress(raw, quality=quality, lgwin=lgwin)
     if len(comp) + 64 < raw_len:
         return comp, CODEC_BROTLI, raw_len, raw_crc
     return raw, CODEC_STORE, raw_len, raw_crc

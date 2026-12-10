@@ -104,14 +104,14 @@ def resolve_signing_certs(repo_dir, pfx_arg=None, pfx_pass="1234"):
                 pass
 
         pfx_q = pfx_path.replace("'", "''")
-        pass_q = pfx_pass.replace("'", "''")
         cer_q = cer_path.replace("'", "''")
+        ps_env = {**os.environ, "OFD_PFX_PASS": pfx_pass}
         ps_chk = (
-            f"$p = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{pfx_q}', '{pass_q}'); "
+            f"$p = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{pfx_q}', $env:OFD_PFX_PASS); "
             f"$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{cer_q}'); "
             "if ($p.Thumbprint -ne $c.Thumbprint) { throw \"Certificate thumbprint mismatch: $($p.Thumbprint) != $($c.Thumbprint)\" }"
         )
-        res_chk = subprocess.run(["powershell", "-NoProfile", "-Command", ps_chk], capture_output=True, text=True)
+        res_chk = subprocess.run(["powershell", "-NoProfile", "-Command", ps_chk], capture_output=True, text=True, env=ps_env)
         if res_chk.returncode != 0:
             raise RuntimeError(
                 f"Signing certificate {cer_path} does not match {pfx_path}: {(res_chk.stderr or res_chk.stdout).strip()}"
@@ -137,15 +137,19 @@ def resolve_signing_certs(repo_dir, pfx_arg=None, pfx_pass="1234"):
                 pass
     else:
         pfx_q = pfx_path.replace("'", "''")
-        pass_q = pfx_pass.replace("'", "''")
         os.makedirs(cache_certs, exist_ok=True)
         exported_cer = os.path.join(cache_certs, os.path.splitext(os.path.basename(pfx_path))[0] + ".cer")
         exp_q = exported_cer.replace("'", "''")
+        ps_env = {**os.environ, "OFD_PFX_PASS": pfx_pass}
         ps_export = (
-            f"$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{pfx_q}', '{pass_q}'); "
+            f"$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{pfx_q}', $env:OFD_PFX_PASS); "
             f"[System.IO.File]::WriteAllBytes('{exp_q}', $c.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))"
         )
-        subprocess.run(["powershell", "-NoProfile", "-Command", ps_export], check=True)
+        res_exp = subprocess.run(["powershell", "-NoProfile", "-Command", ps_export], capture_output=True, text=True, env=ps_env)
+        if res_exp.returncode != 0:
+            raise RuntimeError(
+                f"Failed exporting certificate from {pfx_path}: {(res_exp.stderr or res_exp.stdout).strip()}"
+            )
         cer_path = exported_cer
 
     return pfx_path, cer_path
@@ -172,6 +176,9 @@ def sign_with_timestamp(
             if res.stdout:
                 print(res.stdout.strip())
             return
+        detail = (res.stderr or "").strip() or (res.stdout or "").strip()
+        if detail:
+            print(f"[!] Offline signing failed ({target_path}): {detail}")
         raise subprocess.CalledProcessError(
             res.returncode,
             [signtool, "sign", target_path],

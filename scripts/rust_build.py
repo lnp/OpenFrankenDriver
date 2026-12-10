@@ -90,6 +90,27 @@ def mark_engine_tested(repo_dir, cache_dir=None):
         f.write("ok\n")
 
 
+def _sanitized_cargo_rustflags(repo_dir, env):
+    """Build `CARGO_ENCODED_RUSTFLAGS` preserving `+crt-static` while stripping builder local paths."""
+    encoded_cur = env.get("CARGO_ENCODED_RUSTFLAGS", "").strip()
+    if encoded_cur:
+        flags = [tok for tok in encoded_cur.split("\x1f") if tok]
+    else:
+        flags = env.get("RUSTFLAGS", "").strip().split()
+    if "+crt-static" not in " ".join(flags):
+        flags.extend(["-C", "target-feature=+crt-static"])
+
+    cargo_home = os.path.abspath(env.get("CARGO_HOME") or os.path.join(os.path.expanduser("~"), ".cargo"))
+    rustup_home = os.path.abspath(env.get("RUSTUP_HOME") or os.path.join(os.path.expanduser("~"), ".rustup"))
+    repo_abs = os.path.abspath(repo_dir)
+    for host_path, alias in ((repo_abs, "/ofd"), (cargo_home, "/cargo"), (rustup_home, "/rustup")):
+        if host_path:
+            flags.append(f"--remap-path-prefix={host_path}={alias}")
+    if not any("/PDBALTPATH:" in f.upper() for f in flags):
+        flags.extend(["-C", "link-arg=/PDBALTPATH:%_PDB%"])
+    return "\x1f".join(flags)
+
+
 def _build_rust_binary(repo_dir, package, exe_name, crate_subdir, offline=False):
     """Compile a Rust binary from the workspace (or standalone crate fallback) with static CRT."""
     ws_root = os.path.join(repo_dir, "src")
@@ -116,9 +137,8 @@ def _build_rust_binary(repo_dir, package, exe_name, crate_subdir, offline=False)
 
     print(f"[*] Building {package} ({' '.join(cmd)}, static CRT)...")
     env = os.environ.copy()
-    cur_rustflags = env.get("RUSTFLAGS", "").strip()
-    if cur_rustflags and "+crt-static" not in cur_rustflags:
-        env["RUSTFLAGS"] = f"{cur_rustflags} -C target-feature=+crt-static"
+    env["CARGO_ENCODED_RUSTFLAGS"] = _sanitized_cargo_rustflags(repo_dir, env)
+    env.pop("RUSTFLAGS", None)
     custom_target = env.get("CARGO_TARGET_DIR")
     if custom_target:
         resolved_target = custom_target if os.path.isabs(custom_target) else os.path.join(cwd, custom_target)

@@ -216,6 +216,9 @@ pub(crate) fn install_with_ops_ex(
             RegView::Wow32
         };
         let key = expand_physx_placeholders(&entry.key, &dst_root);
+        if safe_physx_reg_root(&key).is_none() {
+            return Err(format!("Unsafe PhysX registry key outside allowlist: {key}"));
+        }
         if entry.reg_type.is_empty() {
             ops.reg_ensure_key(&key, view)?;
             continue;
@@ -557,6 +560,12 @@ mod tests {
         ops.seed_file(
             &pkg.join("PhysX").join("physx_manifest.json"),
             br#"{"version":"9.26","copy_files":[{"source":"files\\a.dll","target":"Common\\a.dll"}],"registries":[{"view":"x64","key":"HKLM\\SOFTWARE\\AGEIA Technologies","value_name":"Weird","type":"REG_BINARY","value":"01"}]}"#,
+        );
+        assert!(install_with_ops_ex(&ops, pkg, false, &[]).is_err());
+
+        ops.seed_file(
+            &pkg.join("PhysX").join("physx_manifest.json"),
+            br#"{"version":"9.26","copy_files":[{"source":"files\\a.dll","target":"Common\\a.dll"}],"registries":[{"view":"x64","key":"HKLM\\SOFTWARE\\NVIDIA Corporation\\Display","value_name":"Evil","type":"REG_SZ","value":"1"}]}"#,
         );
         assert!(install_with_ops_ex(&ops, pkg, false, &[]).is_err());
     }

@@ -1953,7 +1953,7 @@ mod tests {
                         for ent in rd.flatten() {
                             let p = ent.path();
                             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                                if name.starts_with("OpenFrankenDriver_v2_Beta_") && name.ends_with(".exe") {
+                                if name.starts_with("OpenFrankenDriver_v2_") && name.ends_with(".exe") {
                                     cands.push(p);
                                 }
                             }
@@ -1961,7 +1961,7 @@ mod tests {
                     }
                 }
                 cands.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
-                cands.pop().unwrap_or_else(|| PathBuf::from(r"C:\drivers\OpenFrankenDriver_v2_Beta_missing.exe"))
+                cands.pop().unwrap_or_else(|| PathBuf::from(r"C:\drivers\OpenFrankenDriver_v2_missing.exe"))
             });
         assert!(exe.is_file(), "Monolithic exe missing (pass OFD_TEST_EXE): {}", exe.display());
 

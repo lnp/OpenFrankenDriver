@@ -46,6 +46,7 @@ where
     let pkg_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);
 
     // 1. Stop processes & container service
+    let restart_container = ops.is_service_running("NVDisplay.ContainerLocalSystem");
     on_progress(15, tr("[1/5] Остановка служб и Панели управления NVIDIA...", "[1/5] Stopping services and NVIDIA Control Panel..."));
     crate::installer::cleanup::stop_services_and_processes_from_meta(ops, pkg_meta);
 
@@ -95,6 +96,9 @@ where
             tr("Не удалось удалить некоторые OEM-пакеты драйвера", "Failed to remove one or more driver OEM packages"),
             failed_oems.join(", ")
         );
+        if restart_container {
+            let _ = ops.start_service("NVDisplay.ContainerLocalSystem", 12_000);
+        }
         ops.log_line(&format!("=== Uninstall Failed: {msg} ==="));
         return Err(msg);
     }
@@ -120,7 +124,7 @@ where
     for plugin_key in &pkg_meta.disable_load_services {
         ops.reg_delete_value(plugin_key, "DisableLoad", RegView::Native64);
     }
-    crate::installer::cleanup::cleanup_nvidia_driver_registry(ops);
+    crate::installer::cleanup::cleanup_nvidia_driver_registry(ops, true);
     crate::installer::cleanup::delete_non_display_nvidia_services(ops, pkg_meta);
     crate::installer::cleanup::cleanup_nvidia_uninstall_leftovers(ops);
 
@@ -390,5 +394,31 @@ mod tests {
         assert!(trace.contains("SVC_STOP CustomNvTelemetrySvc"), "{trace}");
         assert!(trace.contains("KILL_PROC CustomNvOverlay.exe"), "{trace}");
         assert!(trace.contains(r#"RM_ROOT_DEVS ["ROOT\\NVFUTURE_DEV"]"#), "{trace}");
+    }
+
+    #[test]
+    fn uninstall_restarts_container_service_on_oem_failure() {
+        let ops = VirtualOps::new_empty();
+        ops.running_services
+            .borrow_mut()
+            .insert("nvdisplay.containerlocalsystem".to_string());
+        *ops.nv_oem_infs.borrow_mut() = vec!["oem77.inf".to_string()];
+        let inf_path = ops.windows_inf_dir().join("oem77.inf");
+        ops.seed_file(&inf_path, b"; oem77");
+        *ops.cmd_hook.borrow_mut() = Box::new(|exe, args, _| {
+            if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe")
+                && args.first() == Some(&"/delete-driver")
+            {
+                return Ok((5, "Access denied".to_string(), false));
+            }
+            Ok((0, String::new(), false))
+        });
+
+        let err = run_uninstall_with_ops(&ops, |_, _| {}).expect_err("failed OEM removal must return Err");
+        assert!(err.contains("oem77.inf"), "{err}");
+        assert!(
+            ops.is_service_running("NVDisplay.ContainerLocalSystem"),
+            "NVDisplay.ContainerLocalSystem must be restarted when uninstall fails before driver removal"
+        );
     }
 }

@@ -164,6 +164,8 @@ def parse_msvcrt_metadata(unpack_dir, profile):
     for tag in root.findall(".//properties/string") + root.findall(".//strings/string"):
         if tag.attrib.get("name") == "MSVCRTVersion" and "value" in tag.attrib:
             raw = tag.attrib["value"].strip()
+            if "${{" in raw:
+                raise RuntimeError(f"Unresolved NVI macro in MSVCRTVersion: {raw}")
             parts = raw.split(".")
             if len(parts) >= 3 and parts[2].isdigit():
                 vcpp_ver = f"{parts[0]}.{parts[1]}"
@@ -178,14 +180,28 @@ def parse_msvcrt_metadata(unpack_dir, profile):
             nm = exe_el.attrib.get("name", "").strip()
             if not nm or "repair" in ph:
                 continue
-            if "x64" in ph or "amd64" in ph:
+            if "${{" in nm:
+                raise RuntimeError(f"Unresolved NVI macro in MSVCRT <exe name>: {nm}")
+            nm_low = nm.lower()
+            if "x64" in ph or "amd64" in ph or "x64" in nm_low or "amd64" in nm_low:
                 parsed_x64 = parsed_x64 or nm
-            elif "x86" in ph:
+            elif "x86" in ph or "x86" in nm_low:
                 parsed_x86 = parsed_x86 or nm
 
     if parsed_x64 is not None or parsed_x86 is not None:
         x64_exe = parsed_x64 or ""
         x86_exe = parsed_x86 or ""
+
+    msvcrt_dir = os.path.join(unpack_dir, "MSVCRT")
+    if os.path.isdir(msvcrt_dir):
+        disk_exes = sorted(fn for fn in os.listdir(msvcrt_dir) if fn.lower().endswith(".exe"))
+        mapped = {x.lower() for x in (x64_exe, x86_exe) if x}
+        unmapped = [fn for fn in disk_exes if fn.lower() not in mapped]
+        if unmapped:
+            raise RuntimeError(
+                f"Unmapped MSVCRT installer exe(s) in {msvcrt_dir}: {unmapped} "
+                f"(parsed x64={x64_exe!r}, x86={x86_exe!r})"
+            )
 
     return vcpp_ver, min_bld, x64_exe, x86_exe
 
@@ -223,10 +239,20 @@ def run_driver_audit(unpack_dir, repo_dir, orig_exe, profile, display_inf="nv_di
     target_inf = os.path.join(unpack_dir, "Display.Driver", display_inf)
     inf_rep = inf_inject.inject(target_inf, dry_run=True, profile=profile, allow_partial_os_skip=True)
 
+    alerts = []
     unknown_phases = check_nvi_phases_guard(unpack_dir, profile, verbose=True)
+    if unknown_phases:
+        alerts.append(f"unknown/invalid NVI manifests: {[u[0] for u in unknown_phases]}")
+    if os.path.isdir(os.path.join(unpack_dir, "PhysX")) and not os.path.isfile(os.path.join(unpack_dir, "PhysX", "PhysX.nvi")):
+        print("[!] ALERT: PhysX/ directory present without PhysX/PhysX.nvi!")
+        alerts.append("missing PhysX/PhysX.nvi while PhysX/ dir exists")
 
-    vcpp_ver, vcpp_min_build, vcpp_x64, vcpp_x86 = parse_msvcrt_metadata(unpack_dir, profile)
-    print(f"[+] MSVCRT detected: VC++ {vcpp_ver} (min Bld={vcpp_min_build}), x64={vcpp_x64}, x86={vcpp_x86}")
+    try:
+        vcpp_ver, vcpp_min_build, vcpp_x64, vcpp_x86 = parse_msvcrt_metadata(unpack_dir, profile)
+        print(f"[+] MSVCRT detected: VC++ {vcpp_ver} (min Bld={vcpp_min_build}), x64={vcpp_x64}, x86={vcpp_x86}")
+    except RuntimeError as exc:
+        print(f"[!] ALERT: MSVCRT metadata error: {exc}")
+        alerts.append(str(exc))
 
     nvcpl_cfg = profile.get("nvcpl", {})
     nvcpl_info = nvcpl_pkg.inspect_nvcpl_package(unpack_dir, profile, resolve_imports=True)
@@ -238,19 +264,25 @@ def run_driver_audit(unpack_dir, repo_dir, orig_exe, profile, display_inf="nv_di
         missing = [f for f in expected if f not in names]
         missing_req = [f for f in req_files if f not in names]
         print(f"[+] NVCPL AppX ({os.path.basename(appx_path)}): {len(names)} entries; missing={missing}")
-        if not missing_req:
+        if missing_req:
+            print(f"[!] ALERT: Missing required NVCPL files: {missing_req}")
+            alerts.append(f"missing required NVCPL files: {missing_req}")
+        else:
             imp_missing = nvcpl_info["missing_imports"]
             if imp_missing:
                 print(f"[!] NVCPL unbundled PE imports: {imp_missing}")
+                alerts.append(f"unbundled NVCPL PE imports: {imp_missing}")
             else:
                 print(f"[+] NVCPL PE imports verified ({len(nvcpl_info['files_map'])} files, zero missing non-system DLLs).")
     else:
         print("[!] NVCPL AppX NOT found under Display.Driver/NVCPL/")
+        alerts.append("NVCPL AppX not found")
 
     if inf_rep.get("skipped_optional_templates"):
         print(f"[i] Optional legacy GPU template(s) skipped (not in driver INF): {inf_rep['skipped_optional_templates']}")
     if inf_rep.get("partial_build_skips"):
         print(f"[!] ALERT: Mutant template(s) unmapped in OS build table(s): {inf_rep['partial_build_skips']}")
+        alerts.append(f"partial_build_skips: {inf_rep['partial_build_skips']}")
     degraded_donors = {
         k: v for k, v in (inf_rep.get("donor_modes") or {}).items()
         if not str(v).startswith("exact")
@@ -270,8 +302,12 @@ def run_driver_audit(unpack_dir, repo_dir, orig_exe, profile, display_inf="nv_di
     unexpected_plugins = find_unexpected_container_plugins(kept_plugins, profile)
     if unexpected_plugins:
         print(f"[!] ALERT: Unexpected Display.NvContainer plugin(s) kept (not in expected list): {unexpected_plugins}")
+        alerts.append(f"unexpected Display.NvContainer plugins: {unexpected_plugins}")
     strip_plug_names = {x.lower() for x in profile.get("prune", {}).get("strip_container_plugins", [])}
     all_plugs = list_container_plugins(unpack_dir)
+    if not all_plugs:
+        print("[!] ALERT: Display.NvContainer/plugins directory missing or empty (moved?)")
+        alerts.append("Display.NvContainer/plugins missing or empty")
     stripped_plugins = [rel for rel in all_plugs if os.path.basename(rel).lower() in strip_plug_names]
     if stripped_plugins:
         print(f"[+] Display.NvContainer plugins stripped ({len(stripped_plugins)}): {stripped_plugins}")
@@ -297,8 +333,10 @@ def run_driver_audit(unpack_dir, repo_dir, orig_exe, profile, display_inf="nv_di
     print(f"[+] Top-level directories ({len(top_dirs)}): kept={sorted(d for d in top_dirs if d.lower() in keep_top)}, stripped={stripped_top}")
     if new_unknown_top:
         print(f"[!] NEW top-level NVIDIA folder(s) outside known list (will be stripped): {new_unknown_top}")
+        alerts.append(f"new unknown top-level directories: {new_unknown_top}")
     print("=" * 75)
     return {
+        "alerts": alerts,
         "unknown_phases": unknown_phases,
         "kept_plugins": kept_plugins,
         "unexpected_plugins": unexpected_plugins,

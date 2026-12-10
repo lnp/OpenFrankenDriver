@@ -570,6 +570,31 @@ def sync_all(
     return changed, ssot
 
 
+def sync_release_notes_if_present(exe_path, download_url, check=False):
+    """Regenerate `<exe>.release_notes.md` from sibling `<exe>.release.json` when `--exe` and `--download-url` are supplied."""
+    if not exe_path or not download_url:
+        return None
+    abs_exe = os.path.abspath(exe_path)
+    rel_json = f"{abs_exe}.release.json"
+    if not os.path.isfile(rel_json):
+        return None
+    with open(rel_json, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    desired = render_release_notes_md(payload, download_url=download_url)
+    notes_path = f"{abs_exe}.release_notes.md"
+    orig = ""
+    if os.path.isfile(notes_path):
+        with open(notes_path, "r", encoding="utf-8") as f:
+            orig = f.read()
+    desired_eol = _normalize_eol(desired, orig) if orig else desired
+    if orig == desired_eol:
+        return None
+    if not check:
+        with open(notes_path, "w", encoding="utf-8", newline="") as f:
+            f.write(desired_eol)
+    return notes_path
+
+
 def main():
     parser = argparse.ArgumentParser(description="Sync docs/SUPPORTED_DEVICES.md, README*.md, and SVG assets from SSOT data")
     parser.add_argument("--repo", default=REPO_DEFAULT, help="Repository root path")
@@ -594,6 +619,9 @@ def main():
         v1_url=args.v1_url,
         check=args.check,
     )
+    notes_changed = sync_release_notes_if_present(args.exe, args.download_url, check=args.check)
+    if notes_changed:
+        changed.append(notes_changed)
     summary = f"ver={ssot['version']}, gpus={ssot['gpu_count']}, size={ssot['size_mib']} MiB / {ssot['size_mb']} MB, slides={ssot['showcase_count']}"
     if args.check:
         if changed:

@@ -13,6 +13,8 @@ import ofb_pack  # noqa: E402
 
 class TestOfbPack(unittest.TestCase):
     def test_group_classification_and_chunk_isolation(self):
+        self.assertEqual(ofb_pack.DEFAULT_CHUNK_SIZE, 32 * 1024 * 1024)
+        self.assertEqual(ofb_pack.DEFAULT_BROTLI_LGWIN, 24)
         self.assertEqual(ofb_pack.classify_group("Showcase/package_meta.json"), ofb_pack.GROUP_BOOTSTRAP)
         self.assertEqual(ofb_pack.classify_group("FrankenDriver/FrankenDriver.cer"), ofb_pack.GROUP_CORE)
         self.assertEqual(ofb_pack.classify_group("PhysX/physx_manifest.json"), ofb_pack.GROUP_PHYSX)

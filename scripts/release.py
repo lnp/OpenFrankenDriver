@@ -41,7 +41,6 @@ def build_release_manifest(exe_path, pkg_meta, ssot, verified_at_utc=None):
     return {
         "version": version,
         "exe_name": os.path.basename(exe_path),
-        "exe_path": os.path.abspath(exe_path),
         "size_bytes": size_bytes,
         "sha256": sha256,
         "mutant_gpu_count": int(ssot.get("gpu_count", 0)),

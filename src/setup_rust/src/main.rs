@@ -163,7 +163,13 @@ fn run_verify_installed_mode_with_ops(
         .as_ref()
         .map(|m| m.driver_version.clone())
         .unwrap_or_default();
-    let active_ver = ops.active_nvidia_display_state().1.unwrap_or_default();
+    let active_vers = ops.active_nvidia_display_state().1;
+    let active_ver = active_vers
+        .iter()
+        .find(|v| !expected_ver.is_empty() && gpu::nvidia_versions_match(v, &expected_ver))
+        .or_else(|| active_vers.first())
+        .cloned()
+        .unwrap_or_default();
     details.push(("expected_version", expected_ver.clone()));
     details.push(("active_driver_version", active_ver.clone()));
 
@@ -322,6 +328,7 @@ Usage: setup.exe [OPTIONS]\r\n\
 }
 
 fn main() {
+    win32::harden_dll_search_order();
     std::panic::set_hook(Box::new(|info| {
         win32::log_line(&format!("FATAL PANIC: {info}"));
     }));
@@ -445,24 +452,38 @@ fn main() {
     let mut pkg_root = resolve_package_root(cli.package_dir.as_deref());
 
     if (cli.validate_package || cli.dry_run) && ofb_meta.is_some() {
+        let early_mode = if cli.validate_package { "validate-package" } else { "dry-run" };
+        let ofb_ver = ofb_meta.as_ref().map(|m| m.version.as_str()).unwrap_or("");
         let Some(ref cur_exe) = cur_exe_opt else {
+            let msg = "Failed to resolve current executable path for OFB1 unpack.".to_string();
+            win32::log_line(&msg);
+            write_json_report(cli.report_json.as_deref(), early_mode, false, 1, ofb_ver, &[], &[msg]);
             std::process::exit(1);
         };
         let meta_ofb = ofb_meta.as_ref().unwrap();
         let toc = match ofb_archive::load_toc(cur_exe, meta_ofb) {
             Ok(t) => t,
             Err(e) => {
-                ofd_core::cli::write_console(&format!("OFB1 TOC FAILED: {e}"));
+                let msg = format!("OFB1 TOC FAILED: {e}");
+                win32::log_line(&msg);
+                ofd_core::cli::write_console(&msg);
+                write_json_report(cli.report_json.as_deref(), early_mode, false, 1, ofb_ver, &[], &[msg]);
                 std::process::exit(1);
             }
         };
         let temp_root = std::env::temp_dir().join(format!("ofd_cli_{}", std::process::id()));
         ofb_archive::cleanup_partial_unpack_dir(&temp_root);
-        let skip_px = cli.no_physx || cli.uninstall;
-        let skip_vc = cli.no_vcpp || cli.uninstall || cli.dry_run;
+        let (skip_px, skip_vc) = if cli.validate_package {
+            (false, false)
+        } else {
+            (cli.no_physx || cli.uninstall, cli.no_vcpp || cli.uninstall)
+        };
         if let Err(e) = ofb_archive::extract_all_sync(cur_exe, meta_ofb, &toc, &temp_root, skip_px, skip_vc) {
             ofb_archive::cleanup_partial_unpack_dir(&temp_root);
-            ofd_core::cli::write_console(&format!("OFB1 EXTRACT FAILED: {e}"));
+            let msg = format!("OFB1 EXTRACT FAILED: {e}");
+            win32::log_line(&msg);
+            ofd_core::cli::write_console(&msg);
+            write_json_report(cli.report_json.as_deref(), early_mode, false, 1, ofb_ver, &[], &[msg]);
             std::process::exit(1);
         }
         if cli.validate_package {

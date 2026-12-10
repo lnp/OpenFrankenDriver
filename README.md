@@ -31,7 +31,7 @@
 
 <br>
 
-<a href="https://disk.yandex.ru/d/Z8H0s2wQKBtYcg"><img src="assets/btn_download_v2_ru.svg" alt="Скачать OpenFrankenDriver 621.47 v2 (Яндекс Диск, ~911 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_v3_half.svg" alt="Поддержать проект на Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_v3_ru_half.svg" alt="Поддержать через ЮMoney (410012971644163)" height="48"></a>
+<a href="https://disk.yandex.ru/d/hrmO6P74yyTibQ"><img src="assets/btn_download_v2_ru.svg" alt="Скачать OpenFrankenDriver 621.47 v2 (Яндекс Диск, ~871 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_v3_half.svg" alt="Поддержать проект на Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_v3_ru_half.svg" alt="Поддержать через ЮMoney (410012971644163)" height="48"></a>
 <br>
 <a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_ru.svg" alt="Скачать OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Яндекс.Диск" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1_flat.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) на GitHub" height="48"></a>
 <br>
@@ -59,24 +59,24 @@
 - **Использует встроенный Internet Explorer (`MSHTML`):** интерфейс `NVI2UI.DLL` строится вокруг ActiveX-контейнера `AtlAxWin140` / `CLSID_WebBrowser` и подгружает экран прогресса через внешний `iframe` на `gfwsl.geforce.com`.
 - **Навязывает `NVIDIA App` и телеметрию:** тащит Chromium (`libcef.dll`), фоновые контейнеры `NvContainer.*`, службы `NvTelemetry` и плагин `_nvtopps`, а классическую Win32 Панель управления прячет за Microsoft Store — из-за чего на урезанных и LTSC-сборках Windows она часто не ставится вообще.
 
-В **OpenFrankenDriver v2** прослойка `NVI2` и `NVIDIA App` удалены полностью. Единый нативный инсталлятор [`src/setup_rust`](src/setup_rust) открывается мгновенно (`< 50 мс`), параллельно в фоне разворачивает `OFB1` Brotli-пакет (стадия `РАСПАКОВКА` за **~2–4 секунды**), мгновенно подбирает оптимальный `.inf` по PCI Hardware ID (`nv_dispi.inf`), нативно доверяет сертификату через `crypt32.dll` (без `certutil.exe`), ставит драйвер напрямую через Windows SetupAPI и `pnputil` (мгновенно перецентрируя окно при смене разрешения и параллельно доустанавливая VC++), отключает `_nvtopps` (`DisableLoad=1`) и разворачивает автономную Win32-панель `nvcplui.exe`. Всё вместе укладывается в **~75–85 секунд**.
+В **OpenFrankenDriver v2** прослойка `NVI2` и `NVIDIA App` удалены полностью. Единый нативный инсталлятор [`src/setup_rust`](src/setup_rust) открывается мгновенно (`< 50 мс`), параллельно в фоне разворачивает `OFB1` Brotli-пакет (стадия `РАСПАКОВКА` прямо в главном окне), мгновенно подбирает оптимальный `.inf` по PCI Hardware ID (`nv_dispi.inf`), нативно доверяет сертификату через `crypt32.dll` (без `certutil.exe`), ставит драйвер напрямую через Windows SetupAPI и `pnputil` (мгновенно перецентрируя окно при смене разрешения и параллельно доустанавливая VC++), отключает `_nvtopps` (`DisableLoad=1`) и разворачивает автономную Win32-панель `nvcplui.exe`. Всё вместе укладывается примерно в **~1.5 минуты**.
 
 ---
 
 ## Быстрая установка
 
-1. **Скачайте установщик** по кнопке в шапке или по прямой ссылке: <!--OFD:DL_LINK_RU-->[Яндекс Диск (~911 МиБ / 955 МБ)](https://disk.yandex.ru/d/Z8H0s2wQKBtYcg)<!--/OFD:DL_LINK_RU-->.
+1. **Скачайте установщик** по кнопке в шапке или по прямой ссылке: <!--OFD:DL_LINK_RU-->[Яндекс Диск (~871 МиБ / 913 МБ)](https://disk.yandex.ru/d/hrmO6P74yyTibQ)<!--/OFD:DL_LINK_RU-->.
 2. *(При упорной Ошибке 43 или переходе со старых/битых сборок)* Удалите предыдущий драйвер через **DDU (Display Driver Uninstaller)** в безопасном режиме Windows.
 3. Запустите `OpenFrankenDriver_v2_621.47.exe` *(при срабатывании Windows SmartScreen нажмите «Подробнее» -> «Выполнить в любом случае» — пакет подписан локальным сертификатом проекта; отключать проверку подписи драйверов Windows и включать `testsigning` не нужно)*.
-4. Главное окно открывается мгновенно (`< 50 мс`), пока в фоне (за **~2–4 секунды**) идёт распаковка под Крипером:
+4. Главное окно открывается мгновенно (`< 50 мс`), пока в фоне идёт распаковка под Крипером:
    - Отметьте нужные компоненты (видеодрайвер + классическая Панель управления Win32, HD Audio, PhysX, VC++ Runtime, **NVIDIA Profile Inspector v3.0.2.1** — по умолчанию включён).
    - **При переходе с официального драйвера NVIDIA** галочка **«Чистая установка»** включается автоматически по умолчанию (включает `stage` нового INF, остановку служб `NVIDIA App`/`NvTelemetry`, удаление их каталогов, кэшей шейдеров и прежних OEM INF; быстрый прямой апгрейд и `--clean` пропускают медленный 2+ ГБ `/export-driver`, а при необходимости выгрузки старого драйвера ядра установщик сам предложит перезагрузку в конце).
    - По умолчанию включена опция **«Запретить перезапись через Windows Update»** — сохраняет прежние значения политик перед блокировкой и не даёт Windows Update молча затереть драйвер стоковым (возвращаются при снятии галочки или удалении).
 5. Через **~1.5 минуты** видеокарта заработает без Ошибки 43, а классическая **Панель управления NVIDIA** появится в контекстном меню рабочего стола, на рабочем столе и в меню «Пуск». Временная папка распаковки удаляется автоматически после завершения установки.
 
 > **CLI и логи:**
-> - Тихая установка: `OpenFrankenDriver_v2_621.47.exe --silent` (также `-s`, `/s`, `/q`, `--clean`, `--no-clean` / `--upgrade`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=ru|en`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>`; возвращает код `3010`, если требуется перезагрузка).
-> - Проверка и автоматизация (единый `.exe` или распакованный `setup.exe`): `--verify` (проверка CRC32 оверлея `OFB1`), `--dry-run` (симуляция в виртуальной ФС/реестре без изменений ОС), `--validate-package`, `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
+> - Тихая установка: `OpenFrankenDriver_v2_621.47.exe --silent` (также `-s`, `/s`, `/q`, `--clean`, `--no-clean` / `--upgrade`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `/allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=ru|en`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>`; возвращает код `3010`, если требуется перезагрузка ядра).
+> - Проверка и автоматизация (единый `.exe` или распакованный `setup.exe`): `--verify` (проверка CRC32 оверлея `OFB1`), `--dry-run` (симуляция в виртуальной ФС/реестре без изменений ОС), `--validate-package` (включая `--report-json`), `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
 > - Удаление: **Параметры -> Установленные приложения -> OpenFrankenDriver** или `"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` для тихого удаления).
 > - Лог установки: `%ProgramData%\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`, либо кнопка **`Копировать лог`** в окне установщика). Подробнее — в [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
@@ -145,7 +145,7 @@
 
 ### Способ 2: Полный релиз и ручная сборка
 
-Для полного релизного прогона (пересборка бинарников без `--prebuilt-engine`, обновление документации/SVG и проверка пакета) используйте [`scripts/release.py`](scripts/release.py), а пошаговые команды ручной сборки (`inject.py`, `makecat`, `signtool`, `cargo build` и упаковка `OFB1` через `ofb_pack.py`) вынесены в единый справочник [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) и [ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Для полного релизного прогона (автотесты, пересборка через `--rebuild-engine` или переиспользование кеша движка, проверка пакета и опциональное обновление документации/SVG через `--sync-docs`) используйте [`scripts/release.py`](scripts/release.py), а пошаговые команды ручной сборки (`inject.py`, `makecat`, `signtool`, `cargo build` и упаковка `OFB1` через `ofb_pack.py`) вынесены в единый справочник [HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) и [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 

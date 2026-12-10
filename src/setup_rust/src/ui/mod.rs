@@ -42,6 +42,22 @@ pub struct OfbBackgroundUnpack {
     pub join: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 
+pub(super) fn uninst_crt_token(pct: u32) -> &'static str {
+    if pct <= 15 {
+        "UNINST:STOP_SVC"
+    } else if pct <= 30 {
+        "UNINST:PNPUTIL"
+    } else if pct <= 58 {
+        "UNINST:NVCPL"
+    } else if pct <= 75 {
+        "UNINST:PHYSX"
+    } else if pct < 100 {
+        "UNINST:CLEANUP"
+    } else {
+        "UNINST:DONE"
+    }
+}
+
 pub fn run_gui(
     pkg_root: PathBuf,
     meta: PackageMeta,
@@ -263,7 +279,7 @@ pub fn run_gui(
         let reboot = state_back.should_reboot_on_exit;
         let uninstall_ok = state_back.uninstall_succeeded;
         let install_report = state_back.install_report.clone();
-        let error_text = state_back.error_text.clone();
+        let error_text = state_back.error_text.clone().or_else(|| state_back.unpack_error.clone());
         let driver_ver = state_back.meta.driver_version.clone();
         let finished_ok = uninstall_ok || install_report.is_some();
         let had_error = error_text.is_some();
@@ -304,14 +320,17 @@ pub fn run_gui(
             }
             ofd_core::cli::write_json_report(Some(rp), mode, finished_ok && !had_error, code, &driver_ver, &details, &errs);
         }
-        if reboot && !win32::reboot_system_now() {
-            win32::show_error_box(
-                "openfrankendriver",
-                tr(
-                    "Не удалось инициировать перезагрузку автоматически. Пожалуйста, перезагрузите компьютер вручную.",
-                    "Could not trigger automatic system reboot. Please restart your computer manually.",
-                ),
-            );
+        if reboot {
+            if let Err(err_detail) = win32::reboot_system_now_detailed() {
+                win32::log_line(&format!("WARNING: automatic system reboot failed ({err_detail})."));
+                win32::show_error_box(
+                    "openfrankendriver",
+                    tr(
+                        "Не удалось инициировать перезагрузку автоматически. Пожалуйста, перезагрузите компьютер вручную.",
+                        "Could not trigger automatic system reboot. Please restart your computer manually.",
+                    ),
+                );
+            }
         }
         code
     }
@@ -1259,19 +1278,7 @@ unsafe fn start_uninstall_worker(hwnd: HWND, st: &mut AppState) {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let last_tok = std::cell::Cell::new("");
             uninstaller::run_uninstall_with_meta(&meta, move |pct, text| {
-                let tok = if pct <= 15 {
-                    "UNINST:STOP_SVC"
-                } else if pct <= 30 {
-                    "UNINST:NVCPL"
-                } else if pct <= 50 {
-                    "UNINST:PHYSX"
-                } else if pct <= 75 {
-                    "UNINST:PNPUTIL"
-                } else if pct < 100 {
-                    "UNINST:CLEANUP"
-                } else {
-                    "UNINST:DONE"
-                };
+                let tok = uninst_crt_token(pct);
                 {
                     let mut g = w_cb.lock().unwrap_or_else(|e| e.into_inner());
                     g.percent = pct;
@@ -1336,7 +1343,10 @@ unsafe fn poll_worker(hwnd: HWND, state_ptr: *mut AppState) {
             st.install_end_ms = Some(done_ms);
             match res {
                 Ok(rep) => st.install_report = Some(rep),
-                Err(e) => st.error_text = Some(e),
+                Err(e) => {
+                    win32::log_line(&format!("GUI INSTALL ERROR: {e}"));
+                    st.error_text = Some(e);
+                }
             }
             let from_word = if st.unpack_active {
                 st.unpack_active = false;
@@ -1360,6 +1370,7 @@ unsafe fn poll_worker(hwnd: HWND, state_ptr: *mut AppState) {
                     st.uninstall_succeeded = true;
                 }
                 Err(e) => {
+                    win32::log_line(&format!("GUI UNINSTALL ERROR: {e}"));
                     st.error_text = Some(e);
                     st.uninstall_succeeded = false;
                 }

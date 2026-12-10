@@ -511,7 +511,7 @@ def run_build(args, repo_dir=None, post_build_hook=None):
     if args.audit_only:
         def _finish_audit(target_dir, archive_top_dirs=None):
             audit_inf, _, _ = discover_display_inf_contracts(target_dir, profile)
-            audit_guards.run_driver_audit(
+            audit_rep = audit_guards.run_driver_audit(
                 target_dir,
                 repo_dir,
                 args.nvidia_exe or target_dir,
@@ -519,6 +519,8 @@ def run_build(args, repo_dir=None, post_build_hook=None):
                 display_inf=audit_inf,
                 archive_top_dirs=archive_top_dirs,
             )
+            if audit_rep.get("alerts"):
+                sys.exit(f"[-] Driver audit failed: {'; '.join(audit_rep['alerts'])}")
 
         if args.unpacked_dir:
             if not os.path.isdir(args.unpacked_dir):
@@ -539,12 +541,23 @@ def run_build(args, repo_dir=None, post_build_hook=None):
                 d for d in profile.get("prune", {}).get("keep_top_dirs", [])
                 if d.lower() not in {"display.nvcpl", "frankendriver", "nvprofileinspector", "showcase"}
             ]
+            nvcpl_globs = [
+                f"-i!{g.replace('/', '\\')}"
+                for g in profile.get("nvcpl", {}).get(
+                    "appx_globs",
+                    [
+                        "Display.Driver/NVCPL/*.appx",
+                        "Display.Driver/NVCPL/*.msix",
+                        "Display.Driver/NVCPL/*.msixbundle",
+                        "Display.Driver/NVCPL/*.appxbundle",
+                    ],
+                )
+            ]
             audit_globs = [
                 "-i!Display.Driver\\*.inf",
                 "-i!Display.Driver\\Display.NvContainer\\plugins\\*",
                 "-i!Display.Driver\\Display.NvContainer\\plugins\\*\\*",
-                "-i!Display.Driver\\NVCPL\\*",
-                "-i!Display.Driver\\NVCPL\\*\\*",
+                *nvcpl_globs,
                 "-i!HDAudio\\*.inf",
                 "-i!PPC\\*.inf",
                 *(f"-i!{d}\\*.nvi" for d in keep_dirs),
@@ -667,6 +680,11 @@ def run_build(args, repo_dir=None, post_build_hook=None):
         )
 
         kept_plugins = audit_guards.check_container_plugins_guard(unpack_dir, profile, verbose=True)
+        if not audit_guards.list_container_plugins(unpack_dir):
+            msg = "Display.NvContainer/plugins directory missing or empty (moved by NVIDIA?)."
+            if not bool(getattr(args, "ignore_plugin_guard", False)):
+                raise RuntimeError(msg)
+            print(f"[!] WARNING: {msg}")
         unexpected_plugins = audit_guards.find_unexpected_container_plugins(kept_plugins, profile)
         if unexpected_plugins:
             msg = (
@@ -687,13 +705,16 @@ def run_build(args, repo_dir=None, post_build_hook=None):
                 )
             if exec_bad and not bool(getattr(args, "ignore_phase_guard", False)):
                 raise RuntimeError(f"Phase Guard failed on executable .nvi manifest(s): {exec_bad}")
-        physx_nvi_path = os.path.join(unpack_dir, "PhysX", "PhysX.nvi")
+        physx_dir_path = os.path.join(unpack_dir, "PhysX")
+        physx_nvi_path = os.path.join(physx_dir_path, "PhysX.nvi")
         if os.path.isfile(physx_nvi_path):
             physx_pkg.generate_physx_manifest(
                 unpack_dir,
                 profile,
                 ignore_unknown=bool(getattr(args, "ignore_phase_guard", False)),
             )
+        elif os.path.isdir(physx_dir_path):
+            raise RuntimeError("PhysX directory is present without PhysX/PhysX.nvi; aborting before build/pack.")
         else:
             print("[i] PhysX/PhysX.nvi not present; skipping PhysX manifest generation.")
 

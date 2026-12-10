@@ -10,15 +10,20 @@
 # Certificates with Private Keys (Security best practice)
 *.pfx
 *.key
-certs/*.pfx
+*.pvk
+*.p12
+*.pem
+certs/
 
 # Build directories & caches
 build_work/
 build_temp/
 build_cache/
+rel_cache/
 src/target/
 src/setup_rust/target/
-src/sfx_rust/target/
+*.release.json
+*.release_notes.md
 __pycache__/
 *.pyc
 *.obj
@@ -29,4 +34,6 @@ __pycache__/
 *.bak
 assets/habr_cover*
 GEMINI.md
+extaudit1/
+extaudit3/
 

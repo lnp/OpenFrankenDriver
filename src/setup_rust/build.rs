@@ -21,6 +21,7 @@ fn main() {
     ] {
         println!("cargo:rustc-link-lib={lib}");
     }
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let res_dir = manifest_dir.join("res");

@@ -369,4 +369,85 @@ mod tests {
         .unwrap();
         assert_eq!(compact.estimated_mb, 12);
     }
+
+    #[test]
+    fn parses_all_package_meta_fields_without_default_fallback() {
+        let full_json = r#"{
+            "driver_version": "630.99",
+            "physx_version": "9.28.1111",
+            "hdaudio_version": "1.4.2.9",
+            "nvpi_version": "3.1.0.0",
+            "estimated_mb": 777,
+            "vcpp_version": "14.44.35000",
+            "vcpp_min_build": 35000,
+            "vcpp_x64_exe": "custom_x64.exe",
+            "vcpp_x86_exe": "custom_x86.exe",
+            "display_inf": "nv_custom.inf",
+            "catalog_file": "nv_custom.cat",
+            "nvcpl_files": ["nvcplui.exe", "nvcpl.dll"],
+            "nvcpl_required_files": ["nvcplui.exe"],
+            "nvcpl_store_pfn": "TestStorePfn_123",
+            "nvcpl_reg_startup_flags": ["CustomFlag"],
+            "hdaudio_infs": ["nvhda_custom.inf"],
+            "ppc_infs": ["nvppc_custom.inf"],
+            "official_arp_prefix": "CustomArp.",
+            "official_arp_conflict_suffixes": ["Conf1"],
+            "nvpi_files": ["nvidiaProfileInspector.exe", "custom.xml"],
+            "disable_load_services": ["CustomDisableSvc"],
+            "display_verify_files": ["custom_drv.dll"],
+            "ppc_device_ids": ["USB\\VID_10DE&PID_1234"],
+            "clean_processes": ["custom_proc.exe"],
+            "clean_services": ["CustomSvc"],
+            "ngx_model_subdirs": ["custom_ngx"],
+            "dangling_root_devices": ["ROOT\\CUSTOM"],
+            "inf_markers_display": ["custom_disp"],
+            "inf_markers_all": ["custom_all"],
+            "inf_bypass_markers": ["RM9999999"],
+            "component_sizes_mb": {"physx": 11, "hdaudio": 22, "nvcpl": 33, "vcpp": 44, "nvpi": 5},
+            "mutant_hwids": ["PCI\\VEN_10DE&DEV_BEEF"]
+        }"#;
+        let m = parse_package_meta_json_str(full_json, "full.json").unwrap();
+        assert_eq!(m.driver_version, "630.99");
+        assert_eq!(m.physx_version, "9.28.1111");
+        assert_eq!(m.hdaudio_version, "1.4.2.9");
+        assert_eq!(m.nvpi_version, "3.1.0.0");
+        assert_eq!(m.estimated_mb, 777);
+        assert_eq!(m.vcpp_version, "14.44.35000");
+        assert_eq!(m.vcpp_min_build, 35000);
+        assert_eq!(m.vcpp_x64_exe, "custom_x64.exe");
+        assert_eq!(m.vcpp_x86_exe, "custom_x86.exe");
+        assert_eq!(m.display_inf, "nv_custom.inf");
+        assert_eq!(m.catalog_file, "nv_custom.cat");
+        assert_eq!(m.nvcpl_files, vec!["nvcplui.exe", "nvcpl.dll"]);
+        assert_eq!(m.nvcpl_required_files, vec!["nvcplui.exe"]);
+        assert_eq!(m.nvcpl_store_pfn, "TestStorePfn_123");
+        assert_eq!(m.nvcpl_reg_startup_flags, vec!["CustomFlag"]);
+        assert_eq!(m.hdaudio_infs, vec!["nvhda_custom.inf"]);
+        assert_eq!(m.ppc_infs, vec!["nvppc_custom.inf"]);
+        assert_eq!(m.official_arp_prefix, "CustomArp.");
+        assert_eq!(m.official_arp_conflict_suffixes, vec!["Conf1"]);
+        assert_eq!(m.nvpi_files, vec!["nvidiaProfileInspector.exe", "custom.xml"]);
+        assert_eq!(m.disable_load_services, vec!["CustomDisableSvc"]);
+        assert_eq!(m.display_verify_files, vec!["custom_drv.dll"]);
+        assert_eq!(m.ppc_device_ids, vec![r"USB\VID_10DE&PID_1234"]);
+        assert_eq!(m.clean_processes, vec!["custom_proc.exe"]);
+        assert_eq!(m.clean_services, vec!["CustomSvc"]);
+        assert_eq!(m.ngx_model_subdirs, vec!["custom_ngx"]);
+        assert_eq!(m.dangling_root_devices, vec![r"ROOT\CUSTOM"]);
+        assert_eq!(m.inf_markers_display, vec!["custom_disp"]);
+        assert_eq!(m.inf_markers_all, vec!["custom_all"]);
+        assert_eq!(m.inf_bypass_markers, vec!["RM9999999"]);
+        assert_eq!(
+            m.component_sizes_mb,
+            ComponentSizesMb { physx: 11, hdaudio: 22, nvcpl: 33, vcpp: 44, nvpi: 5 }
+        );
+        assert_eq!(m.mutant_hwids, vec![r"PCI\VEN_10DE&DEV_BEEF"]);
+
+        let legacy_ppc = parse_package_meta_json_str(
+            r#"{"driver_version":"630.99","ppc_inf":"nvppc_legacy.inf"}"#,
+            "legacy_ppc.json",
+        )
+        .unwrap();
+        assert_eq!(legacy_ppc.ppc_infs, vec!["nvppc_legacy.inf"]);
+    }
 }

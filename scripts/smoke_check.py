@@ -512,6 +512,16 @@ def run_beta_smoke_check(
             req_list.append(os.path.join(msvcrt_dir, vcpp_x64))
         if vcpp_x86:
             req_list.append(os.path.join(msvcrt_dir, vcpp_x86))
+        expected_ms_exes = {x.lower() for x in (vcpp_x64, vcpp_x86) if x}
+        extra_ms_exes = sorted(
+            fn for fn in os.listdir(msvcrt_dir)
+            if fn.lower().endswith(".exe") and fn.lower() not in expected_ms_exes
+        )
+        if extra_ms_exes:
+            raise RuntimeError(
+                f"Beta smoke check failed: unreferenced MSVCRT exe(s) {extra_ms_exes} "
+                f"(expected x64={vcpp_x64!r}, x86={vcpp_x86!r})"
+            )
     if os.path.isdir(os.path.join(unpack_dir, "HDAudio")):
         for h_inf in hda_infs:
             req_list.append(os.path.join(unpack_dir, "HDAudio", h_inf))

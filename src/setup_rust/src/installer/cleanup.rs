@@ -115,45 +115,73 @@ fn reg_delete_key_if_no_subkeys(ops: &dyn SystemOps, full_path: &str, view: RegV
 }
 
 /// Remove NVIDIA driver / Control Panel / telemetry / DRS registry keys while preserving SDK keys like `CUDA` / `Nsight`.
-pub(crate) fn cleanup_nvidia_driver_registry(ops: &dyn SystemOps) {
-    for sub in [
-        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NvApp",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\CoProcManager",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\Global\Vulkan",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters\Global\DrsPath",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\NvControlPanel2",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\NvCplApi",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\NvContainer",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\NvTelemetry",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\Installer2",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\NvApp",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\NvTray",
-        r"HKLM\SOFTWARE\NVIDIA Corporation\NVIDIA Control Panel",
-    ] {
+/// When `full_uninstall == false` (post-stage `--clean`), only legacy/bloat trees and user HKCU CPL/telemetry entries are removed
+/// so `[AddReg]` keys applied in Step 5 by `nv_dispi.inf` survive intact.
+pub(crate) fn cleanup_nvidia_driver_registry(ops: &dyn SystemOps, full_uninstall: bool) {
+    let hklm_keys: &[&str] = if full_uninstall {
+        &[
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NvApp",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Global\CoProcManager",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Global\Vulkan",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters\Global\DrsPath",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\NvControlPanel2",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\NvCplApi",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\NvContainer",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\NvTelemetry",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Installer2",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\NvApp",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\NvTray",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\NVIDIA Control Panel",
+        ]
+    } else {
+        &[
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Global\NvApp",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\NvContainer",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\NvTelemetry",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\Installer2",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\NvApp",
+            r"HKLM\SOFTWARE\NVIDIA Corporation\NvTray",
+        ]
+    };
+    for sub in hklm_keys {
         ops.reg_delete_tree(sub, RegView::Native64);
         ops.reg_delete_tree(sub, RegView::Wow32);
     }
 
     for view in [RegView::Native64, RegView::Wow32] {
         reg_delete_key_if_no_subkeys(ops, r"HKLM\SOFTWARE\NVIDIA Corporation\Global", view);
-        reg_delete_key_if_no_subkeys(ops, r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters\Global", view);
-        reg_delete_key_if_no_subkeys(ops, r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters", view);
+        if full_uninstall {
+            reg_delete_key_if_no_subkeys(ops, r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters\Global", view);
+            reg_delete_key_if_no_subkeys(ops, r"HKLM\SOFTWARE\NVIDIA Corporation\Parameters", view);
+        }
         reg_delete_key_if_no_subkeys(ops, r"HKLM\SOFTWARE\NVIDIA Corporation", view);
     }
 
-    for sub in [
-        r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
-        r"HKCU\SOFTWARE\NVIDIA Corporation\Global\CoProcManager",
-        r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NGXCore",
-        r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NvApp",
-        r"HKCU\SOFTWARE\NVIDIA Corporation\NvControlPanel2",
-        r"HKCU\SOFTWARE\NVIDIA Corporation\NvCplApi",
-        r"HKCU\SOFTWARE\NVIDIA Corporation\NVIDIA Control Panel",
-        r"HKCU\SOFTWARE\NVIDIA Corporation\NvApp",
-        r"HKCU\SOFTWARE\NVIDIA Corporation\NvTray",
-    ] {
+    let hkcu_keys: &[&str] = if full_uninstall {
+        &[
+            r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NVTweak",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\Global\CoProcManager",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NGXCore",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NvApp",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\NvControlPanel2",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\NvCplApi",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\NVIDIA Control Panel",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\NvApp",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\NvTray",
+        ]
+    } else {
+        &[
+            r"HKCU\SOFTWARE\NVIDIA Corporation\Global\NvApp",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\NvControlPanel2",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\NvCplApi",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\NVIDIA Control Panel",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\NvApp",
+            r"HKCU\SOFTWARE\NVIDIA Corporation\NvTray",
+        ]
+    };
+    for sub in hkcu_keys {
         ops.reg_delete_tree(sub, RegView::Native64);
     }
     reg_delete_key_if_no_subkeys(ops, r"HKCU\SOFTWARE\NVIDIA Corporation\Global", RegView::Native64);
@@ -283,7 +311,7 @@ pub(crate) fn cleanup_nvidia_uninstall_leftovers(ops: &dyn SystemOps) {
 
 pub(super) fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(
     ops: &dyn SystemOps,
-    pkg_root: &Path,
+    _pkg_root: &Path,
     meta: &PackageMeta,
     on_crt: &mut G,
 ) -> (bool, Vec<String>) {
@@ -291,7 +319,7 @@ pub(super) fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(
     on_crt("Clean: removing old PhysX/NVCPL");
     // Re-stop services/processes in case PnP auto-started NVDisplay.Container during Step 5 OEM replacement.
     stop_services_and_processes_from_meta(ops, meta);
-    let (msi_reboot, msi_codes) = physx_manifest::uninstall_with_ops_ex(ops, Some(pkg_root));
+    let (msi_reboot, msi_codes) = physx_manifest::uninstall_with_ops_ex(ops, None);
     delete_non_display_nvidia_services(ops, meta);
     cleanup_common_nvidia_dirs(ops, false);
     let _ = ops.remove_dir(&ops.program_files_x86().join("NVIDIA Corporation"));
@@ -310,7 +338,7 @@ pub(super) fn cleanup_existing_driver_after_stage<G: FnMut(&str)>(
     }
 
     let _ = cleanup_official_arp_entries(ops, meta, true);
-    cleanup_nvidia_driver_registry(ops);
+    cleanup_nvidia_driver_registry(ops, false);
     (msi_reboot, msi_codes)
 }
 

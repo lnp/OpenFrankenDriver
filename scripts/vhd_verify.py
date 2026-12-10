@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import json
 import os
 import re
 import shutil
@@ -16,7 +17,6 @@ REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-import rust_build  # noqa: E402
 import smoke_check  # noqa: E402
 
 VHD_PRESETS = {
@@ -68,12 +68,19 @@ def parse_vhd_verify_report(report_path):
     inst = _get_int("INSTALL_EXIT")
     ver = _get_int("VERIFY_INSTALLED_EXIT")
     uninst = _get_int("UNINSTALL_EXIT")
+    expect_uninst = _get_int("EXPECT_UNINSTALL") == 1
+    arp_leftover = _get_int("UNINSTALL_ARP_LEFTOVER") == 1
     reasons = []
     if inst not in (0, 3010):
         reasons.append(f"INSTALL_EXIT={inst}")
     if ver != 0:
         reasons.append(f"VERIFY_INSTALLED_EXIT={ver}")
-    if uninst is not None and uninst not in (0, 3010):
+    if expect_uninst:
+        if uninst not in (0, 3010):
+            reasons.append(f"UNINSTALL_EXIT={uninst}")
+        if arp_leftover:
+            reasons.append("UNINSTALL_ARP_LEFTOVER=1")
+    elif uninst is not None and uninst not in (0, 3010):
         reasons.append(f"UNINSTALL_EXIT={uninst}")
     return {
         "ok": len(reasons) == 0,
@@ -147,7 +154,8 @@ def build_guest_verify_cmd(installer_rel="OpenFrankenDriver.exe", uninstall_afte
         'if exist "%FLAG%" goto :phase2',
         'echo OFD VHD Headless Verification (%DATE% %TIME%) > "%OUT%"',
         f'echo MODE=live FLAGS={flags} >> "%OUT%"',
-        f'"%~dp0{installer_rel}" {flags}',
+        *(["echo EXPECT_UNINSTALL=1 >> \"%OUT%\""] if uninstall_after else []),
+        f'"%~dp0{installer_rel}" {flags} --report-json "%~dp0report_install.json"',
         'set "RC=%ERRORLEVEL%"',
         'echo INSTALL_EXIT=%RC% >> "%OUT%"',
         'if "%RC%"=="3010" (',
@@ -168,7 +176,7 @@ def build_guest_verify_cmd(installer_rel="OpenFrankenDriver.exe", uninstall_afte
         '  echo PHASE2_POST_REBOOT=1 >> "%OUT%"',
         '  set "RC=0"',
         ")",
-        r'"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --verify-installed --lang=en',
+        r'"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --verify-installed --lang=en --report-json "%~dp0report_verify.json"',
         'set "VRC=!ERRORLEVEL!"',
         'echo VERIFY_INSTALLED_EXIT=!VRC! >> "%OUT%"',
         'if not "!VRC!"=="0" set "RC=!VRC!"',
@@ -179,10 +187,17 @@ def build_guest_verify_cmd(installer_rel="OpenFrankenDriver.exe", uninstall_afte
             'set "UNINST_GO=0"',
             'if "%RC%"=="0" set "UNINST_GO=1"',
             'if "%UNINST_GO%"=="1" (',
-            r'  "%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall --silent --lang=en',
+            r'  "%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall --silent --lang=en --report-json "%~dp0report_uninstall.json"',
             '  set "URC=!ERRORLEVEL!"',
             '  echo UNINSTALL_EXIT=!URC! >> "%OUT%"',
             '  if not "!URC!"=="0" if not "!URC!"=="3010" set "RC=!URC!"',
+            r'  reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\OpenFrankenDriver" >nul 2>&1',
+            '  if "!ERRORLEVEL!"=="0" (',
+            '    echo UNINSTALL_ARP_LEFTOVER=1 >> "%OUT%"',
+            '    if "!RC!"=="0" set "RC=1"',
+            '  ) else (',
+            '    echo UNINSTALL_ARP_LEFTOVER=0 >> "%OUT%"',
+            '  )',
             ")",
         ])
     lines.extend([
@@ -298,11 +313,15 @@ def stage_vhd(
                     check=True,
                 )
             finally:
+                res_unload = None
                 for attempt in range(4):
                     res_unload = subprocess.run(["reg", "unload", hive_key], check=False, capture_output=True, text=True)
                     if res_unload.returncode == 0 or attempt == 3:
                         break
                     time.sleep(0.25)
+                if res_unload is not None and res_unload.returncode != 0:
+                    detail = (res_unload.stderr or res_unload.stdout or "").strip()
+                    raise RuntimeError(f"reg unload failed for {hive_key} (rc={res_unload.returncode}): {detail}")
 
         print(f"[+] Staged VHD headless verification -> {stage_dir} inside {vhd_path}")
         return stage_dir
@@ -333,6 +352,9 @@ def collect_vhd_logs(target="win11", out_dir=None, vhd=None, clean_vhd=None):
         pd_setup_log = os.path.join(root, "ProgramData", "OpenFrankenDriver", "setup.log")
         candidates = [
             os.path.join(root, "OFD_Test", "vhd_verify_report.txt"),
+            os.path.join(root, "OFD_Test", "report_install.json"),
+            os.path.join(root, "OFD_Test", "report_verify.json"),
+            os.path.join(root, "OFD_Test", "report_uninstall.json"),
             os.path.join(root, "OFD_Test", "setup_install.log"),
             os.path.join(root, "OFD_Test", "setup.log"),
             pd_setup_log,
@@ -353,6 +375,18 @@ def collect_vhd_logs(target="win11", out_dir=None, vhd=None, clean_vhd=None):
                 f"==> VERDICT [{target}]: {tag} "
                 f"(install={verdict['install_exit']}, verify={verdict['verify_exit']}, uninstall={verdict['uninstall_exit']})"
             )
+            if not verdict["ok"]:
+                print(f"    reason: {verdict['reason']}")
+                for jname in ("report_install.json", "report_verify.json", "report_uninstall.json"):
+                    jpath = os.path.join(out, jname)
+                    if os.path.isfile(jpath):
+                        try:
+                            with open(jpath, "r", encoding="utf-8") as jf:
+                                jerrs = json.load(jf).get("errors") or []
+                            if jerrs:
+                                print(f"    {jname} errors: {jerrs}")
+                        except Exception:
+                            pass
         else:
             print(f"==> VERDICT [{target}]: FAIL (missing vhd_verify_report.txt)")
         print(f"[+] Collected {len(copied)} VHD log file(s) -> {out}")
@@ -369,6 +403,8 @@ def collect_vhd_logs(target="win11", out_dir=None, vhd=None, clean_vhd=None):
 
 def prepare_vhd(target="win11", installer_path=None, uninstall_after=True, vhd=None, clean_vhd=None, clean=True):
     """One-command VHD prep: rollback delta VHD from clean parent + stage installer + enable RunOnce."""
+    if target == "all" and (vhd or clean_vhd):
+        raise ValueError("Cannot pass --vhd or --clean-vhd with --target all; run single targets separately.")
     resolved_inst = installer_path or find_latest_built_installer(REPO_ROOT)
     if not resolved_inst or not os.path.isfile(resolved_inst):
         raise FileNotFoundError(

@@ -315,6 +315,7 @@ extern "system" {
     pub(super) fn GetSystemMetrics(nIndex: i32) -> i32;
     pub(super) fn GetLastError() -> u32;
     pub(super) fn GetTickCount64() -> u64;
+    pub(super) fn SetDefaultDllDirectories(DirectoryFlags: u32) -> i32;
 
     pub(super) fn CreateFileW(
         lpFileName: *const u16, dwDesiredAccess: u32, dwShareMode: u32,

@@ -510,8 +510,6 @@ impl AppState {
         let (want_physx, want_vcpp) = if self.screen == Screen::Components {
             let wp = self.avail.physx && self.opts.install_physx;
             let wv = self.avail.vcpp && self.opts.install_vcpp && !(self.sys.vc_x64_ok && self.sys.vc_x86_ok);
-            u.skip_physx.store(!wp, std::sync::atomic::Ordering::Release);
-            u.skip_vcpp.store(!wv, std::sync::atomic::Ordering::Release);
             (wp, wv)
         } else {
             (
@@ -542,6 +540,7 @@ impl AppState {
         }
         if let Some(err) = err_opt {
             if self.unpack_error.as_deref() != Some(err.as_str()) {
+                crate::win32::log_line(&format!("OFB1 UNPACK ERROR: {err}"));
                 let from_word = if self.unpack_active { 6 } else { 0 };
                 self.unpack_error = Some(err);
                 self.unpack_all_done = false;

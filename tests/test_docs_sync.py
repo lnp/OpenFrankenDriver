@@ -163,6 +163,31 @@ class TestSyncReleaseDocs(unittest.TestCase):
             self.assertEqual(gh_txt.count("https://github.com/example/release/download/v1"), 2)
             self.assertIn("[GitHub Releases (~820 МиБ / 860 МБ)](https://github.com/example/release/download/v1)", gh_txt)
 
+    def test_sync_release_notes_if_present_updates_existing_notes(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe_p = os.path.join(td, "OpenFrankenDriver_v2_625.10.exe")
+            with open(exe_p, "wb") as f:
+                f.write(b"MZ")
+            payload = {
+                "version": "625.10",
+                "exe_name": "OpenFrankenDriver_v2_625.10.exe",
+                "size_bytes": 850 * 1024 * 1024,
+                "sha256": "a" * 64,
+                "mutant_gpu_count": 70,
+                "component_versions": {"display": "625.10", "physx": "9.26", "hdaudio": "1.4", "vcpp": "14.44", "nvpi": "3.0.2.1"},
+            }
+            with open(f"{exe_p}.release.json", "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            notes_p = f"{exe_p}.release_notes.md"
+            with open(notes_p, "w", encoding="utf-8") as f:
+                f.write("stale notes without url")
+            dl = "https://disk.yandex.ru/d/NEWRELEASE999"
+            self.assertEqual(sync_release_docs.sync_release_notes_if_present(exe_p, dl, check=True), notes_p)
+            self.assertEqual(open(notes_p, encoding="utf-8").read(), "stale notes without url")
+            self.assertEqual(sync_release_docs.sync_release_notes_if_present(exe_p, dl, check=False), notes_p)
+            self.assertIn(dl, open(notes_p, encoding="utf-8").read())
+            self.assertIsNone(sync_release_docs.sync_release_notes_if_present(exe_p, dl, check=True))
+
 
 if __name__ == "__main__":
     unittest.main()

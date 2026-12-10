@@ -236,7 +236,9 @@ pub mod cli {
                 "--no-clean" | "--upgrade" | "/no-clean" | "/upgrade" => out.no_clean = true,
                 "--nvpi" | "-nvpi" | "/nvpi" => out.nvpi = true,
                 "--no-nvpi" | "/no-nvpi" => out.no_nvpi = true,
-                "--no-wu-block" | "--allow-wu-drivers" | "/no-wu-block" => out.allow_wu_drivers = true,
+                "--no-wu-block" | "--allow-wu-drivers" | "/no-wu-block" | "/allow-wu-drivers" => {
+                    out.allow_wu_drivers = true
+                }
                 "--no-physx" | "/no-physx" => out.no_physx = true,
                 "--no-hdaudio" | "/no-hdaudio" => out.no_hdaudio = true,
                 "--no-nvcpl" | "/no-nvcpl" => out.no_nvcpl = true,
@@ -1413,6 +1415,8 @@ pub mod win_api {
         pub fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
         fn GetCurrentProcess() -> HANDLE;
         fn CloseHandle(hObject: HANDLE) -> i32;
+        fn GetLastError() -> u32;
+        fn SetLastError(dwErrCode: u32);
     }
 
     #[link(name = "dwmapi")]
@@ -1432,14 +1436,26 @@ pub mod win_api {
             PreviousState: *mut c_void,
             ReturnLength: *mut u32,
         ) -> i32;
+        fn InitiateSystemShutdownExW(
+            lpMachineName: *const u16,
+            lpMessage: *const u16,
+            dwTimeout: u32,
+            bForceAppsClosed: i32,
+            bRebootAfterShutdown: i32,
+            dwReason: u32,
+        ) -> i32;
     }
 
-    /// Enable `SeShutdownPrivilege` and initiate a clean Windows reboot (`EWX_REBOOT`).
-    pub fn reboot_system_now() -> bool {
+    /// Enable `SeShutdownPrivilege` and initiate a clean Windows reboot (`InitiateSystemShutdownExW` with `ExitWindowsEx` fallback).
+    pub fn reboot_system_now_detailed() -> Result<(), String> {
         const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
         const TOKEN_QUERY: u32 = 0x0008;
         const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
         const EWX_REBOOT: u32 = 0x0000_0002;
+        const EWX_FORCEIFHUNG: u32 = 0x0000_0010;
+        const ERROR_SHUTDOWN_IN_PROGRESS: u32 = 1115;
+        // SHTDN_REASON_FLAG_PLANNED | SHTDN_REASON_MAJOR_SOFTWARE | SHTDN_REASON_MINOR_INSTALLATION
+        const SHTDN_REASON: u32 = 0x8002_0004;
 
         #[repr(C)]
         struct LuidAndAttributes {
@@ -1453,6 +1469,7 @@ pub mod win_api {
         }
 
         unsafe {
+            let mut priv_err: Option<String> = None;
             let mut token: HANDLE = std::ptr::null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) != 0 {
                 let mut luid = 0u64;
@@ -1465,7 +1482,8 @@ pub mod win_api {
                             attributes: SE_PRIVILEGE_ENABLED,
                         }],
                     };
-                    AdjustTokenPrivileges(
+                    SetLastError(0);
+                    let adj_ok = AdjustTokenPrivileges(
                         token,
                         0,
                         &tp as *const _ as *const c_void,
@@ -1473,11 +1491,54 @@ pub mod win_api {
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                     );
+                    let adj_err = GetLastError();
+                    if adj_ok == 0 || adj_err != 0 {
+                        priv_err = Some(format!("AdjustTokenPrivileges ok={adj_ok} err={adj_err}"));
+                    }
+                } else {
+                    priv_err = Some(format!("LookupPrivilegeValueW err={}", GetLastError()));
                 }
                 CloseHandle(token);
+            } else {
+                priv_err = Some(format!("OpenProcessToken err={}", GetLastError()));
             }
-            ExitWindowsEx(EWX_REBOOT, 0x0002_0004 /* SHTDN_REASON_MAJOR_SOFTWARE | MINOR_INSTALLATION */) != 0
+
+            SetLastError(0);
+            if InitiateSystemShutdownExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                1,
+                SHTDN_REASON,
+            ) != 0
+            {
+                return Ok(());
+            }
+            let init_err = GetLastError();
+            if init_err == ERROR_SHUTDOWN_IN_PROGRESS {
+                return Ok(());
+            }
+
+            SetLastError(0);
+            if ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, SHTDN_REASON) != 0 {
+                return Ok(());
+            }
+            let ewx_err = GetLastError();
+            if ewx_err == ERROR_SHUTDOWN_IN_PROGRESS {
+                return Ok(());
+            }
+
+            let priv_note = priv_err.unwrap_or_else(|| "SeShutdownPrivilege=ok".to_string());
+            Err(format!(
+                "{priv_note}; InitiateSystemShutdownExW err={init_err}; ExitWindowsEx(EWX_FORCEIFHUNG) err={ewx_err}"
+            ))
         }
+    }
+
+    /// Enable `SeShutdownPrivilege` and initiate a clean Windows reboot.
+    pub fn reboot_system_now() -> bool {
+        reboot_system_now_detailed().is_ok()
     }
 }
 
@@ -1561,6 +1622,10 @@ mod tests {
         );
         assert_eq!(setup_reject.lang_is_ru, None);
         assert_eq!(setup_reject.unknown, vec!["--verify", "--bogus-flag", "--lang=de", "--package-dir"]);
+
+        let slash_wu = crate::cli::parse_cli_args(&["/allow-wu-drivers".into()], false);
+        assert!(slash_wu.allow_wu_drivers);
+        assert!(slash_wu.unknown.is_empty());
     }
 
     #[test]
