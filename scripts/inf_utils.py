@@ -28,8 +28,24 @@ def resolve_cache_dir(repo_dir, explicit_cache=None):
     return chosen
 
 
-def default_output_exe_path(ver_str, repo_dir):
-    return os.path.join(os.path.dirname(os.path.abspath(repo_dir)), f"OpenFrankenDriver_v2_{ver_str}.exe")
+def read_release_version(repo_dir):
+    """Read installer release version (e.g. '2.0.2') from src/setup_rust/Cargo.toml, or None."""
+    cargo_toml = os.path.join(repo_dir, "src", "setup_rust", "Cargo.toml")
+    if not os.path.isfile(cargo_toml):
+        return None
+    try:
+        with open(cargo_toml, "r", encoding="utf-8") as f:
+            txt = f.read()
+    except OSError:
+        return None
+    m = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', txt)
+    return m.group(1).strip() if m else None
+
+
+def default_output_exe_path(ver_str, repo_dir, release_ver=None):
+    rver = (release_ver or read_release_version(repo_dir) or "").strip().lstrip("vV")
+    tag = f"v{rver}" if rver else "v2"
+    return os.path.join(os.path.dirname(os.path.abspath(repo_dir)), f"OpenFrankenDriver_{tag}_{ver_str}.exe")
 
 
 def file_sha256(path):

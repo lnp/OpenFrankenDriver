@@ -41,8 +41,8 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
     );
 
     let mut y = st.s(98);
-    let rh = st.s(42);
-    let gap = st.s(4);
+    let rh = st.s(40);
+    let gap = st.s(3);
 
     draw_checkbox_row(
         hdc, st, RECT { left, top: y, right, bottom: y + rh }, HitId::None, true, true, RowTone::Normal,
@@ -143,9 +143,9 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
         },
         f_row_t, f_row_s,
     );
-    y += rh + st.s(11);
+    y += rh + st.s(10);
 
-    fill_rect(hdc, RECT { left, top: y - st.s(6), right, bottom: y - st.s(5) }, COL_BORDER);
+    fill_rect(hdc, RECT { left, top: y - st.s(5), right, bottom: y - st.s(4) }, COL_BORDER);
 
     let foreign_nv = st.sys.has_foreign_nvidia();
     let clean_tone = if st.opts.clean_install {
@@ -195,6 +195,25 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
         tr("Блокирует автообновление драйвера Windows (наши сборки ставятся штатно)", "Stops Windows Update from overwriting mutant drivers (manual updates work)"),
         f_row_t, f_row_s,
     );
+    y += rh + gap;
+
+    let eac_avail = st.avail.eac_compat;
+    let eac_checked = eac_avail && st.opts.eac_compat;
+    let eac_tone = if eac_checked { RowTone::CleanSafe } else { RowTone::Normal };
+    let eac_sub = if !eac_avail {
+        tr("Недоступно в этом пакете (нет WHQL/EAC-каталогов)", "Unavailable in this package (missing WHQL/EAC catalogs)")
+    } else if eac_checked {
+        tr("Windows покажет 1 красное окно — нажмите «Всё равно установить»", "Windows will show 1 red dialog — click 'Install this driver software anyway'")
+    } else {
+        tr("Не нужна большинству игр — включайте при ошибке античита на nvldumdx.dll", "Not needed for most games — enable if anti-cheat flags nvldumdx.dll")
+    };
+    let eac_rc = RECT { left, top: y, right, bottom: y + rh };
+    draw_checkbox_row(
+        hdc, st, eac_rc, HitId::ChkEacCompat, eac_checked, !eac_avail, eac_tone,
+        tr("Режим совместимости с Easy Anti-Cheat (WHQL-каталог)", "Easy Anti-Cheat Compatibility Mode (WHQL Catalog)"),
+        eac_sub,
+        f_row_t, f_row_s,
+    );
 
     let btn_y1 = ch - st.s(54);
     let btn_y2 = ch - st.s(18);
@@ -232,6 +251,55 @@ pub(super) unsafe fn paint_screen_components(hdc: HDC, st: &mut AppState, x0: i3
         draw_button(hdc, st, inst_rc, HitId::BtnInstall, inst_lbl, true, false, f_btn);
     }
     draw_button(hdc, st, RECT { left: right - bw_inst - st.s(10) - bw_cancel, top: btn_y1, right: right - bw_inst - st.s(10), bottom: btn_y2 }, HitId::BtnCancel, cancel_lbl, false, false, f_btn);
+
+    if eac_avail && st.hover == HitId::ChkEacCompat {
+        draw_eac_hover_tooltip(hdc, st, eac_rc, f_row_s);
+    }
+}
+
+unsafe fn draw_eac_hover_tooltip(hdc: HDC, st: &AppState, anchor: RECT, f_tip: HFONT) {
+    const DT_CALCRECT: u32 = 0x0400;
+    let tip = tr(
+        "Большинству игр не нужна — без неё установка полностью тихая.\r\nВключайте, только если игра с античитом (часто при Secure Boot) падает с ошибкой Untrusted system file (nvldumdx.dll) или «DX11/DX12 не поддерживается».\r\nПри установке Windows покажет 1 красное окно — нажмите «Всё равно установить».",
+        "Not needed for most games — keeping it off keeps setup fully silent.\r\nEnable only if an anti-cheat game (often with Secure Boot) fails with Untrusted system file (nvldumdx.dll) or \"DX11/DX12 is not supported\".\r\nWindows will show 1 red warning dialog — click \"Install this driver software anyway\".",
+    );
+    let pad_l = st.s(14);
+    let pad_r = st.s(12);
+    let pad_y = st.s(9);
+    let wide = to_wide(tip);
+    let mut calc = RECT {
+        left: anchor.left + pad_l,
+        top: 0,
+        right: anchor.right - pad_r,
+        bottom: 0,
+    };
+    let old_font = SelectObject(hdc, f_tip as HGDIOBJ);
+    DrawTextW(hdc, wide.as_ptr(), -1, &mut calc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+    SelectObject(hdc, old_font);
+    let text_h = (calc.bottom - calc.top).max(st.s(42));
+    let tip_bottom = anchor.top - st.s(6);
+    let tip_top = (tip_bottom - text_h - pad_y * 2).max(st.s(48));
+    let tip_rc = RECT {
+        left: anchor.left,
+        top: tip_top,
+        right: anchor.right,
+        bottom: tip_bottom,
+    };
+    draw_square_box(hdc, tip_rc, rgb(18, 25, 20), COL_GREEN);
+    fill_rect(hdc, RECT { left: tip_rc.left, top: tip_rc.top, right: tip_rc.left + st.s(3), bottom: tip_rc.bottom }, COL_GREEN);
+    draw_text(
+        hdc,
+        tip,
+        RECT {
+            left: tip_rc.left + pad_l,
+            top: tip_rc.top + pad_y,
+            right: tip_rc.right - pad_r,
+            bottom: tip_rc.bottom - pad_y,
+        },
+        f_tip,
+        COL_TEXT,
+        DT_LEFT | DT_WORDBREAK,
+    );
 }
 
 pub(super) unsafe fn paint_screen_installing(hdc: HDC, st: &mut AppState, x0: i32, cw: i32, ch: i32) {

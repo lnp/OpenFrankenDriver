@@ -226,6 +226,45 @@ class TestBuildAndRelease(unittest.TestCase):
             self.assertIn("<HASH>foo.dll=foo.dll", cdf_captured["text"])
             self.assertNotIn("foo.dl_", cdf_captured["text"])
 
+    def test_generate_security_catalog_builds_non_pe_eac_catalog_separately(self):
+        with tempfile.TemporaryDirectory() as td:
+            drv = os.path.join(td, "Display.Driver")
+            _write_file(os.path.join(drv, "nv_dispi.inf"), "[Version]\nSignature=$WINDOWS NT$\n")
+            _write_file(os.path.join(drv, "nvinfo.pb"), b"pb", binary=True)
+            _write_file(os.path.join(drv, "nvldumdx.dll"), b"dll", binary=True)
+            _write_file(os.path.join(drv, "nvlddmkm.sys"), b"sys", binary=True)
+            _write_file(os.path.join(drv, "nvidia-smi.exe"), b"exe", binary=True)
+            eac_dst = os.path.join(td, "FrankenDriver", "nv_disp_eac.cat")
+            cdfs = []
+            signed = []
+
+            def fake_run(cmd, **kwargs):
+                exe = os.path.basename(cmd[0]).lower()
+                if "makecat" in exe:
+                    with open(os.path.join(drv, "nv_disp.cdf"), "r", encoding="utf-8") as cf:
+                        cdfs.append(cf.read())
+                    _write_file(os.path.join(drv, "nv_disp.cat"), f"cat-{len(cdfs)}".encode(), binary=True)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def fake_sign(st, pfx, pwd, target, url, offline=False):
+                signed.append(os.path.basename(target))
+
+            with mock.patch("build.subprocess.run", side_effect=fake_run), mock.patch("signing.sign_with_timestamp", side_effect=fake_sign):
+                built = build.generate_security_catalog(
+                    td, "makecat.exe", "signtool.exe", "a.pfx", "1234", offline=True, eac_out_path=eac_dst
+                )
+            self.assertTrue(built)
+            self.assertEqual(len(cdfs), 2)
+            # First CDF is non-PE EAC catalog; second CDF is full catalog.
+            self.assertIn("<HASH>nv_dispi.inf=nv_dispi.inf", cdfs[0])
+            self.assertIn("<HASH>nvinfo.pb=nvinfo.pb", cdfs[0])
+            for pe in ("nvldumdx.dll", "nvlddmkm.sys", "nvidia-smi.exe"):
+                self.assertNotIn(pe, cdfs[0])
+                self.assertIn(pe, cdfs[1])
+            self.assertTrue(os.path.isfile(eac_dst))
+            self.assertTrue(os.path.isfile(os.path.join(drv, "nv_disp.cat")))
+            self.assertEqual(signed, ["nv_disp_eac.cat", "nv_disp.cat"])
+
     def test_nvcpl_pe_imports_system_and_arch_enforcement(self):
         ok_pe = _make_synthetic_pe(["D3D12.dll", "KERNEL32.dll"])
         bad_nv_pe = _make_synthetic_pe(["nv_private_sidecar.dll"])

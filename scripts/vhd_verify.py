@@ -38,13 +38,13 @@ def _expand_targets(target):
 
 
 def find_latest_built_installer(repo_root=REPO_ROOT):
-    """Return newest `OpenFrankenDriver_v2_*.exe` in parent folder or repo root, or None."""
+    """Return newest `OpenFrankenDriver_v2*.exe` (e.g. `v2.0.2_621.47.exe` or legacy `v2_621.47.exe`)."""
     cands = []
     for base in (os.path.dirname(repo_root), repo_root):
         if not os.path.isdir(base):
             continue
         for fn in os.listdir(base):
-            if fn.lower().startswith("openfrankendriver_v2_") and fn.lower().endswith(".exe"):
+            if re.fullmatch(r"openfrankendriver_v2(?:\.\d+)*_.*\.exe", fn, re.I):
                 p = os.path.join(base, fn)
                 if os.path.isfile(p):
                     cands.append((os.path.getmtime(p), p))

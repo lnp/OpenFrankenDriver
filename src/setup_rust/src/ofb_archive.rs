@@ -1953,7 +1953,7 @@ mod tests {
                         for ent in rd.flatten() {
                             let p = ent.path();
                             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                                if name.starts_with("OpenFrankenDriver_v2_") && name.ends_with(".exe") {
+                                if (name.starts_with("OpenFrankenDriver_v2_") || name.starts_with("OpenFrankenDriver_v2.")) && name.ends_with(".exe") {
                                     cands.push(p);
                                 }
                             }

@@ -85,6 +85,10 @@ pub trait SystemOps {
     fn import_cert_to_store(&self, store: &str, cer: &Path, thumbprint: Option<&str>) -> Result<bool, String>;
     /// Delete certificate(s) matching `thumbprint` from a LocalMachine certificate store.
     fn delete_cert_from_store(&self, store: &str, thumbprint: &str) -> Result<(), String>;
+    /// Register a Microsoft WHQL catalog into `CatRoot` under `base_name`, returning the installed basename.
+    fn register_whql_catalog(&self, cat_path: &Path, base_name: &str) -> Result<String, String>;
+    /// Remove a previously registered catalog basename from `CatRoot`.
+    fn remove_whql_catalog(&self, cat_file_name: &str) -> Result<(), String>;
 
     fn select_display_inf(
         &self,
@@ -251,6 +255,12 @@ impl SystemOps for LiveWin32Ops {
     fn delete_cert_from_store(&self, store: &str, thumbprint: &str) -> Result<(), String> {
         let _ = win32::delete_cert_from_machine_store(store, thumbprint)?;
         Ok(())
+    }
+    fn register_whql_catalog(&self, cat_path: &Path, base_name: &str) -> Result<String, String> {
+        win32::register_whql_catalog(cat_path, base_name)
+    }
+    fn remove_whql_catalog(&self, cat_file_name: &str) -> Result<(), String> {
+        win32::remove_whql_catalog(cat_file_name)
     }
 
     fn enum_pci_nvidia_devices(&self, present_only: bool) -> Vec<win32::EnumDevice> {
@@ -433,6 +443,7 @@ pub struct VirtualOps {
     pub cert_stores: RefCell<BTreeSet<(String, String)>>,
     pub cert_preexisting: Cell<bool>,
     pub cert_fail_store: RefCell<Option<(String, String)>>,
+    pub whql_catalogs: RefCell<BTreeSet<String>>,
     pub trace: RefCell<Vec<String>>,
     pub cmd_hook: RefCell<Box<dyn FnMut(&Path, &[&str], &VirtualOps) -> Result<(i32, String, bool), String>>>,
     pub cur_exe: PathBuf,
@@ -486,6 +497,7 @@ impl VirtualOps {
             cert_stores: RefCell::new(BTreeSet::new()),
             cert_preexisting: Cell::new(true),
             cert_fail_store: RefCell::new(None),
+            whql_catalogs: RefCell::new(BTreeSet::new()),
             trace: RefCell::new(Vec::new()),
             cmd_hook: RefCell::new(Box::new(|exe, args, v| {
                 let exe_l = exe.to_string_lossy().to_ascii_lowercase();
@@ -854,6 +866,21 @@ impl SystemOps for VirtualOps {
         let store_lc = store.to_ascii_lowercase();
         let thumb = thumbprint.trim().to_ascii_uppercase();
         self.cert_stores.borrow_mut().remove(&(store_lc, thumb));
+        Ok(())
+    }
+    fn register_whql_catalog(&self, cat_path: &Path, base_name: &str) -> Result<String, String> {
+        if !self.path_is_file(cat_path) {
+            return Err(format!("WHQL catalog not found: {}", cat_path.display()));
+        }
+        let clean = base_name.trim().to_string();
+        self.trace.borrow_mut().push(format!("WHQL_CAT_ADD {clean} {}", cat_path.display()));
+        self.whql_catalogs.borrow_mut().insert(clean.to_ascii_lowercase());
+        Ok(clean)
+    }
+    fn remove_whql_catalog(&self, cat_file_name: &str) -> Result<(), String> {
+        let clean = cat_file_name.trim().to_string();
+        self.trace.borrow_mut().push(format!("WHQL_CAT_DEL {clean}"));
+        self.whql_catalogs.borrow_mut().remove(&clean.to_ascii_lowercase());
         Ok(())
     }
 

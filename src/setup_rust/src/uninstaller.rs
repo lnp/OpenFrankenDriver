@@ -150,6 +150,13 @@ where
             }
         }
     }
+    if let Some(whql_cat) = ops.reg_read_string(ARP_KEY_PATH, "EacWhqlCatalogName", RegView::Native64) {
+        let whql_cat = whql_cat.trim();
+        if !whql_cat.is_empty() {
+            let _ = ops.remove_whql_catalog(whql_cat);
+            ops.log_line(&format!("Removed EAC WHQL catalog {whql_cat} from CatRoot."));
+        }
+    }
     ops.reg_delete_tree(ARP_KEY_PATH, RegView::Native64);
 
     let app_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);

@@ -33,10 +33,43 @@ import sync_release_docs
 
 
 TIMESTAMP_URL = "http://timestamp.digicert.com"
+EAC_WHQL_CATALOG_NAME = "nv_disp_whql_orig.cat"
+EAC_DISPLAY_CATALOG_NAME = "nv_disp_eac.cat"
+_PE_CATALOG_EXTS = (".dll", ".sys", ".exe")
 
 load_build_profile = inf_utils.load_build_profile
 _collect_sdf_decompressed_map = inf_utils.collect_sdf_decompressed_map
 _decompressed_name_for = inf_utils.decompressed_name_for
+
+
+def preserve_original_whql_catalog(unpack_dir, signtool, catalog_file="nv_disp.cat", out_name=EAC_WHQL_CATALOG_NAME):
+    """Preserve untouched official Microsoft WHQL Display catalog into FrankenDriver/<out_name> when present."""
+    src_cat = os.path.join(unpack_dir, "Display.Driver", catalog_file)
+    if not os.path.isfile(src_cat):
+        return None
+    res = subprocess.run([signtool, "verify", "/pa", "/v", src_cat], capture_output=True, text=True, check=False)
+    detail = f"{res.stdout or ''}\n{res.stderr or ''}"
+    if res.returncode != 0 or "Microsoft Windows Hardware Compatibility Publisher" not in detail:
+        print(f"[i] Original {catalog_file} is not Microsoft WHQL-signed; skipping EAC WHQL catalog capture.")
+        return None
+    franken_dir = os.path.join(unpack_dir, "FrankenDriver")
+    os.makedirs(franken_dir, exist_ok=True)
+    dst_cat = os.path.join(franken_dir, out_name)
+    shutil.copy2(src_cat, dst_cat)
+    print(f"[+] Preserved original Microsoft WHQL catalog -> FrankenDriver/{out_name} ({os.path.getsize(dst_cat)} bytes)")
+    return out_name
+
+
+def _write_cdf_and_makecat(driver_dir, cdf_path, cdf_name, cat_path, catalog_file, makecat, raw_files):
+    if os.path.isfile(cat_path):
+        os.remove(cat_path)
+    name_counts = Counter(fname.lower() for fname, _ in raw_files)
+    with open(cdf_path, "w", encoding="utf-8") as f_cdf:
+        f_cdf.write(f"[CatalogHeader]\nName={catalog_file}\nResultDir=.\nCatalogVersion=2\nHashAlgorithms=SHA256\n\n[CatalogFiles]\n")
+        for fname, relpath in sorted(raw_files, key=lambda x: x[1]):
+            tag = relpath.replace("\\", "_") if name_counts[fname.lower()] > 1 else fname
+            f_cdf.write(f"<HASH>{tag}={relpath}\n")
+    subprocess.run([makecat, "-v", cdf_name], cwd=driver_dir, check=True)
 
 
 def generate_security_catalog(
@@ -48,8 +81,9 @@ def generate_security_catalog(
     offline=False,
     catalog_file="nv_disp.cat",
     sdf_map=None,
+    eac_out_path=None,
 ):
-    """Expand compressed payloads temporarily, build security catalog, and sign with RFC3161."""
+    """Expand compressed payloads temporarily, build security catalog (and optional non-PE EAC catalog), and sign with RFC3161."""
     driver_dir = os.path.join(unpack_dir, "Display.Driver")
     cdf_name = f"{os.path.splitext(catalog_file)[0]}.cdf"
     cdf_path = os.path.join(driver_dir, cdf_name)
@@ -64,6 +98,7 @@ def generate_security_catalog(
     temp_expanded_files = []
     shadowed_compressed = set()
     expand_jobs = []
+    eac_built = False
     try:
         for root, _, files in os.walk(driver_dir):
             for fname in files:
@@ -95,17 +130,15 @@ def generate_security_catalog(
                 rel = os.path.relpath(os.path.join(root, fname), driver_dir)
                 raw_files.append((fname, rel))
 
-        if os.path.isfile(cat_path):
-            os.remove(cat_path)
+        if eac_out_path:
+            non_pe_files = [(fn, rel) for fn, rel in raw_files if not fn.lower().endswith(_PE_CATALOG_EXTS)]
+            if non_pe_files and len(non_pe_files) < len(raw_files):
+                _write_cdf_and_makecat(driver_dir, cdf_path, cdf_name, cat_path, catalog_file, makecat, non_pe_files)
+                os.makedirs(os.path.dirname(os.path.abspath(eac_out_path)), exist_ok=True)
+                shutil.move(cat_path, eac_out_path)
+                eac_built = True
 
-        name_counts = Counter(fname.lower() for fname, _ in raw_files)
-        with open(cdf_path, "w", encoding="utf-8") as f_cdf:
-            f_cdf.write(f"[CatalogHeader]\nName={catalog_file}\nResultDir=.\nCatalogVersion=2\nHashAlgorithms=SHA256\n\n[CatalogFiles]\n")
-            for fname, relpath in sorted(raw_files, key=lambda x: x[1]):
-                tag = relpath.replace("\\", "_") if name_counts[fname.lower()] > 1 else fname
-                f_cdf.write(f"<HASH>{tag}={relpath}\n")
-
-        subprocess.run([makecat, "-v", cdf_name], cwd=driver_dir, check=True)
+        _write_cdf_and_makecat(driver_dir, cdf_path, cdf_name, cat_path, catalog_file, makecat, raw_files)
     finally:
         if os.path.exists(cdf_path):
             os.remove(cdf_path)
@@ -113,8 +146,13 @@ def generate_security_catalog(
             if os.path.exists(tmp_f):
                 os.remove(tmp_f)
 
+    if eac_built:
+        print(f"[*] Signing EAC non-PE catalog ({os.path.basename(eac_out_path)})...")
+        signing.sign_with_timestamp(signtool, pfx_path, pfx_pass, eac_out_path, TIMESTAMP_URL, offline=offline)
+
     print(f"[*] Signing {catalog_file}...")
     signing.sign_with_timestamp(signtool, pfx_path, pfx_pass, cat_path, TIMESTAMP_URL, offline=offline)
+    return eac_built
 
 
 def integrate_custom_subpackages(unpack_dir, cer_path, profile):
@@ -744,7 +782,13 @@ def run_build(args, repo_dir=None, post_build_hook=None):
         val_inf_report = smoke_check.validate_package_infs(unpack_dir, profile, infverif=infverif, display_inf=display_inf)
 
         print(f"\n[4/8] Generating and signing security catalog ({catalog_file}, v2/SHA256)...")
-        generate_security_catalog(
+        eac_whql_name = preserve_original_whql_catalog(unpack_dir, signtool, catalog_file=catalog_file)
+        eac_cat_dst = (
+            os.path.join(unpack_dir, "FrankenDriver", EAC_DISPLAY_CATALOG_NAME)
+            if eac_whql_name
+            else None
+        )
+        eac_cat_built = generate_security_catalog(
             unpack_dir,
             makecat,
             signtool,
@@ -753,7 +797,15 @@ def run_build(args, repo_dir=None, post_build_hook=None):
             offline=args.offline,
             catalog_file=catalog_file,
             sdf_map=val_inf_report.get("sdf_map"),
+            eac_out_path=eac_cat_dst,
         )
+        if eac_whql_name and eac_cat_built:
+            pkg_meta["eac_whql_catalog_file"] = eac_whql_name
+            pkg_meta["eac_display_catalog_file"] = EAC_DISPLAY_CATALOG_NAME
+        elif eac_whql_name:
+            stale_whql = os.path.join(unpack_dir, "FrankenDriver", eac_whql_name)
+            if os.path.isfile(stale_whql):
+                os.remove(stale_whql)
 
         ver_str = pkg_meta["driver_version"].strip()
 

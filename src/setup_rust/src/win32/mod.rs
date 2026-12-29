@@ -509,3 +509,111 @@ pub fn verify_package_cer_and_thumbprint(cer_path: &Path, catalog_path: &Path) -
     }
     Ok(Some(thumb))
 }
+
+const DRIVER_ACTION_VERIFY: GUID = GUID {
+    data1: 0xF750E6C3,
+    data2: 0x38EE,
+    data3: 0x11D1,
+    data4: [0x85, 0xE5, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+};
+
+/// Register a signed security catalog (e.g. original Microsoft WHQL `NV_DISP.CAT`) into `CatRoot`
+/// via `wintrust.dll` (`CryptCATAdminAddCatalog`). Returns the installed catalog basename.
+pub fn register_whql_catalog(cat_path: &Path, base_name: &str) -> Result<String, String> {
+    if !cat_path.is_file() {
+        return Err(format!("WHQL catalog file not found: {}", cat_path.display()));
+    }
+    let clean_base = base_name.trim();
+    if clean_base.is_empty()
+        || clean_base.contains(['\\', '/', ':'])
+        || !clean_base.to_ascii_lowercase().ends_with(".cat")
+    {
+        return Err(format!("Invalid WHQL catalog basename: {base_name}"));
+    }
+    let w_alg = to_wide("SHA256");
+    let w_cat = to_wide(&cat_path.to_string_lossy());
+    let w_base = to_wide(clean_base);
+    let mut h_admin: HANDLE = std::ptr::null_mut();
+    let ok_acq = unsafe {
+        CryptCATAdminAcquireContext2(
+            &mut h_admin,
+            &DRIVER_ACTION_VERIFY,
+            w_alg.as_ptr(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if ok_acq == 0 || h_admin.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!("CryptCATAdminAcquireContext2 failed err={err}"));
+    }
+    let h_info = unsafe { CryptCATAdminAddCatalog(h_admin, w_cat.as_ptr(), w_base.as_ptr(), 0) };
+    if h_info.is_null() {
+        let err = unsafe { GetLastError() };
+        unsafe { CryptCATAdminReleaseContext(h_admin, 0); }
+        return Err(format!("CryptCATAdminAddCatalog({clean_base}) failed err={err}"));
+    }
+    let mut ci = CATALOG_INFO {
+        cbStruct: std::mem::size_of::<CATALOG_INFO>() as u32,
+        wszCatalogFile: [0u16; 260],
+    };
+    let installed_path = if unsafe { CryptCATCatalogInfoFromContext(h_info, &mut ci, 0) } != 0 {
+        let end = ci.wszCatalogFile.iter().position(|&c| c == 0).unwrap_or(ci.wszCatalogFile.len());
+        String::from_utf16_lossy(&ci.wszCatalogFile[..end])
+    } else {
+        String::new()
+    };
+    unsafe {
+        CryptCATAdminReleaseCatalogContext(h_admin, h_info, 0);
+        CryptCATAdminReleaseContext(h_admin, 0);
+    }
+    let installed_name = Path::new(&installed_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(clean_base)
+        .to_string();
+    log_line(&format!("WHQL_CAT.ADD: {clean_base} -> {installed_name} ({installed_path})"));
+    Ok(installed_name)
+}
+
+/// Remove a previously registered security catalog basename from `CatRoot` via `wintrust.dll`.
+/// Treats `ERROR_FILE_NOT_FOUND` (2) as success so uninstall/rollback remain idempotent.
+pub fn remove_whql_catalog(cat_file_name: &str) -> Result<(), String> {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    let clean_name = Path::new(cat_file_name.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+    if clean_name.is_empty()
+        || clean_name.contains(['\\', '/', ':'])
+        || !clean_name.to_ascii_lowercase().ends_with(".cat")
+    {
+        return Ok(());
+    }
+    let w_alg = to_wide("SHA256");
+    let w_name = to_wide(clean_name);
+    let mut h_admin: HANDLE = std::ptr::null_mut();
+    let ok_acq = unsafe {
+        CryptCATAdminAcquireContext2(
+            &mut h_admin,
+            &DRIVER_ACTION_VERIFY,
+            w_alg.as_ptr(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if ok_acq == 0 || h_admin.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!("CryptCATAdminAcquireContext2 failed err={err}"));
+    }
+    let ok = unsafe { CryptCATAdminRemoveCatalog(h_admin, w_name.as_ptr(), 0) };
+    let err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+    unsafe { CryptCATAdminReleaseContext(h_admin, 0); }
+    if ok == 0 && err != ERROR_FILE_NOT_FOUND {
+        return Err(format!("CryptCATAdminRemoveCatalog({clean_name}) failed err={err}"));
+    }
+    log_line(&format!("WHQL_CAT.DEL: {clean_name} (ok={ok}, err={err})"));
+    Ok(())
+}

@@ -589,6 +589,55 @@ def run_beta_smoke_check(
                     rel_f = os.path.relpath(os.path.join(root, fn), unpack_dir).replace("\\", "/")
                     raise RuntimeError(f"Beta smoke check failed: forbidden bloat item still present: {rel_f}")
 
+    eac_whql_name = str(pkg_meta_json.get("eac_whql_catalog_file", "")).strip()
+    eac_disp_name = str(pkg_meta_json.get("eac_display_catalog_file", "")).strip()
+    if eac_whql_name or eac_disp_name:
+        if not (eac_whql_name and eac_disp_name):
+            raise RuntimeError(
+                f"Beta smoke check failed: incomplete EAC catalog metadata "
+                f"(eac_whql_catalog_file={eac_whql_name!r}, eac_display_catalog_file={eac_disp_name!r})"
+            )
+        franken_dir = os.path.join(unpack_dir, "FrankenDriver")
+        eac_whql_path = os.path.join(franken_dir, eac_whql_name)
+        eac_disp_path = os.path.join(franken_dir, eac_disp_name)
+        for req_eac in (eac_whql_path, eac_disp_path):
+            if not os.path.isfile(req_eac):
+                raise RuntimeError(f"Beta smoke check failed: missing EAC catalog {req_eac}")
+        eac_untrusted = verify_signed_with_cer_fallback(
+            [signtool, "verify", "/pa", eac_disp_path],
+            f"{eac_disp_name} invalid",
+            eac_disp_path,
+            cer_path,
+        )
+        if eac_untrusted is True:
+            if not _verify_inf_in_catalog_offline(eac_disp_path, inf_path):
+                raise RuntimeError(
+                    f"Beta smoke check failed: {display_inf} hash NOT found in {eac_disp_name} (offline WinTrust check)!"
+                )
+        else:
+            res_eac_inf = subprocess.run([signtool, "verify", "/pa", "/c", eac_disp_path, inf_path], capture_output=True, text=True)
+            if res_eac_inf.returncode != 0:
+                raise RuntimeError(f"Beta smoke check failed: {display_inf} rejected by {eac_disp_name}:\n{res_eac_inf.stderr or res_eac_inf.stdout}")
+        res_whql = subprocess.run([signtool, "verify", "/pa", "/v", eac_whql_path], capture_output=True, text=True)
+        whql_detail = f"{res_whql.stdout or ''}\n{res_whql.stderr or ''}"
+        if res_whql.returncode != 0 or "Microsoft Windows Hardware Compatibility Publisher" not in whql_detail:
+            raise RuntimeError(f"Beta smoke check failed: {eac_whql_name} is not a valid Microsoft WHQL catalog!")
+        for pe_name in ("nvldumdx.dll", "nvlddmkm.sys"):
+            pe_path = os.path.join(drv_dir, pe_name)
+            if not os.path.isfile(pe_path):
+                continue
+            if _verify_inf_in_catalog_offline(eac_disp_path, pe_path):
+                raise RuntimeError(
+                    f"Beta smoke check failed: {eac_disp_name} must NOT contain PE hash for {pe_name}!"
+                )
+            res_pe_whql = subprocess.run([signtool, "verify", "/pa", "/c", eac_whql_path, pe_path], capture_output=True, text=True)
+            if res_pe_whql.returncode != 0:
+                raise RuntimeError(
+                    f"Beta smoke check failed: {pe_name} failed verification against {eac_whql_name}!\n"
+                    f"{res_pe_whql.stderr or res_pe_whql.stdout}"
+                )
+        print(f"[+] EAC A+ catalogs verified ({eac_disp_name} excludes PE, {eac_whql_name} validates WHQL PE).")
+
     print(f"[+] Beta Smoke Check passed! Verified INF integrity, v2 {catalog_file}, signed uninstaller.exe, PhysX JSON, baked V12+ UI ready, and zero telemetry.")
 
 

@@ -31,7 +31,7 @@
 
 <br>
 
-<a href="https://disk.yandex.ru/d/hrmO6P74yyTibQ"><img src="assets/btn_download_v201_en.svg" alt="Download OpenFrankenDriver 621.47 v2 (Yandex Disk, ~871 MiB)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_v3_half.svg" alt="Support on Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_v3_en_half.svg" alt="Donate via YooMoney (410012971644163)" height="48"></a>
+<a href="https://disk.yandex.ru/d/lODLNMvupoOqmw"><img src="assets/btn_download_v202_en.svg" alt="Download OpenFrankenDriver 621.47 v2 (Yandex Disk, ~876 MiB)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_v3_half.svg" alt="Support on Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_v3_en_half.svg" alt="Donate via YooMoney (410012971644163)" height="48"></a>
 <br>
 <a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_en.svg" alt="Download OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Yandex Disk" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1_flat.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) on GitHub" height="48"></a>
 <br>
@@ -65,17 +65,19 @@ NVIDIA's stock installer carries a 2000s-era COM legacy stack bundled with moder
 
 ## Quick Install
 
-1. **Download the installer** via the button above or directly from <!--OFD:DL_LINK_EN-->[Yandex Disk (~871 MiB / 913 MB)](https://disk.yandex.ru/d/hrmO6P74yyTibQ)<!--/OFD:DL_LINK_EN-->.
+1. **Download the installer** via the button above or directly from <!--OFD:DL_LINK_EN-->[Yandex Disk (~876 MiB / 918 MB)](https://disk.yandex.ru/d/lODLNMvupoOqmw)<!--/OFD:DL_LINK_EN-->.
 2. *(If switching from broken builds or persistent Error 43)* Run **DDU (Display Driver Uninstaller)** in Windows Safe Mode first.
-3. Launch `OpenFrankenDriver_v2_621.47.exe` *(if Windows SmartScreen prompts, click More info -> Run anyway — the package is signed with the project's local code-signing certificate; Windows `testsigning` mode is never required)*.
+3. Launch `OpenFrankenDriver_v2.0.2_621.47.exe` *(if Windows SmartScreen prompts, click More info -> Run anyway — the package is signed with the project's local code-signing certificate; Windows `testsigning` mode is never required)*.
 4. The setup window opens instantaneously (`< 50 ms`) while unpacking completes in the background:
    - Select components (Display Driver + Classic Win32 Control Panel, HD Audio, PhysX, VC++ Runtime, **NVIDIA Profile Inspector v3.0.2.1** — checked by default).
    - **When coming from official NVIDIA drivers**, **Clean Install** (`Чистая установка`) is checked automatically by default — after staging and validating the new INF, it stops stock `NVIDIA App`/`NvTelemetry` services, removes their directories, old OEM INFs, and shader caches while skipping the slow >2 GB export (`pnputil /export-driver` rollback backup is taken on non-clean replace/downgrade installs; if Windows needs a reboot to unload the previous kernel driver, setup offers a one-click reboot at the end).
    - **Block Windows Update driver overwrites** is enabled by default, snapshots pre-existing policies before blocking, and restores them automatically when unchecked or uninstalled.
+   - An optional **Easy Anti-Cheat Compatibility Mode (WHQL Catalog)** checkbox is available (off by default). Most games do not need it — leaving it off keeps setup free of driver security warnings. Enable it only if an anti-cheat game (often with Secure Boot) fails with `Untrusted system file (nvldumdx.dll)` or "DX11/DX12 is not supported" — Windows will show 1 red dialog; click "Install this driver software anyway".
 5. In **~1.5 minutes**, your mutant GPU initializes without Error 43, with the classic **NVIDIA Control Panel** added to your desktop context menu, Desktop, and Start Menu. The temporary unpack directory is removed automatically when setup exits (or on reboot via `MoveFileExW`).
 
 > **CLI & Logs:**
-> - Unattended install: `OpenFrankenDriver_v2_621.47.exe --silent` (`-s`, `/s`, `/q`, `--clean`, `--no-clean` / `--upgrade`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `/allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=en|ru`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>` are also supported; exits with `3010` when a kernel reboot is required).
+> - Unattended install: `OpenFrankenDriver_v2.0.2_621.47.exe --silent` (`-s`, `/s`, `/q`, `--clean`, `--no-clean` / `--upgrade`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `/allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=en|ru`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>` are also supported; exits with `3010` when a kernel reboot is required).
+> - Interactive anti-cheat compatibility mode: `--eac-compat` / `/eac-compat` (incompatible with `--silent`, `--uninstall`, `--verify`, `--validate-package`, and `--verify-installed`; displays 1 Windows Security confirmation dialog).
 > - Diagnostics & automation (unified `.exe` or extracted `setup.exe`): `--verify` (`OFB1` CRC32 overlay check), `--dry-run` (full virtual simulation with zero OS mutations), `--validate-package` (including `--report-json`), `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
 > - Uninstall: **Settings -> Installed apps -> OpenFrankenDriver**, or `"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` for silent uninstall).
 > - Installer logs: `%ProgramData%\OpenFrankenDriver\setup.log` (fallback `%TEMP%\OpenFrankenDriver_setup.log`, or the **`Copy log`** button in setup UI). See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) *(documentation in `docs/` is currently in Russian)*.
@@ -153,7 +155,7 @@ For a full release run (unit tests, Rust binary caching or `--rebuild-engine`, p
 
 - **Zero patched kernel binaries:** `nvlddmkm.sys`, DirectX, Vulkan, CUDA, and OpenCL libraries remain byte-for-byte identical to NVIDIA's official WHQL build with their embedded Microsoft/NVIDIA signature intact. The project certificate signs the regenerated `nv_disp.cat` catalog, native `setup.exe`, and the monolithic `.exe`.
 - **No `testsigning` mode:** `bcdedit /set testsigning on` is never enabled.
-- **Anti-cheat compatibility:** **Easy Anti-Cheat**, **BattlEye**, **Riot Vanguard**, **VAC (CS2)**, and **FaceIT** operate normally because the loaded kernel module `nvlddmkm.sys` is authentic.
+- **Anti-cheat compatibility:** **Easy Anti-Cheat**, **BattlEye**, **Riot Vanguard**, **VAC (CS2)**, and **FaceIT** work out of the box in most games because `nvlddmkm.sys` and user-mode libraries remain authentic. For games with strict catalog checks (often with Secure Boot enabled) that flag `nvldumdx.dll`, enable the optional `--eac-compat` WHQL-catalog mode (see [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#4-игры-вылетают-или-падают-на-античите), documentation in Russian).
 
 ---
 

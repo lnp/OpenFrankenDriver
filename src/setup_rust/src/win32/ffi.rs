@@ -386,3 +386,41 @@ extern "system" {
     pub(super) fn CertDuplicateCertificateContext(pCertContext: *const c_void) -> *const c_void;
     pub(super) fn CertDeleteCertificateFromStore(pCertContext: *const c_void) -> i32;
 }
+
+#[repr(C)]
+pub(super) struct CATALOG_INFO {
+    pub(super) cbStruct: u32,
+    pub(super) wszCatalogFile: [u16; 260],
+}
+
+extern "system" {
+    pub(super) fn CryptCATAdminAcquireContext2(
+        phCatAdmin: *mut HANDLE,
+        pgSubsystem: *const GUID,
+        pwszHashAlgorithm: *const u16,
+        pStrongHashPolicy: *const c_void,
+        dwFlags: u32,
+    ) -> i32;
+    pub(super) fn CryptCATAdminAddCatalog(
+        hCatAdmin: HANDLE,
+        pwszCatalogFile: *const u16,
+        pwszSelectBaseName: *const u16,
+        dwFlags: u32,
+    ) -> HANDLE;
+    pub(super) fn CryptCATAdminRemoveCatalog(
+        hCatAdmin: HANDLE,
+        pwszCatalogFile: *const u16,
+        dwFlags: u32,
+    ) -> i32;
+    pub(super) fn CryptCATCatalogInfoFromContext(
+        hCatInfo: HANDLE,
+        psCatInfo: *mut CATALOG_INFO,
+        dwFlags: u32,
+    ) -> i32;
+    pub(super) fn CryptCATAdminReleaseCatalogContext(
+        hCatAdmin: HANDLE,
+        hCatInfo: HANDLE,
+        dwFlags: u32,
+    ) -> i32;
+    pub(super) fn CryptCATAdminReleaseContext(hCatAdmin: HANDLE, dwFlags: u32) -> i32;
+}

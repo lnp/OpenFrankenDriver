@@ -1621,7 +1621,7 @@ fn step10_prefers_pkg_root_uninstaller_over_current_exe() {
 
     let meta = PackageMeta::default();
     let opts = InstallOptions::default();
-    post_install::register_arp_and_uninstaller(&ops, &root, &meta, &opts, false, None, None)
+    post_install::register_arp_and_uninstaller(&ops, &root, &meta, &opts, false, None, None, None)
         .expect("register_arp_and_uninstaller failed");
 
     let installed = ops
@@ -2289,5 +2289,143 @@ fn hdaudio_3010_defers_reboot_without_forcing_system_reboot() {
         rep.warnings.iter().any(|w| w.contains("nvhda.inf")),
         "expected deferred activation warning mentioning nvhda.inf: {:?}",
         rep.warnings
+    );
+}
+
+#[test]
+fn eac_compat_forces_pre_purge_swaps_cat_registers_whql_and_uninstalls_cleanly() {
+    let ops = VirtualOps::new_empty();
+    let (root, mut meta, mut sys) = make_pkg(&ops);
+    meta.driver_version = "621.47".to_string();
+    meta.eac_whql_catalog_file = "nv_disp_whql_orig.cat".to_string();
+    meta.eac_display_catalog_file = "nv_disp_eac.cat".to_string();
+    let full_cat = root.join("Display.Driver").join(&meta.catalog_file);
+    let eac_cat = root.join("FrankenDriver").join(&meta.eac_display_catalog_file);
+    let whql_cat = root.join("FrankenDriver").join(&meta.eac_whql_catalog_file);
+    ops.seed_file(&full_cat, b"FULL_CAT_BYTES");
+    ops.seed_file(&eac_cat, b"EAC_CAT_BYTES");
+    ops.seed_file(&whql_cat, b"ORIG_WHQL_CAT_BYTES");
+    ops.seed_file(&root.join("Display.Driver").join("nv_dispi.inf"), b"[Version]\n");
+    for f in &meta.display_verify_files {
+        ops.seed_file(&ops.system_directory().join(f), b"verified");
+    }
+    // Simulate existing normal 621.47 installation (same version!) -> EAC mode must STILL pre-purge oem4.inf
+    sys.current_driver_version = Some("621.47".to_string());
+    sys.openfranken_installed_version = Some("621.47".to_string());
+    ops.oem_infs.borrow_mut().insert("oem4.inf".to_string());
+    ops.nv_display_oems.borrow_mut().push("oem4.inf".to_string());
+    ops.nv_oem_infs.borrow_mut().push("oem4.inf".to_string());
+    let saw_eac_cat_in_stage = std::rc::Rc::new(std::cell::Cell::new(false));
+    let saw_flag = saw_eac_cat_in_stage.clone();
+    let cat_key = full_cat.to_string_lossy().to_ascii_lowercase();
+    let cat_key_hook = cat_key.clone();
+    *ops.cmd_hook.borrow_mut() = Box::new(move |exe, args, v| {
+        if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") {
+            if args.contains(&"/add-driver") && !args.contains(&"/install") {
+                if v.files.borrow().get(&cat_key_hook).map(|b| b.as_slice()) == Some(b"EAC_CAT_BYTES") {
+                    saw_flag.set(true);
+                }
+                v.oem_infs.borrow_mut().insert("oem99.inf".to_string());
+                v.driver_store_dirs.borrow_mut().insert(
+                    r"c:\windows\inf\oem99.inf".to_string(),
+                    PathBuf::from(r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_sim"),
+                );
+                return Ok((0, "Published Name: oem99.inf\n".to_string(), false));
+            }
+            if args.contains(&"/delete-driver") {
+                if let Some(o) = args.get(1) {
+                    v.oem_infs.borrow_mut().remove(*o);
+                    v.nv_display_oems.borrow_mut().retain(|x| !x.eq_ignore_ascii_case(o));
+                    v.nv_oem_infs.borrow_mut().retain(|x| !x.eq_ignore_ascii_case(o));
+                }
+                return Ok((0, String::new(), false));
+            }
+        }
+        Ok((0, String::new(), false))
+    });
+
+    let mut opts = InstallOptions::default();
+    opts.clean_install = false;
+    opts.eac_compat = true;
+    opts.install_hdaudio = false;
+    opts.install_physx = false;
+    opts.install_nvpi = false;
+
+    let mut crt = Vec::new();
+    run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |s| crt.push(s.to_string()))
+        .expect("EAC install should succeed");
+
+    assert!(saw_eac_cat_in_stage.get(), "pnputil stage must see swapped non-PE EAC catalog");
+    assert_eq!(
+        ops.files.borrow().get(&cat_key).map(|b| b.as_slice()),
+        Some(b"FULL_CAT_BYTES".as_slice()),
+        "RAII guard must restore original Display.Driver catalog after install"
+    );
+    assert!(ops.whql_catalogs.borrow().contains("ofd_whql_62147.cat"));
+    assert_eq!(
+        ops.reg_read_string(ARP_KEY_PATH, "EacWhqlCatalogName", RegView::Native64).as_deref(),
+        Some("ofd_whql_62147.cat")
+    );
+    assert!(crt.iter().any(|m| m == "EAC.MODE=ON"));
+    assert!(crt.iter().any(|m| m == "EAC.HINT:CLICK_INSTALL_ANYWAY"));
+    assert!(!ops.oem_infs.borrow().contains("oem4.inf"), "prior full oem4.inf must be purged when switching to EAC mode");
+
+    // Switching back to normal mode (eac_compat = false) removes old WHQL catalog and clears ARP value
+    let mut normal_opts = opts.clone();
+    normal_opts.eac_compat = false;
+    let mut normal_sys = sys.clone();
+    normal_sys.current_driver_version = Some("621.47".to_string());
+    run_install_with_ops(&ops, &root, &meta, &normal_sys, &normal_opts, |_, _| {}, |_| {})
+        .expect("switching EAC -> normal should succeed");
+    assert!(!ops.whql_catalogs.borrow().contains("ofd_whql_62147.cat"));
+    assert_eq!(ops.reg_read_string(ARP_KEY_PATH, "EacWhqlCatalogName", RegView::Native64), None);
+
+    // Re-install EAC and verify uninstaller removes EacWhqlCatalogName from CatRoot
+    run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect("re-install EAC should succeed");
+    assert!(ops.whql_catalogs.borrow().contains("ofd_whql_62147.cat"));
+    crate::uninstaller::run_uninstall_with_meta_ops(&ops, &meta, |_, _| {})
+        .expect("uninstall should succeed");
+    assert!(!ops.whql_catalogs.borrow().contains("ofd_whql_62147.cat"));
+}
+
+#[test]
+fn eac_compat_stage_cancel_rolls_back_whql_catalog_and_restores_display_cat() {
+    let ops = VirtualOps::new_empty();
+    let (root, mut meta, mut sys) = make_pkg(&ops);
+    meta.driver_version = "621.47".to_string();
+    meta.eac_whql_catalog_file = "nv_disp_whql_orig.cat".to_string();
+    meta.eac_display_catalog_file = "nv_disp_eac.cat".to_string();
+    let full_cat = root.join("Display.Driver").join(&meta.catalog_file);
+    ops.seed_file(&full_cat, b"FULL_CAT_BYTES");
+    ops.seed_file(&root.join("FrankenDriver").join(&meta.eac_display_catalog_file), b"EAC_CAT_BYTES");
+    ops.seed_file(&root.join("FrankenDriver").join(&meta.eac_whql_catalog_file), b"ORIG_WHQL_CAT_BYTES");
+    sys.current_driver_version = Some("621.47".to_string());
+    ops.oem_infs.borrow_mut().insert("oem4.inf".to_string());
+    ops.nv_display_oems.borrow_mut().push("oem4.inf".to_string());
+    // Simulate real rejection code (0xE000024B / non-zero) on red dialog cancel
+    *ops.cmd_hook.borrow_mut() = Box::new(|exe, args, _| {
+        if exe.to_string_lossy().to_ascii_lowercase().ends_with("pnputil.exe") && args.contains(&"/add-driver") {
+            return Ok((-536870325, "0xE000024B cancelled".to_string(), false));
+        }
+        Ok((0, String::new(), false))
+    });
+
+    let mut opts = InstallOptions::default();
+    opts.eac_compat = true;
+    opts.install_hdaudio = false;
+    opts.install_physx = false;
+    opts.install_nvpi = false;
+
+    let err = run_install_with_ops(&ops, &root, &meta, &sys, &opts, |_, _| {}, |_| {})
+        .expect_err("declining stage must abort install");
+    assert!(err.contains("pnputil"), "unexpected err: {err}");
+    assert!(ops.whql_catalogs.borrow().is_empty(), "rollback must remove newly registered WHQL catalog");
+    assert!(ops.oem_infs.borrow().contains("oem4.inf"), "prior driver must remain untouched on stage cancel");
+    let cat_key = full_cat.to_string_lossy().to_ascii_lowercase();
+    assert_eq!(
+        ops.files.borrow().get(&cat_key).map(|b| b.as_slice()),
+        Some(b"FULL_CAT_BYTES".as_slice()),
+        "RAII guard must restore Display.Driver catalog after stage cancel"
     );
 }

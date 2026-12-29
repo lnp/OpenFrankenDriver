@@ -76,6 +76,20 @@ fn run_validate_package_mode_with_ops(
                     errors.push(format!("Missing catalog file: {}", cat.display()));
                 }
             }
+            if !meta.eac_whql_catalog_file.is_empty() || !meta.eac_display_catalog_file.is_empty() {
+                let franken_dir = pkg_root.join("FrankenDriver");
+                if meta.eac_whql_catalog_file.is_empty() || meta.eac_display_catalog_file.is_empty() {
+                    errors.push("Incomplete EAC catalog metadata in package_meta.json".to_string());
+                } else {
+                    for fn_eac in [&meta.eac_whql_catalog_file, &meta.eac_display_catalog_file] {
+                        let p_eac = franken_dir.join(fn_eac);
+                        if !ops.path_is_file(&p_eac) {
+                            errors.push(format!("Missing EAC catalog file: {}", p_eac.display()));
+                        }
+                    }
+                    details.push(("eac_compat_available", "true".to_string()));
+                }
+            }
             for req_f in &meta.nvcpl_required_files {
                 let fp = pkg_root.join("Display.NVCPL").join(req_f);
                 if !ops.path_is_file(&fp) {
@@ -311,6 +325,7 @@ Usage: setup.exe [OPTIONS]\r\n\
   --nvpi                   Install bundled NVIDIA Profile Inspector (default)\r\n\
   --no-nvpi                Skip NVIDIA Profile Inspector installation\r\n\
   --allow-wu-drivers       Allow Windows Update driver overwrites (alias: --no-wu-block)\r\n\
+  --eac-compat             Interactive EAC mode (WHQL PE catalog; shows 1 Windows prompt; not with --silent)\r\n\
   --no-physx               Skip PhysX installation\r\n\
   --no-hdaudio             Skip HD Audio driver installation\r\n\
   --no-nvcpl               Skip classic Win32 Control Panel installation\r\n\
@@ -660,6 +675,20 @@ fn main() {
     opts.clean_install = is_clean;
     if no_nvpi { opts.install_nvpi = false; } else if is_nvpi { opts.install_nvpi = true; }
     opts.block_wu = !allow_wu_drivers;
+    opts.eac_compat = cli.eac_compat && avail.eac_compat;
+    if cli.eac_compat && !avail.eac_compat {
+        let msg = tr(
+            "Флаг --eac-compat недоступен: в этом пакете отсутствуют файлы EAC-каталогов.",
+            "--eac-compat is unavailable: EAC catalog files are missing from this package.",
+        );
+        win32::log_line(&format!("CLI ERROR: {msg}"));
+        write_json_report(cli.report_json.as_deref(), "cli-error", false, 2, &meta.driver_version, &[], &[msg.to_string()]);
+        ofd_core::cli::write_console(msg);
+        if ofb_rt.is_some() {
+            ofb_archive::cleanup_partial_unpack_dir(&pkg_root);
+        }
+        std::process::exit(2);
+    }
     if no_physx { opts.install_physx = false; }
     if no_hdaudio { opts.install_hdaudio = false; }
     if no_nvcpl { opts.install_nvcpl = false; }

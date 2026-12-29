@@ -491,6 +491,7 @@ pub(super) fn register_arp_and_uninstaller(
     vc_needed: bool,
     cert_thumbprint: Option<&str>,
     cert_added_mask: Option<u32>,
+    eac_whql_catalog_name: Option<&str>,
 ) -> Result<(), String> {
     let app_dir = ops.program_files_64().join(ofd_core::constants::APP_DIR_NAME);
     ops.create_dir_all(&app_dir)
@@ -550,6 +551,12 @@ pub(super) fn register_arp_and_uninstaller(
     }
     if let Some(mask) = cert_added_mask {
         let _ = ops.reg_set_dword(ARP_KEY_PATH, "CertAddedMask", mask, RegView::Native64);
+    }
+    match eac_whql_catalog_name.filter(|s| !s.trim().is_empty()) {
+        Some(cat_name) => {
+            let _ = ops.reg_set_string(ARP_KEY_PATH, "EacWhqlCatalogName", cat_name.trim(), RegView::Native64);
+        }
+        None => ops.reg_delete_value(ARP_KEY_PATH, "EacWhqlCatalogName", RegView::Native64),
     }
     Ok(())
 }

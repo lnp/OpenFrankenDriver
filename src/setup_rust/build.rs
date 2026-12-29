@@ -18,6 +18,7 @@ fn main() {
         "cfgmgr32",
         "msi",
         "crypt32",
+        "wintrust",
     ] {
         println!("cargo:rustc-link-lib={lib}");
     }

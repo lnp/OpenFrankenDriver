@@ -66,7 +66,7 @@ def load_ssot(repo_dir, version=None, exe_path=None, size_bytes=None):
         readme_p = os.path.join(repo_dir, "README.md")
         if os.path.isfile(readme_p):
             with open(readme_p, "r", encoding="utf-8") as f:
-                m = re.search(rf"OpenFrankenDriver_v2(?:_Beta)?_({VER_RX})\.exe", f.read())
+                m = re.search(rf"OpenFrankenDriver_v2(?:(?:\.\d+)+|_Beta)?_({VER_RX})\.exe", f.read())
                 if m:
                     ver = m.group(1)
     if not ver:
@@ -174,8 +174,32 @@ def render_svg_assets(ssot, release_ver="v2.0.1"):
     }
 
 
+def _is_versioned_v2_release(release_ver):
+    """Return True when release tag is v2.0.2 or newer (exact version embedded in EXE filename)."""
+    raw = (release_ver or "").strip().lstrip("vV")
+    parts = raw.split(".")
+    if len(parts) < 2 or not all(p.isdigit() for p in parts):
+        return False
+    nums = tuple(int(p) for p in parts)
+    while len(nums) < 3:
+        nums += (0,)
+    return nums[:3] >= (2, 0, 2)
+
+
+def _read_cargo_release_ver(repo_dir):
+    cargo_toml = os.path.join(repo_dir, "src", "setup_rust", "Cargo.toml")
+    if not os.path.isfile(cargo_toml):
+        return None
+    try:
+        with open(cargo_toml, "r", encoding="utf-8") as f:
+            m = re.search(r'(?m)^\s*version\s*=\s*"(\d+(?:\.\d+)+)"', f.read())
+        return f"v{m.group(1)}" if m else None
+    except OSError:
+        return None
+
+
 def _read_current_v2_release(repo_dir):
-    """Extract existing v2 release version tag from assets/btn_download_v2*_ru.svg, defaulting to v2.0.1."""
+    """Extract existing v2 release version tag from assets/btn_download_v2*_ru.svg, Cargo.toml, or v2.0.2."""
     assets_dir = os.path.join(repo_dir, "assets")
     if os.path.isdir(assets_dir):
         for fn in sorted(os.listdir(assets_dir)):
@@ -184,7 +208,7 @@ def _read_current_v2_release(repo_dir):
                     m = re.search(rf"СКАЧАТЬ\s+{VER_RX}\s+(v2(?:\.\d+)+)", f.read())
                 if m:
                     return m.group(1)
-    return "v2.0.1"
+    return _read_cargo_release_ver(repo_dir) or "v2.0.2"
 
 
 def render_v1_svg_assets(driver_ver, release_ver, mib):
@@ -386,19 +410,26 @@ def _detect_host_label(download_url, is_ru):
     return None
 
 
-def update_readme_text(text, ssot, is_ru, download_url=None):
-    """Synchronize version, size, optional v2 download URL, GPU list/count in README*.md."""
+def update_readme_text(text, ssot, is_ru, download_url=None, release_ver=None):
+    """Synchronize version, size, optional v2 download URL, SVG src, and GPU list/count in README*.md."""
     ver = ssot["version"]
     mib = ssot["size_mib"]
     mb = ssot["size_mb"]
     gpus = ssot["gpu_count"]
     nvpi = ssot["nvpi_version"]
     host_label = _detect_host_label(download_url, is_ru=is_ru)
+    rver = None
+    if release_ver:
+        rver = release_ver if release_ver.startswith("v") else f"v{release_ver}"
+    exe_name = f"OpenFrankenDriver_{rver}_{ver}.exe" if (rver and _is_versioned_v2_release(rver)) else f"OpenFrankenDriver_v2_{ver}.exe"
 
     out = text
     out = re.sub(rf"NVIDIA-{VER_RX}%20WHQL", f"NVIDIA-{ver}%20WHQL", out)
     out = re.sub(rf"OpenFrankenDriver {VER_RX} v2(?:\.\d+)*(?: Beta)?", f"OpenFrankenDriver {ver} v2", out)
-    out = re.sub(rf"OpenFrankenDriver_v2(?:_Beta)?_{VER_RX}\.exe", f"OpenFrankenDriver_v2_{ver}.exe", out)
+    out = re.sub(rf"OpenFrankenDriver_v2(?:(?:\.\d+)+|_Beta)?_{VER_RX}\.exe", exe_name, out)
+    if rver:
+        slug = re.sub(r"[^0-9A-Za-z]", "", rver) or "v202"
+        out = re.sub(r'assets/btn_download_v2[^"]*_(ru|en)\.svg', rf"assets/btn_download_{slug}_\1.svg", out)
 
     if is_ru:
         if ssot.get("devices"):
@@ -462,6 +493,12 @@ def render_release_notes_md(payload, download_url=None):
     """Render ready-to-edit RU/EN GitHub Release notes from `.release.json` payload (UI changes near end)."""
     ver = payload.get("version", "")
     exe_name = payload.get("exe_name", f"OpenFrankenDriver_v2_{ver}.exe")
+    rtag = str(payload.get("release_version", "")).strip()
+    if not rtag:
+        m_tag = re.search(r"OpenFrankenDriver_(v2(?:\.\d+)+)_", exe_name, re.I)
+        rtag = m_tag.group(1) if m_tag else "v2.0"
+    elif not rtag.startswith("v"):
+        rtag = f"v{rtag}"
     size_bytes = int(payload.get("size_bytes", 0) or 0)
     size_mib = round(size_bytes / (1024 * 1024)) if size_bytes else "?"
     sha256 = payload.get("sha256", "")
@@ -470,7 +507,7 @@ def render_release_notes_md(payload, download_url=None):
     dl_line_ru = f"- **Скачать (`{exe_name}`):** {download_url}\n" if download_url else ""
     dl_line_en = f"- **Download (`{exe_name}`):** {download_url}\n" if download_url else ""
     return (
-        f"# OpenFrankenDriver {ver} v2.0\n\n"
+        f"# OpenFrankenDriver {ver} {rtag}\n\n"
         f"## Русский\n\n"
         f"### Установка, совместимость, стабильность и откаты\n"
         f"- Базовый драйвер: **NVIDIA {ver} WHQL** (`{gpus}` конфигураций видеокарт-мутантов, `RM1457588=1`).\n"
@@ -544,7 +581,13 @@ def sync_all(
         if os.path.isfile(p):
             with open(p, "r", encoding="utf-8") as f:
                 orig = f.read()
-            updated = update_readme_text(orig, ssot, is_ru=is_ru, download_url=download_url)
+            updated = update_readme_text(
+                orig,
+                ssot,
+                is_ru=is_ru,
+                download_url=download_url,
+                release_ver=release_ver or rver,
+            )
             if has_v1_updates:
                 updated = _update_readme_v1_block(
                     updated,

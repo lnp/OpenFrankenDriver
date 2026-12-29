@@ -259,6 +259,11 @@ fn render_three_stage_screenshots() {
         st.cat.behavior = CatBehavior::SleepPc;
         render_frame(&mut st, "stage1_components.bmp");
 
+        st.avail.eac_compat = true;
+        st.hover = HitId::ChkEacCompat;
+        render_frame(&mut st, "stage1_eac_hover.bmp");
+        st.hover = HitId::None;
+
         // Stage 2: Installing (64%, HOMM3 slide, live MM:SS log tab, cat playing with caught 5-cube ribbon!)
         st.screen = Screen::Installing;
         st.morph_from_idx = 1;

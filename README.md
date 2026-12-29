@@ -31,7 +31,7 @@
 
 <br>
 
-<a href="https://disk.yandex.ru/d/hrmO6P74yyTibQ"><img src="assets/btn_download_v201_ru.svg" alt="Скачать OpenFrankenDriver 621.47 v2 (Яндекс Диск, ~871 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_v3_half.svg" alt="Поддержать проект на Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_v3_ru_half.svg" alt="Поддержать через ЮMoney (410012971644163)" height="48"></a>
+<a href="https://disk.yandex.ru/d/lODLNMvupoOqmw"><img src="assets/btn_download_v202_ru.svg" alt="Скачать OpenFrankenDriver 621.47 v2 (Яндекс Диск, ~876 МиБ)" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://boosty.to/defrag"><img src="assets/btn_boosty_v3_half.svg" alt="Поддержать проект на Boosty" height="48"></a><a href="https://yoomoney.ru/to/410012971644163"><img src="assets/btn_yoomoney_v3_ru_half.svg" alt="Поддержать через ЮMoney (410012971644163)" height="48"></a>
 <br>
 <a href="https://disk.yandex.ru/d/Tr1OtMxW69En1Q"><img src="assets/btn_download_v1_ru.svg" alt="Скачать OpenFrankenDriver 621.47 WHQL (v1.1.1 Stable) — Яндекс.Диск" height="48"></a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/lnp/openfrankendriver_v1"><img src="assets/btn_github_v1_flat.svg" alt="OpenFrankenDriver v1 (621.47 WHQL, NVI2) на GitHub" height="48"></a>
 <br>
@@ -65,17 +65,19 @@
 
 ## Быстрая установка
 
-1. **Скачайте установщик** по кнопке в шапке или по прямой ссылке: <!--OFD:DL_LINK_RU-->[Яндекс Диск (~871 МиБ / 913 МБ)](https://disk.yandex.ru/d/hrmO6P74yyTibQ)<!--/OFD:DL_LINK_RU-->.
+1. **Скачайте установщик** по кнопке в шапке или по прямой ссылке: <!--OFD:DL_LINK_RU-->[Яндекс Диск (~876 МиБ / 918 МБ)](https://disk.yandex.ru/d/lODLNMvupoOqmw)<!--/OFD:DL_LINK_RU-->.
 2. *(При упорной Ошибке 43 или переходе со старых/битых сборок)* Удалите предыдущий драйвер через **DDU (Display Driver Uninstaller)** в безопасном режиме Windows.
-3. Запустите `OpenFrankenDriver_v2_621.47.exe` *(при срабатывании Windows SmartScreen нажмите «Подробнее» -> «Выполнить в любом случае» — пакет подписан локальным сертификатом проекта; отключать проверку подписи драйверов Windows и включать `testsigning` не нужно)*.
+3. Запустите `OpenFrankenDriver_v2.0.2_621.47.exe` *(при срабатывании Windows SmartScreen нажмите «Подробнее» -> «Выполнить в любом случае» — пакет подписан локальным сертификатом проекта; отключать проверку подписи драйверов Windows и включать `testsigning` не нужно)*.
 4. Главное окно открывается мгновенно (`< 50 мс`), пока в фоне идёт распаковка под Крипером:
    - Отметьте нужные компоненты (видеодрайвер + классическая Панель управления Win32, HD Audio, PhysX, VC++ Runtime, **NVIDIA Profile Inspector v3.0.2.1** — по умолчанию включён).
    - **При переходе с официального драйвера NVIDIA** галочка **«Чистая установка»** включается автоматически по умолчанию (включает `stage` нового INF, остановку служб `NVIDIA App`/`NvTelemetry`, удаление их каталогов, кэшей шейдеров и прежних OEM INF; быстрый прямой апгрейд и `--clean` пропускают медленный 2+ ГБ `/export-driver`, а при необходимости выгрузки старого драйвера ядра установщик сам предложит перезагрузку в конце).
    - По умолчанию включена опция **«Запретить перезапись через Windows Update»** — сохраняет прежние значения политик перед блокировкой и не даёт Windows Update молча затереть драйвер стоковым (возвращаются при снятии галочки или удалении).
+   - Опционально доступна галочка **«Режим совместимости с Easy Anti-Cheat (WHQL-каталог)»** (выключена по умолчанию). Обычным играм и большинству игр с античитом она не нужна — без неё установка проходит без предупреждений безопасности драйвера. Включайте, только если игра с античитом (часто при Secure Boot) падает с `Untrusted system file (nvldumdx.dll)` или «DX11/DX12 не поддерживается» — при установке Windows покажет 1 красное окно, нажмите «Всё равно установить».
 5. Через **~1.5 минуты** видеокарта заработает без Ошибки 43, а классическая **Панель управления NVIDIA** появится в контекстном меню рабочего стола, на рабочем столе и в меню «Пуск». Временная папка распаковки удаляется автоматически после завершения установки.
 
 > **CLI и логи:**
-> - Тихая установка: `OpenFrankenDriver_v2_621.47.exe --silent` (также `-s`, `/s`, `/q`, `--clean`, `--no-clean` / `--upgrade`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `/allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=ru|en`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>`; возвращает код `3010`, если требуется перезагрузка ядра).
+> - Тихая установка: `OpenFrankenDriver_v2.0.2_621.47.exe --silent` (также `-s`, `/s`, `/q`, `--clean`, `--no-clean` / `--upgrade`, `--nvpi`, `--no-nvpi`, `--allow-wu-drivers` / `/allow-wu-drivers` / `--no-wu-block`, `--no-physx`, `--no-hdaudio`, `--no-nvcpl`, `--no-vcpp`, `--uninstall`, `--verify-installed`, `--lang=ru|en`, `--verify`, `--version`, `--help`, `--log-file <path>`, `--report-json <path>`; возвращает код `3010`, если требуется перезагрузка ядра).
+> - Интерактивный режим совместимости с античитами: `--eac-compat` / `/eac-compat` (несовместим с `--silent`, `--uninstall`, `--verify`, `--validate-package` и `--verify-installed`; показывает 1 красное окно безопасности Windows).
 > - Проверка и автоматизация (единый `.exe` или распакованный `setup.exe`): `--verify` (проверка CRC32 оверлея `OFB1`), `--dry-run` (симуляция в виртуальной ФС/реестре без изменений ОС), `--validate-package` (включая `--report-json`), `--verify-installed`, `--package-dir <path>`, `--log-file <path>`, `--report-json <path>`.
 > - Удаление: **Параметры -> Установленные приложения -> OpenFrankenDriver** или `"%ProgramFiles%\OpenFrankenDriver\uninstaller.exe" --uninstall` (`--silent` для тихого удаления).
 > - Лог установки: `%ProgramData%\OpenFrankenDriver\setup.log` (резервный — `%TEMP%\OpenFrankenDriver_setup.log`, либо кнопка **`Копировать лог`** в окне установщика). Подробнее — в [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
@@ -153,7 +155,7 @@
 
 - **Нет патченных бинарников ядра:** `nvlddmkm.sys` и системные библиотеки NVIDIA (DirectX, Vulkan, CUDA, OpenCL) не изменяются и сохраняют заводскую встроенную подпись Microsoft/NVIDIA WHQL. Сертификатом проекта подписываются пересобранный каталог `nv_disp.cat` (из-за добавленных ID в `nv_dispi.inf`), нативный установщик `setup.exe` и итоговый монолитный `.exe`.
 - **Без тестового режима Windows:** `bcdedit /set testsigning on` не используется.
-- **Совместимость с античитами:** **Easy Anti-Cheat**, **BattlEye**, **Riot Vanguard**, **Valve Anti-Cheat (CS2)** и **FaceIT** работают штатно, так как загружаемый модуль ядра `nvlddmkm.sys` оригинальный.
+- **Совместимость с античитами:** **Easy Anti-Cheat**, **BattlEye**, **Riot Vanguard**, **Valve Anti-Cheat (CS2)** и **FaceIT** в большинстве игр работают по умолчанию, так как загружаемый модуль ядра `nvlddmkm.sys` и пользовательские библиотеки оригинальные. Для игр со строгими проверками каталога подписи (часто при Secure Boot), которые блокируют `nvldumdx.dll`, в установщике есть опциональный режим `--eac-compat` с оригинальным WHQL-каталогом (подробнее — в [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#4-игры-вылетают-или-падают-на-античите)).
 
 ---
 

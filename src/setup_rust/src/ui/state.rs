@@ -71,6 +71,7 @@ pub(super) enum HitId {
     ChkNvpi,
     ChkClean,
     ChkBlockWu,
+    ChkEacCompat,
     BtnInstall,
     BtnCancel,
     ShowcaseArea,
@@ -335,11 +336,12 @@ pub(crate) struct ComponentAvailability {
     pub(crate) physx: bool,
     pub(crate) nvpi: bool,
     pub(crate) vcpp: bool,
+    pub(crate) eac_compat: bool,
 }
 
 impl Default for ComponentAvailability {
     fn default() -> Self {
-        Self { nvcpl: true, hdaudio: true, physx: true, nvpi: true, vcpp: true }
+        Self { nvcpl: true, hdaudio: true, physx: true, nvpi: true, vcpp: true, eac_compat: false }
     }
 }
 
@@ -350,12 +352,15 @@ impl ComponentAvailability {
     }
 
     pub(crate) fn detect_with_ops(ops: &dyn crate::sys_ops::SystemOps, pkg_root: &std::path::Path) -> Self {
+        let franken = pkg_root.join("FrankenDriver");
         Self {
             nvcpl: ops.path_is_dir(&pkg_root.join("Display.NVCPL")),
             hdaudio: ops.path_is_dir(&pkg_root.join("HDAudio")),
             physx: ops.path_is_file(&pkg_root.join("PhysX").join("physx_manifest.json")),
             nvpi: ops.path_is_file(&pkg_root.join("NVProfileInspector").join("nvidiaProfileInspector.exe")),
             vcpp: ops.path_is_dir(&pkg_root.join("MSVCRT")),
+            eac_compat: ops.path_is_file(&franken.join("nv_disp_whql_orig.cat"))
+                && ops.path_is_file(&franken.join("nv_disp_eac.cat")),
         }
     }
 
@@ -366,7 +371,10 @@ impl ComponentAvailability {
             physx: false,
             nvpi: false,
             vcpp: false,
+            eac_compat: false,
         };
+        let mut has_eac_whql = false;
+        let mut has_eac_disp = false;
         for f in &toc.files {
             let low = f.rel_path.replace('\\', "/").to_ascii_lowercase();
             if low.starts_with("display.nvcpl/") {
@@ -379,8 +387,13 @@ impl ComponentAvailability {
                 avail.nvpi = true;
             } else if low.starts_with("msvcrt/") {
                 avail.vcpp = true;
+            } else if low == "frankendriver/nv_disp_whql_orig.cat" {
+                has_eac_whql = true;
+            } else if low == "frankendriver/nv_disp_eac.cat" {
+                has_eac_disp = true;
             }
         }
+        avail.eac_compat = has_eac_whql && has_eac_disp;
         avail
     }
 }

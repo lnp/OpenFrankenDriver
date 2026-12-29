@@ -1047,6 +1047,11 @@ unsafe fn handle_click(hwnd: HWND, st: &mut AppState, hit: HitId) -> bool {
         }
         HitId::ChkClean => st.opts.clean_install = !st.opts.clean_install,
         HitId::ChkBlockWu => st.opts.block_wu = !st.opts.block_wu,
+        HitId::ChkEacCompat => {
+            if st.avail.eac_compat {
+                st.opts.eac_compat = !st.opts.eac_compat;
+            }
+        }
         HitId::BtnCancel | HitId::BtnUninstallBack => {
             return true;
         }

@@ -354,7 +354,7 @@ pub(super) unsafe fn draw_checkbox_row(
     draw_text(
         hdc,
         title,
-        RECT { left: tx, top: rect.top + st.s(6), right: rect.right - st.s(12), bottom: rect.top + st.s(24) },
+        RECT { left: tx, top: rect.top + st.s(4), right: rect.right - st.s(12), bottom: rect.top + st.s(22) },
         f_title,
         title_col,
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -362,7 +362,7 @@ pub(super) unsafe fn draw_checkbox_row(
     draw_text(
         hdc,
         sub,
-        RECT { left: tx, top: rect.top + st.s(24), right: rect.right - st.s(12), bottom: rect.bottom - st.s(5) },
+        RECT { left: tx, top: rect.top + st.s(21), right: rect.right - st.s(12), bottom: rect.bottom - st.s(3) },
         f_sub,
         sub_col,
         DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,

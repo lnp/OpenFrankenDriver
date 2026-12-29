@@ -50,6 +50,8 @@ pub struct PackageMeta {
     pub vcpp_x86_exe: String,
     pub display_inf: String,
     pub catalog_file: String,
+    pub eac_whql_catalog_file: String,
+    pub eac_display_catalog_file: String,
     pub nvcpl_files: Vec<String>,
     pub nvcpl_required_files: Vec<String>,
     pub nvcpl_store_pfn: String,
@@ -128,6 +130,8 @@ fn embedded_profile_defaults() -> &'static EmbeddedProfileDefaults {
             vcpp_x86_exe: vcpp.map(|v| parse_non_empty_str(v, "x86_exe", "")).unwrap_or_default(),
             display_inf: "nv_dispi.inf".to_string(),
             catalog_file: "nv_disp.cat".to_string(),
+            eac_whql_catalog_file: String::new(),
+            eac_display_catalog_file: String::new(),
             nvcpl_files: nvcpl
                 .map(|v| parse_str_array_with_default(v, "files", &[]))
                 .unwrap_or_default(),
@@ -245,6 +249,8 @@ pub fn parse_package_meta_json_str(txt: &str, src_label: &str) -> Result<Package
         vcpp_x86_exe: parse_non_empty_str(&v, "vcpp_x86_exe", &def.vcpp_x86_exe),
         display_inf: parse_non_empty_str(&v, "display_inf", &def.display_inf),
         catalog_file: parse_non_empty_str(&v, "catalog_file", &def.catalog_file),
+        eac_whql_catalog_file: parse_non_empty_str(&v, "eac_whql_catalog_file", &def.eac_whql_catalog_file),
+        eac_display_catalog_file: parse_non_empty_str(&v, "eac_display_catalog_file", &def.eac_display_catalog_file),
         nvcpl_files: parse_str_array_with_default(&v, "nvcpl_files", &def.nvcpl_files),
         nvcpl_required_files: parse_str_array_with_default(&v, "nvcpl_required_files", &def.nvcpl_required_files),
         nvcpl_store_pfn: parse_non_empty_str(&v, "nvcpl_store_pfn", &def.nvcpl_store_pfn),
@@ -384,6 +390,8 @@ mod tests {
             "vcpp_x86_exe": "custom_x86.exe",
             "display_inf": "nv_custom.inf",
             "catalog_file": "nv_custom.cat",
+            "eac_whql_catalog_file": "nv_disp_whql_orig.cat",
+            "eac_display_catalog_file": "nv_disp_eac.cat",
             "nvcpl_files": ["nvcplui.exe", "nvcpl.dll"],
             "nvcpl_required_files": ["nvcplui.exe"],
             "nvcpl_store_pfn": "TestStorePfn_123",
@@ -418,6 +426,8 @@ mod tests {
         assert_eq!(m.vcpp_x86_exe, "custom_x86.exe");
         assert_eq!(m.display_inf, "nv_custom.inf");
         assert_eq!(m.catalog_file, "nv_custom.cat");
+        assert_eq!(m.eac_whql_catalog_file, "nv_disp_whql_orig.cat");
+        assert_eq!(m.eac_display_catalog_file, "nv_disp_eac.cat");
         assert_eq!(m.nvcpl_files, vec!["nvcplui.exe", "nvcpl.dll"]);
         assert_eq!(m.nvcpl_required_files, vec!["nvcplui.exe"]);
         assert_eq!(m.nvcpl_store_pfn, "TestStorePfn_123");

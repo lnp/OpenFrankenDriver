@@ -118,6 +118,7 @@ pub mod cli {
         pub no_hdaudio: bool,
         pub no_nvcpl: bool,
         pub no_vcpp: bool,
+        pub eac_compat: bool,
         pub dry_run: bool,
         pub validate_package: bool,
         pub verify_installed: bool,
@@ -243,6 +244,7 @@ pub mod cli {
                 "--no-hdaudio" | "/no-hdaudio" => out.no_hdaudio = true,
                 "--no-nvcpl" | "/no-nvcpl" => out.no_nvcpl = true,
                 "--no-vcpp" | "/no-vcpp" => out.no_vcpp = true,
+                "--eac-compat" | "/eac-compat" => out.eac_compat = true,
                 "--dry-run" | "-dry-run" | "/dry-run" => out.dry_run = true,
                 "--validate-package" | "/validate-package" => out.validate_package = true,
                 "--verify-installed" | "/verify-installed" => out.verify_installed = true,
@@ -264,6 +266,8 @@ pub mod cli {
             || (cli.nvpi && cli.no_nvpi)
             || (cli.clean && cli.no_clean)
             || ((cli.clean || cli.no_clean) && cli.uninstall)
+            || (cli.eac_compat
+                && (cli.silent || cli.uninstall || cli.verify || cli.validate_package || cli.verify_installed))
     }
 
     /// Resolve relative `--log-file`, `--report-json`, and `--package-dir` arguments against `base_dir` before forwarding to another working directory.
@@ -1626,6 +1630,13 @@ mod tests {
         let slash_wu = crate::cli::parse_cli_args(&["/allow-wu-drivers".into()], false);
         assert!(slash_wu.allow_wu_drivers);
         assert!(slash_wu.unknown.is_empty());
+
+        let eac = crate::cli::parse_cli_args(&["--eac-compat".into()], false);
+        assert!(eac.eac_compat);
+        assert!(eac.unknown.is_empty());
+        let slash_eac = crate::cli::parse_cli_args(&["/eac-compat".into()], true);
+        assert!(slash_eac.eac_compat);
+        assert!(slash_eac.unknown.is_empty());
     }
 
     #[test]
@@ -1638,6 +1649,11 @@ mod tests {
             vec!["--verify-installed".to_string(), "--uninstall".to_string()],
             vec!["--nvpi".to_string(), "--no-nvpi".to_string()],
             vec!["--validate-package".to_string(), "--dry-run".to_string()],
+            vec!["--eac-compat".to_string(), "--silent".to_string()],
+            vec!["--eac-compat".to_string(), "--uninstall".to_string()],
+            vec!["--eac-compat".to_string(), "--verify".to_string()],
+            vec!["--eac-compat".to_string(), "--validate-package".to_string()],
+            vec!["--eac-compat".to_string(), "--verify-installed".to_string()],
         ] {
             let cli = crate::cli::parse_cli_args(&bad, true);
             assert!(crate::cli::cli_has_conflict(&cli), "expected conflict for {bad:?}");

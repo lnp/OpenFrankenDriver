@@ -63,14 +63,15 @@ class TestSyncReleaseDocs(unittest.TestCase):
             self.assertIn("(10 моделей / конфигураций)", sup)
             self.assertIn("| 10 | `PCI\\VEN_10DE&DEV_0010` | **NVIDIA GeForce RTX 6090** |", sup)
 
-            with open(os.path.join(td, "assets", "btn_download_v201_ru.svg"), encoding="utf-8") as f:
+            with open(os.path.join(td, "assets", "btn_download_v202_ru.svg"), encoding="utf-8") as f:
                 svg_ru = f.read()
-            self.assertIn("625.10 v2.0.1", svg_ru)
+            self.assertIn("625.10 v2.0.2", svg_ru)
             self.assertIn("[STABLE • 850 МиБ]", svg_ru)
 
             with open(os.path.join(td, "README_EN.md"), encoding="utf-8") as f:
                 rd_en = f.read()
-            self.assertIn("OpenFrankenDriver_v2_625.10.exe", rd_en)
+            self.assertIn("OpenFrankenDriver_v2.0.2_625.10.exe", rd_en)
+            self.assertIn("assets/btn_download_v202_en.svg", rd_en)
             self.assertIn("**10 mutant GPU entries**", rd_en)
             self.assertIn("10 configurations", rd_en)
             self.assertIn("**— RTX 60 (Rubin)** | RTX 6090", rd_en)
@@ -187,6 +188,17 @@ class TestSyncReleaseDocs(unittest.TestCase):
             self.assertEqual(sync_release_docs.sync_release_notes_if_present(exe_p, dl, check=False), notes_p)
             self.assertIn(dl, open(notes_p, encoding="utf-8").read())
             self.assertIsNone(sync_release_docs.sync_release_notes_if_present(exe_p, dl, check=True))
+
+    def test_release_notes_header_uses_versioned_exe_tag(self):
+        md = sync_release_docs.render_release_notes_md({
+            "version": "621.47",
+            "exe_name": "OpenFrankenDriver_v2.0.2_621.47.exe",
+            "size_bytes": 918_472_720,
+            "sha256": "b" * 64,
+            "mutant_gpu_count": 70,
+            "component_versions": {"display": "621.47"},
+        })
+        self.assertTrue(md.startswith("# OpenFrankenDriver 621.47 v2.0.2\n"))
 
 
 if __name__ == "__main__":

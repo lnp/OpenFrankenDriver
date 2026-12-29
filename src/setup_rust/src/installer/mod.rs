@@ -31,6 +31,7 @@ pub struct InstallOptions {
     pub install_nvpi: bool,
     pub clean_install: bool,
     pub block_wu: bool,
+    pub eac_compat: bool,
 }
 
 impl Default for InstallOptions {
@@ -43,6 +44,7 @@ impl Default for InstallOptions {
             install_nvpi: true,
             clean_install: false,
             block_wu: true,
+            eac_compat: false,
         }
     }
 }
@@ -60,11 +62,20 @@ enum UndoOp {
         store: String,
         thumbprint: String,
     },
+    RemoveWhqlCatalog {
+        cat_name: String,
+    },
     DeleteRegTree(String, RegView),
     RestoreRegDword {
         key: String,
         value_name: String,
         prev: Option<u32>,
+        view: RegView,
+    },
+    RestoreRegString {
+        key: String,
+        value_name: String,
+        prev: Option<String>,
         view: RegView,
     },
     RemoveDirAll(PathBuf),
@@ -221,6 +232,9 @@ impl InstallTxn {
                 UndoOp::DeleteCert { store, thumbprint } => {
                     let _ = ops.delete_cert_from_store(&store, &thumbprint);
                 }
+                UndoOp::RemoveWhqlCatalog { cat_name } => {
+                    let _ = ops.remove_whql_catalog(&cat_name);
+                }
                 UndoOp::RestoreWuPolicySnapshot { prev_excl, prev_search } => {
                     cleanup::apply_wu_policy_snapshot(ops, Some(prev_excl), Some(prev_search));
                 }
@@ -243,6 +257,12 @@ impl InstallTxn {
                 UndoOp::RestoreRegDword { key, value_name, prev, view } => match prev {
                     Some(val) => {
                         let _ = ops.reg_set_dword(&key, &value_name, val, view);
+                    }
+                    None => ops.reg_delete_value(&key, &value_name, view),
+                },
+                UndoOp::RestoreRegString { key, value_name, prev, view } => match prev {
+                    Some(val) => {
+                        let _ = ops.reg_set_string(&key, &value_name, &val, view);
                     }
                     None => ops.reg_delete_value(&key, &value_name, view),
                 },
@@ -296,8 +316,58 @@ impl InstallTxn {
     }
 }
 
+fn eac_whql_cat_alias(driver_version: &str) -> String {
+    let digits: String = driver_version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if digits.is_empty() {
+        "ofd_whql_orig.cat".to_string()
+    } else {
+        format!("ofd_whql_{digits}.cat")
+    }
+}
+
+struct EacCatalogSwapGuard<'a> {
+    ops: &'a dyn SystemOps,
+    target_cat: PathBuf,
+    backup_cat: PathBuf,
+    active: bool,
+}
+
+impl<'a> EacCatalogSwapGuard<'a> {
+    fn swap_in(ops: &'a dyn SystemOps, eac_cat: &Path, target_cat: &Path) -> Result<Self, String> {
+        let backup_cat = ops.temp_dir().join(format!("ofd_cat_bak_{}.cat", ops.pid()));
+        if ops.path_is_file(target_cat) {
+            ops.copy_file(target_cat, &backup_cat)?;
+        }
+        if let Err(e) = ops.copy_file(eac_cat, target_cat) {
+            if ops.path_is_file(&backup_cat) {
+                let _ = ops.remove_file(&backup_cat);
+            }
+            return Err(e);
+        }
+        Ok(Self {
+            ops,
+            target_cat: target_cat.to_path_buf(),
+            backup_cat,
+            active: true,
+        })
+    }
+}
+
+impl Drop for EacCatalogSwapGuard<'_> {
+    fn drop(&mut self) {
+        if self.active && self.ops.path_is_file(&self.backup_cat) {
+            let _ = self.ops.copy_file(&self.backup_cat, &self.target_cat);
+            let _ = self.ops.remove_file(&self.backup_cat);
+            self.active = false;
+        }
+    }
+}
+
 fn is_direct_upgrade_install(meta: &PackageMeta, sys: &SystemSummary, opts: &InstallOptions) -> bool {
-    if opts.clean_install {
+    if opts.clean_install || opts.eac_compat {
         return false;
     }
     let Some(active_drv) = sys.current_driver_version.as_deref() else {
@@ -625,8 +695,8 @@ where
     let pnputil = sys32.join("pnputil.exe");
 
     ops.log_line(&format!(
-        "=== Starting OpenFrankenDriver {} install (nvcpl={}, hdaudio={}, physx={}, vcpp={}, nvpi={}, clean={}, block_wu={}) ===",
-        meta.driver_version, opts.install_nvcpl, opts.install_hdaudio, opts.install_physx, opts.install_vcpp, opts.install_nvpi, opts.clean_install, opts.block_wu
+        "=== Starting OpenFrankenDriver {} install (nvcpl={}, hdaudio={}, physx={}, vcpp={}, nvpi={}, clean={}, block_wu={}, eac={}) ===",
+        meta.driver_version, opts.install_nvcpl, opts.install_hdaudio, opts.install_physx, opts.install_vcpp, opts.install_nvpi, opts.clean_install, opts.block_wu, opts.eac_compat
     ));
     let (os_build, _, sb) = ops.read_windows_diag_info();
     let sb_s = sb.map(|v| v.to_string()).unwrap_or_else(|| "?".to_string());
@@ -686,6 +756,40 @@ where
             ));
         }
     };
+    let eac_pair = if opts.eac_compat {
+        let whql_fn = meta.eac_whql_catalog_file.trim();
+        let disp_fn = meta.eac_display_catalog_file.trim();
+        if whql_fn.is_empty() || disp_fn.is_empty() {
+            return Err(tr(
+                "Режим совместимости с EAC недоступен в этом пакете (отсутствуют метаданные каталогов).",
+                "EAC compatibility mode is unavailable in this package (missing catalog metadata).",
+            ).to_string());
+        }
+        let franken_dir = pkg_root.join("FrankenDriver");
+        let eac_whql_path = franken_dir.join(whql_fn);
+        let eac_disp_path = franken_dir.join(disp_fn);
+        if !ops.path_is_file(&eac_whql_path) || !ops.path_is_file(&eac_disp_path) {
+            return Err(tr(
+                "В пакете отсутствуют файлы каталогов для режима совместимости с EAC.",
+                "EAC compatibility catalog files are missing from the package.",
+            ).to_string());
+        }
+        if let Err(e) = ops.verify_package_cert(&cer, &eac_disp_path) {
+            on_crt("CERT:EAC_MISMATCH");
+            return Err(format!(
+                "{}: {e}",
+                tr("Проверка EAC-каталога не пройдена", "EAC catalog verification failed")
+            ));
+        }
+        Some((eac_whql_path, eac_disp_path))
+    } else {
+        None
+    };
+    let prev_eac_whql_cat = ops
+        .reg_read_string(ARP_KEY_PATH, "EacWhqlCatalogName", RegView::Native64)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut active_eac_whql_cat: Option<String> = None;
     let display_dir = pkg_root.join("Display.Driver");
     let target_inf = ops.select_display_inf(
         &display_dir,
@@ -739,6 +843,44 @@ where
     on_crt("REG:PLUGINS.DisableLoad=1");
 
     // Step 4: Verify/stage new driver package first BEFORE any destructive cleanup
+    let _eac_cat_guard = if let Some((ref eac_whql_path, ref eac_disp_path)) = eac_pair {
+        let alias = eac_whql_cat_alias(&meta.driver_version);
+        let registered = match ops.register_whql_catalog(eac_whql_path, &alias) {
+            Ok(nm) => nm,
+            Err(e) => {
+                on_crt("EAC.WHQL_CAT:ERR");
+                txn.rollback(ops, &pnputil);
+                return Err(format!(
+                    "{}: {e}",
+                    tr("Не удалось зарегистрировать WHQL-каталог для EAC", "Failed to register WHQL catalog for EAC")
+                ));
+            }
+        };
+        let existed_same = prev_eac_whql_cat
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(&registered));
+        if !existed_same {
+            txn.undo_ops.push(UndoOp::RemoveWhqlCatalog { cat_name: registered.clone() });
+        }
+        active_eac_whql_cat = Some(registered.clone());
+        on_crt(&format!("EAC.WHQL_CAT:OK[{registered}]"));
+        let guard = match EacCatalogSwapGuard::swap_in(ops, eac_disp_path, &catalog_path) {
+            Ok(g) => g,
+            Err(e) => {
+                on_crt("EAC.CAT_SWAP:ERR");
+                txn.rollback(ops, &pnputil);
+                return Err(format!(
+                    "{}: {e}",
+                    tr("Не удалось подготовить EAC-каталог Display.Driver", "Failed to prepare EAC Display.Driver catalog")
+                ));
+            }
+        };
+        on_crt("EAC.MODE=ON");
+        Some(guard)
+    } else {
+        None
+    };
+
     let pre_done_ms = install_t0.elapsed().as_millis();
     on_progress(24, tr("[4/10] Проверка и подготовка пакета видеодрайвера (stage)...", "[4/10] Verifying & staging display driver package..."));
     on_crt(&format!("MATCH.INF=>{inf_name}"));
@@ -750,11 +892,19 @@ where
     let mut keep_staged_infs: Vec<String> = Vec::new();
     let need_pre_purge = !prior_display_oems.is_empty() && !is_direct_upgrade_install(meta, sys, opts);
     if need_pre_purge {
+        let stage_timeout_ms = if opts.eac_compat { 600_000 } else { 120_000 };
+        if opts.eac_compat {
+            on_progress(25, tr(
+                "[4/10] Подготовка EAC: нажмите «Всё равно установить» в окне Windows...",
+                "[4/10] EAC setup: click 'Install this driver software anyway' in Windows Security...",
+            ));
+            on_crt("EAC.HINT:CLICK_INSTALL_ANYWAY");
+        }
         let (stage_rc, out, stage_timed_out) = match cleanup::run_pnputil_with_ticks(
             ops,
             &pnputil,
             &["/add-driver", &inf_arg],
-            120_000,
+            stage_timeout_ms,
             "PNP.STAGE",
             "pnputil stage",
             &mut on_crt,
@@ -769,10 +919,11 @@ where
         if stage_timed_out {
             on_crt("PNP.STAGE_TIMEOUT");
             txn.rollback(ops, &pnputil);
-            return Err(tr(
-                "pnputil /add-driver (stage) превысил таймаут 120с.",
-                "pnputil exceeded the 120s timeout while staging the driver package.",
-            ).to_string());
+            return Err(format!(
+                "{} ({}s).",
+                tr("pnputil /add-driver (stage) превысил таймаут", "pnputil exceeded the timeout while staging the driver package"),
+                stage_timeout_ms / 1000
+            ));
         }
         match stage_rc {
             0 | 259 => {}
@@ -862,6 +1013,13 @@ where
         false
     };
 
+    if opts.eac_compat && !need_pre_purge {
+        on_progress(32, tr(
+            "[5/10] Установка EAC: нажмите «Всё равно установить» в окне Windows...",
+            "[5/10] EAC install: click 'Install this driver software anyway' in Windows Security...",
+        ));
+        on_crt("EAC.HINT:CLICK_INSTALL_ANYWAY");
+    }
     on_crt("PNP.ADD:/install");
     let (pnp_rc, pnp_out, pnp_timed_out) = match cleanup::run_pnputil_with_ticks(
         ops,
@@ -1259,6 +1417,12 @@ where
             prev: prev_cert_mask,
             view: RegView::Native64,
         });
+        txn.undo_ops.push(UndoOp::RestoreRegString {
+            key: ARP_KEY_PATH.to_string(),
+            value_name: "EacWhqlCatalogName".to_string(),
+            prev: prev_eac_whql_cat.clone(),
+            view: RegView::Native64,
+        });
     }
 
     let was_wu_blocked = ops.reg_read_dword(ARP_KEY_PATH, "BlockWuApplied", RegView::Native64) == Some(1);
@@ -1371,6 +1535,7 @@ where
         !(sys.vc_x64_ok && sys.vc_x86_ok),
         cert_thumbprint.as_deref(),
         Some(effective_cert_mask),
+        active_eac_whql_cat.as_deref(),
     ) {
         rollback_with_bg(ops, &pnputil, &mut txn, &mut ngx_bg_task, &mut vcpp_bg_task, &mut warnings, &mut on_crt);
         return Err(e);
@@ -1408,6 +1573,15 @@ where
         }
     }
     txn.commit(ops);
+    if let Some(ref old_whql_cat) = prev_eac_whql_cat {
+        let keep_old = active_eac_whql_cat
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(old_whql_cat));
+        if !keep_old {
+            let _ = ops.remove_whql_catalog(old_whql_cat);
+            on_crt(&format!("EAC.WHQL_CAT.CLEAN[{old_whql_cat}]"));
+        }
+    }
     if had_existing_ofd {
         if let (Some(pt), Some(pm)) = (prev_cert_thumb.as_deref(), prev_cert_mask) {
             if pm != 0 && !pt.is_empty() && !cert_thumbprint.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(pt)) {
